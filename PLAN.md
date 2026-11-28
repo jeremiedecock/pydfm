@@ -1,0 +1,1306 @@
+# PyDFM Evolution Plan
+
+Working document shared by the developer and the agents, to define step by step how pydfm is
+revived and upgraded. Started on 2026-11-28 from a full review of the code as of commit `fee6e0c`
+(May 2017, version `3.0.dev3`), a reproduction campaign of the suspected defects, benchmarks on
+the development machine and a survey of the state of the art.
+
+**Contents.** 0. Context and goals · 1. Defects of the current version (A–T) · 2. Improvements
+with the current stack: 2.1 integrity, 2.2 tests and engineering base, 2.3 detection
+algorithm, 2.4 performance (storage types, parallelism, RAM), 2.5 SQLite catalog, 2.6
+incremental rescans, 2.7 CLI, reports and web UI, 2.8 dependencies and Debian, 2.9 benchmarks,
+2.10 roadmap · 3. Prospective: changes of technical stack · 4. Decisions · 5. Next
+batches · Appendix: reproduction campaign.
+
+## 0. Context and Goals
+
+- **What pydfm must do well:** find redundant data in large personal archives: duplicated
+  files, and above all duplicated directory subtrees and very similar directories, so that the
+  user can clean them up with confidence.
+- **Target volumes:** from a few hundred GB to 1–8 TB, holding from a few hundred thousand to a
+  few tens of millions of "small" files (pictures, music, PDF...), on a mechanical hard disk
+  (HDD), a SATA SSD or an NVMe SSD, on a machine with 32 to 128 GB of RAM.
+- **Platform:** Linux, ideally Debian 13 (Python 3.13 is the system interpreter). Windows and
+  macOS support would be a bonus considered afterwards, and must never cost simplicity,
+  efficiency or performance on Linux.
+- **Priority #1: data integrity.** pydfm must never lead the user to delete the last copy of
+  anything: a false "duplicate" is far worse than a missed one. The analysis itself must never
+  modify the analyzed data.
+
+**Priority scale used below.**
+
+| Priority | Meaning |
+|---|---|
+| **P0** | Can lead the user to delete the only copy of some data in realistic situations, or makes the tool unusable on a real volume (crash, no result). |
+| **P1** | Wrong or incomplete results, the same risk of loss in contrived or adversarial situations, or blocks the target scale. |
+| **P2** | Usability, maintainability. |
+| **P3** | Minor, cosmetic or legacy cleanup. |
+
+**Evidence tags.** *[verified]*: reproduced by running the real CLI (`scripts/pydfm-nox`) on a
+purpose-built tree (Python 3.14 and Debian's 3.13, 2026-11-28, see the appendix); *[measured]*:
+benchmarked (section 2.9); *[code]*: established by reading the code.
+
+## 1. Defects of the Current Version
+
+### Summary
+
+| Theme | Items | Highest priority |
+|---|---|---|
+| A. Data integrity: false duplicates | A1–A12 | P0 |
+| B. Data integrity: hidden or missing information | B1–B4 | P1 |
+| C. Robustness: crashes that lose the whole run | C1–C8 | P0 |
+| D. Hash cache (`dbm.dumb`) | D1–D7 | P1 |
+| E. Performance and scalability | E1–E10 | P0 (E1) |
+| F. Report and usability | F1–F9 | P2 |
+| G. CLI and GUI | G1–G4 | P2 |
+| H. Code, packaging and documentation | H1–H9 | P2 |
+| T. Tests | T1–T4 | P0 (prerequisite of every fix) |
+
+The current version only reads the analyzed trees (it never deletes nor modifies files, apart
+from atime updates, E10). The danger lies in its **reports**: the user acts on them by hand, and
+several situations make them claim that two directories are identical when they are not, or
+when they are the very same data.
+
+Besides the hand-built scenarios, a brute-force oracle compared the current code with the
+structural truth on 6,000 random trees written to disk (depth ≤ 4, up to 3 roots, symlinks,
+FIFOs, unreadable entries): **2,197 false "identical directories" pairs** (symlinks ignored
+1,581, unreadable subdirectories dropped 419, empty directory = empty file 44, FIFO = empty
+file 24, combinations 129), 743 reported groups mixing different contents, 199 crashes, and
+**455 real duplicate groups hidden** (B1).
+
+### A. Data integrity: false duplicates
+
+- **A1 (P0) — The same data reached through two roots is reported as duplicated.** *[verified]*
+  `pydfm-nox data data_link` where `data_link -> data` is a symlink, and the same with a bind
+  mount of `data` (tested in a user namespace): `data` and `data_link` are reported as
+  "DUPLICATED DIRECTORIES" (with misleading `root directory ?` warnings). Deleting either one
+  destroys the only copy. Roots and nodes are identified by `os.path.abspath` only (symlinks are
+  not resolved, `(st_dev, st_ino)` is never compared), so the risk also exists with roots that
+  go through a symlinked parent, NFS/SMB shares mounted twice, or Docker/Podman volumes. A root
+  spelled through `link/..` is even worse: the kernel resolves `..` from the link's target while
+  `abspath` simplifies it lexically, so the report names files that were never read (observed:
+  a crash with `FileNotFoundError`). Overlapping roots without aliasing (`data` and
+  `data/album`) are merged in the report, but the overlap is walked, hashed and counted twice.
+- **A2 (P0) — An unreadable subdirectory silently vanishes from its parent's hash.** *[verified]*
+  `P1 = {common.txt, secret/ (mode 000, holds unique data)}` and `P2 = {common.txt}`: only a
+  warning `can't access P1/secret` is printed, and P1 and P2 are reported as duplicated
+  directories. Deleting P1 destroys `secret/`. Root cause: `os.walk` skips directories it cannot
+  list, `walk()` catches the resulting `KeyError` and ignores the child. An unreadable **root**
+  is worse still: it is skipped without any warning and the run exits with status 0, as if it
+  held nothing.
+- **A3 (P1) — Symlinks are ignored in directory hashes.** *[verified]* `P1 = P2 + a symlink`:
+  P1 and P2 are reported as duplicated; deleting P1 loses the link (a link, not file content,
+  hence P1). Symlinks are neither hashed nor reported anywhere.
+- **A4 (P1) — Special files are hashed as empty files.** *[verified]* A FIFO and a UNIX socket
+  get the MD5 of the empty string (`compute_files_hash` silently skips non-regular files), so a
+  directory holding them is "identical" to one holding two empty files. Same for device files
+  *[code]*.
+- **A5 (P1) — An empty directory and an empty file have the same hash.** *[verified]*
+  `P1 = {x/}` vs `P2 = {x}` (plus identical files): reported as duplicated directories. Both
+  hashes are `md5("")`, and the parent's hash mixes file and directory digests without a type
+  tag. (The 2010 commit that separated `file_dict` and `dir_dict` only fixed the top level.)
+- **A6 (P1) — No domain separation between file and directory digests.** *[verified]* A
+  directory holding a subdirectory `S/` (one empty file) is "identical" to a directory holding a
+  text file whose content is `d41d8cd98f00b204e9800998ecf8427e`: a directory digest is the MD5 of
+  the concatenated hex digests of its children, which any file with that exact content
+  reproduces. Same with `P1 = {S/{g = "hello"}}` and `P2 = {F = md5hex("hello")}`: deleting P1
+  loses `g`, whose content exists nowhere else. Contrived (a file must contain exactly a hex
+  digest), but it shows that the Merkle encoding is ambiguous (no type, no framing).
+- **A7 (P1) — MD5 collisions are accepted without any verification.** *[verified]* With the
+  well-known Wang et al. (2004) pair of 128-byte messages, `A/data.bin` and `B/data.bin` differ
+  but A and B are reported as duplicated directories. MD5 collisions are cheap to compute since
+  2005 and colliding files circulate (security courses, test corpora, crafted PDF/JPEG pairs);
+  nothing ever compares the bytes.
+- **A8 (P1) — No consistency check while scanning a live tree.** *[code]* Size and mtime are
+  read with `getmtime`/`getsize`, then the content is read later; a file modified in between, or
+  while being hashed, gets a digest that matches neither state, and directory digests combine
+  states taken at different instants (hours apart on a big volume). Nothing detects it (no
+  re-`fstat` after hashing, no "changed during scan" status).
+- **A9 (P1, latent) — The cache validation is too weak for a dedup tool.** *[code]* A cached
+  digest would be reused when `(path, mtime as float, size)` is unchanged. A file rewritten in
+  place with the same size and a preserved mtime (tag editors with "preserve file times",
+  `exiftool -P`, `touch -r`, `rsync -t`/`cp -p` over an existing file, ID3 tags rewritten inside
+  their padding) would keep a stale digest and be reported as a duplicate of its former
+  version. Latent only because the cache never hits (D1): fixing D1 naively makes it real.
+  `ctime` (not settable by user space), `st_ino`, `st_dev` and nanosecond timestamps are needed.
+- **A10 (P1) — "Duplicated directories" ignore names, without saying so.** *[verified]*
+  `P1 = {IMG_0001.jpg, IMG_0002.jpg}` and `P2 = {birthday.jpg, holidays.jpg}` with the same
+  contents are reported as duplicated, exactly like true copies. Content-only equality is a
+  legitimate criterion, but the report must say whether names (and structure) match too:
+  deleting P2 loses its file names and organization.
+- **A11 (P2) — Hard links are reported as duplicates.** *[verified]* Two hard links to the same
+  inode form a "DUPLICATED FILE" group: deleting one frees nothing, and the report counts it as
+  waste. Same at the directory level: a hard-linked copy of a tree (`cp -al`, rsnapshot-style
+  backups) is reported as a "DUPLICATED DIRECTORY". Reflinked copies (`cp --reflink` on
+  btrfs/XFS) have the same issue *[code]*.
+- **A12 (P1, for future actions) — Every copy is considered a safe copy.** *[code]* A copy in
+  the Trash (`~/.local/share/Trash`), a cache, `/tmp`, or a snapshot directory (`.snapshots`,
+  `.zfs`, Timeshift) is treated like any other. When pydfm proposes deletions, a copy in a
+  volatile or excluded location must never be the one that is kept.
+
+### B. Data integrity: hidden or missing information
+
+- **B1 (P1) — Real duplicates are hidden by the redundancy filter.** *[verified]* Three
+  causes (455 hidden groups in the random oracle):
+  - *copies inside duplicated parents*: if P and Q are copies of each other and P holds
+    internal duplicates (`f.txt == g.txt`, `sub1/ == sub2/`), the report only shows `P == Q`;
+    the groups `{P/f, P/g, Q/f, Q/g}` and `{P/sub1, P/sub2, Q/sub1, Q/sub2}` are dropped because
+    all their members' parents have the same hash. The internal duplicates of P are only
+    revealed by a new scan after Q has been deleted (169 cases);
+  - *a member that is a root*: with `R1 == R2` and a third root `R3` that is a copy of
+    `R1/sub`, only `R1 == R2` is reported; `R3` appears nowhere, neither as a directory nor as a
+    file duplicate, because the root's parent is skipped when testing "all parents are
+    identical" (86 cases);
+  - *cascades*: a false parent equality (A2–A5) makes the filter drop the groups below it, so
+    every false positive also hides real information (200 cases).
+- **B2 (P1) — The report never says what was not analyzed.** *[verified]* Unreadable
+  subdirectories only produce a warning on stderr, mixed with the report, and an unreadable root
+  none at all; nothing tells the user that the results are partial, nor which duplicates may be
+  wrong because of it (see A2).
+- **B3 (P2) — Groups are not collapsed.** *[verified]* Groups partly explained by duplicated
+  parents are kept whole instead of being collapsed to one representative per duplicated parent
+  (3,300 non-minimal groups in the random oracle). The docstring's EXAMPLE2 (`A/D == H/D`,
+  `B/E == C/E`, D's files also in E) lists `{A/D/1, B/E/1, C/E/1, H/D/1}` where
+  `{A/D/1, B/E/1}` + "2 more copies implied by duplicated parents" is enough. Note that the
+  "AFTER" result expected by that docstring is wrong too: it would drop the information that D
+  and E share files 1 and 2, which is real and belongs to the similar pair (D, E).
+- **B4 (P1) — Similar directories are mostly missed.** *[code]* The likeness phase only
+  considers directories that directly contain a remaining duplicated file, and compares their
+  immediate children only (a child directory counts as one opaque digest): two directories
+  holding the same pictures organized in different subfolders are not even compared. It counts entries,
+  not bytes (a shared 4 GB video weighs as much as a shared 1 KB text file).
+
+### C. Robustness: crashes that lose the whole run
+
+A crash after hours of hashing loses everything: there is no checkpoint and no partial report.
+
+- **C1 (P0) — Any unreadable file aborts the run.** *[verified]* One file with mode 000:
+  `PermissionError` traceback, no report. Common on real volumes (files of other users, system
+  files, lost+found, broken NTFS/exFAT permissions).
+- **C2 (P0) — A file moved or deleted during the scan aborts the run.** *[verified]* A file
+  renamed 0.6 s after the start: `FileNotFoundError` in `getmtime`. The window is large: the
+  bottom-up walk lists a directory first and stats its files only after its whole subtree has
+  been hashed. Any live tree (home directory, music library being indexed, thumbnails being
+  generated) triggers it. Worse, a regular file replaced by a FIFO between the `isfile` check
+  and `open` (`file_hash.py`) would block the scan forever *[code]*.
+- **C3 (P0) — A symlink in a directory holding a duplicated file crashes the likeness phase.**
+  *[verified]* `KeyError: 'P1/link_to_own1'`: `compute_directory_likeness` re-lists directories
+  with `os.listdir`, which includes the symlinks that `walk()` skipped. Very common in real
+  trees.
+- **C4 (P0) — Same crash with an unreadable subdirectory** in such a directory *[verified]*
+  (`KeyError: 'P1/secret'`), and with any entry created between the walk and the likeness phase
+  *[code]* (time-of-check to time-of-use).
+- **C5 (P0) — Non-UTF-8 file names crash the run.** *[verified]* A Latin-1 name such as
+  `caf\xe9.txt`: with the cache (the default), `UnicodeEncodeError` in `dbm.dumb` as soon as the
+  file is met; without the cache, the analysis completes but printing the report crashes when
+  stdout's error handler is strict (e.g. `LANG=en_US.UTF-8`, the usual case on a desktop; it
+  works under `C.UTF-8`). Probably the "bug on Latin* characters" of `TODO.md`.
+- **C6 (P1) — No interruption handling nor resumability.** *[code]* Ctrl-C or a crash loses all
+  the hashing work; the cache that could mitigate it never hits (D1).
+- **C7 (P1) — The walk crosses mount points.** *[code]* `os.walk` has no "one file system"
+  mode: scanning a directory that contains mount points enters network shares, removable media,
+  snapshots or pseudo-filesystems. Combined with A1, bind mounts make data appear twice.
+- **C8 (P2) — Runtime invariants are checked with `assert`.** *[code]*
+  (`remove_redundant_entries`, `compute_directory_likeness`, `report`): they vanish under
+  `python -O`, and otherwise crash the run instead of reporting the inconsistency.
+
+### D. Hash cache (`dbm.dumb`)
+
+- **D1 (P1) — The cache never hits.** *[verified, measured]* Two runs on the same tree with
+  the same database: every file is rehashed (30,007 hash computations out of 30,007 files on
+  the second run). `dbm.dumb` returns `bytes`, which `walk()` compares with a `float` mtime and
+  an `int` size: always different. The database is write-only and only slows the run down: +55 %
+  on the first run and +75 % on the second, compared with `--nodb`.
+- **D2 (P1) — A naive fix of D1 crashes and is unsafe.** *[code]* The cached digest would be
+  `bytes`, then fed to `bytes(item, 'utf-8')` and sorted with `str` digests (`TypeError`); and
+  the validation is too weak (A9).
+- **D3 (P2) — `--db PATH` is unusable.** *[verified]* It requires `PATH` to be an existing file
+  (`os.path.isfile`), whereas `dbm.dumb` creates `PATH.dat`, `PATH.dir` and `PATH.bak`: the
+  option fails unless the user first creates an empty file at `PATH`.
+- **D4 (P2) — The cache is created by default in `~/.pydfm*`.** *[verified]* Not XDG-compliant
+  (`$XDG_DATA_HOME/pydfm/` expected, see decision 6), created on every run unless `--nodb` (even by
+  `--printdb`, which opens the database in create mode), never purged: entries of deleted or
+  moved files stay forever (a moved file is rehashed: the key is the path). When `~` itself is
+  scanned, pydfm writes inside the analyzed tree and scans its own changing files.
+- **D5 (P2) — `--cleardb` is quadratic.** *[measured]* `dbm.dumb.__delitem__` rewrites the
+  whole index file (`_commit()`) on every deletion, and `clear()` deletes keys one by one:
+  0.3 s for 1,000 entries, 6 s for 5,000, 96 s for 20,000 (33 s through the CLI for the 10,062
+  entries of a real scan), i.e. about 67 hours for 10⁶ entries (extrapolated), while deleting
+  the three files is instant (the `TODO` in the code says so). The `.dat` file keeps its size.
+- **D6 (P1) — `dbm.dumb` is not fit for millions of entries.** *[code, measured]* Python's
+  documentation presents it as a slow last-resort backend; no locking (two concurrent runs
+  corrupt it), not crash-safe, about 860 bytes on disk per entry (512-byte blocks in `.dat`,
+  plus the `.dir` index and its `.bak` copy), the space of deleted values is never reclaimed
+  (and `.dat` grows when a rewritten value needs more 512-byte blocks, which pydfm's short values
+  never do), and the whole index is loaded in memory and parsed with `ast.literal_eval` at each
+  opening.
+- **D7 (P3) — Imprecise and fragile values.** *[verified]* The mtime is stored as a float
+  (sub-microsecond precision lost, `st_mtime_ns` exists), values are space-separated strings,
+  and `--printdb` prints raw `b'...'` reprs.
+
+### E. Performance and scalability
+
+Numbers from the benchmarks are in section 2.9.
+
+- **E1 (P0) — The likeness phase is quadratic and makes large volumes impossible.**
+  *[measured]* `itertools.combinations` over the k directories containing a duplicated file,
+  with two `os.listdir` system calls per pair: a constant 64–69 µs and 126–130 bytes of RAM per
+  pair (every pair is stored, even at 0 %). Measured: 364 s for a 10⁵-file tree (k = 3,337,
+  5.6·10⁶ pairs) where all the other phases together take about 4 s. Extrapolated: k = 10⁴ (a 3·10⁵-file
+  tree) takes about 55 min and 6.5 GB; k = 10⁵ about 92 h and 650 GB; a 10⁷-file volume
+  (3–5·10¹⁰ pairs) weeks and several TB. In practice the tool never finishes at the target
+  scale.
+- **E2 (P1) — Every file is read and hashed in full, even when its size is unique.** *[code]*
+  No size grouping, no partial (head/tail) hashing: 100 % of the volume is read, whereas a file
+  whose size is unique cannot have a duplicate. On an HDD, reading 8 TB takes 11 hours at the
+  very best (200 MB/s sequential), much more with millions of small files (seeks): about 35 h
+  for 10⁷ files (model of 2.4.1).
+- **E3 (P1) — Single-threaded, no I/O strategy.** *[code, measured]* One file at a time, read
+  then hashed serially: on this NVMe, cold, one thread reads 1.4 GB/s but reads + MD5 only
+  0.56 GB/s, while 8 threads reach the device ceiling (3.7–4.4 GB/s); with ~200 KiB files, 16–32
+  concurrent reads are needed (19–20k files/s, against about 580 files/s for one thread hashing
+  MD5, a figure to recheck: see the caveat in 2.9).
+  An HDD needs the opposite: one reader and reads ordered by physical position.
+- **E4 (P3) — 4 KiB read chunks.** *[measured]* `DEFAULT_CHUNK_SIZE = 2**12`; measured impact
+  only 3–5 % for MD5 (the hash algorithm is the cap, not the chunk size), but 1 MiB reads or
+  `hashlib.file_digest` are free to adopt.
+- **E5 (P2) — Two full tree walks and redundant system calls.** *[measured]* `number_of_files`
+  walks the whole tree once only to print a count (cheap when cached, a full extra traversal
+  when cold), then `walk()` runs `islink`, `getmtime`, `getsize` and `isfile` per file: 6.35 µs
+  per file warm, against 2.71 µs with `os.scandir` and a single `lstat`.
+- **E6 (P2) — Memory-hungry data structures.** *[measured]* Every absolute path is stored as a
+  `str` key (several times: `file_dict`, `dir_dict`, reversed lists, and a full copy
+  `file_dir_dict` in the likeness phase), digests as 32-character `str`, and the report is
+  built as one big string: 350–500 bytes per file with real path lengths, i.e. 3–5 GB for 10⁷
+  files. That still fits in 32 GB; E1's pair dictionary is what explodes.
+- **E7 (P2) — Hard links are hashed once per link.** *[code]* No `(st_dev, st_ino)` memo.
+- **E8 (P2) — No exclusion or filtering options.** *[code]* No minimum size, no exclusion
+  patterns (`.git`, caches, Trash...), no "one file system": everything is read.
+- **E9 (P2) — Nothing is incremental.** *[code]* Each run starts from scratch (D1), although
+  most of a personal archive does not change between two analyses.
+- **E10 (P3) — The scan updates the atime of the analyzed files.** *[verified]* Under
+  `relatime`, every file not read for 24 h gets its atime rewritten: up to 10⁷ inode writes for
+  a read-only analysis. `O_NOATIME` (allowed on files the user owns) avoids it.
+
+### F. Report and usability
+
+- **F1 (P2) — No sizes, no order.** *[verified]* Groups come in dictionary order, without file
+  or directory sizes, number of files, nor wasted bytes: impossible to know where the space
+  goes. The "N DUPLICATED DIRECTORIES/FILES" headers count groups, not items.
+- **F2 (P2) — Noise from empty files and directories.** *[verified]* All empty files form one
+  group, all empty directories (or directories holding only empty items, e.g. `build/cache/`)
+  are "duplicated directories", and they inflate likeness (four unrelated projects sharing an
+  empty `.keep` and an empty `build/` are 50 % alike). (`TODO.md` already lists it.)
+- **F3 (P2) — The likeness list is unbounded and noisy.** *[verified]* Threshold 0: every pair
+  above 0 % is listed, including ancestor/descendant pairs (`test1/a` vs `test1/a/e`), with 17
+  significant digits (`33.333333333333336%`).
+- **F4 (P2) — Ambiguous output.** *[verified]* Paths are printed raw: a name containing a
+  newline (`b/x\nc`) reads as two paths. No machine-readable output (JSON, CSV, NUL-separated).
+- **F5 (P2) — No progress information** during a run that can last hours, besides the initial
+  file count. *[code]*
+- **F6 (P2) — Exit status not meaningful.** *[verified]* 0 whatever was found, 1 with a
+  traceback on any I/O error: scripts cannot tell "duplicates found", "nothing found" and
+  "partial analysis" apart.
+- **F7 (P3) — Misleading or noisy messages.** *[verified]* `Using None database` with `--nodb`,
+  `root directory ? <path>` warnings for every group at the roots, warnings interleaved with the
+  report on the terminal.
+- **F8 (P3) — Typos** ("analize", "dictionnary", "argmuents"...). *[code]*
+- **F9 (P2) — No explanation of the results.** *[code]* For two "duplicated" directories, the
+  user cannot see what matched (content only? names? structure?), and for similar directories
+  which files are common and which are specific to each side.
+
+### G. CLI and GUI
+
+- **G1 (P2) — Options of the database are broken** (D3, D5, D7), and the CLI lacks everything
+  else a user needs at this scale: excludes, minimum size, one-file-system, number of jobs, hash
+  choice, output format, likeness threshold. *[verified/code]*
+- **G2 (P2) — The pipeline is copy-pasted** in `scripts/pydfm-nox`, `scripts/pydfm` and the
+  `core.py` docstring instead of being one library function; the scripts are not entry points.
+  *[code]*
+- **G3 (P3) — The Tk GUI is a placeholder.** *[code]* (Not runnable in the devcontainer: no
+  `libtk8.6`.) The analysis runs in the GUI thread (frozen window), the report is printed on
+  stdout instead of being shown, cancelling the directory dialog clears the entry
+  (`askdirectory` returns `''`, not `None`), a non-directory raises a bare `Exception`, one
+  root only, no cache, the entry widget is packed in the root window instead of the frame.
+- **G4 (P3) — `misc/tools/check` is wrong.** *[verified]* It runs `sort | uniq` on `md5sum`
+  lines that include the path, so UNIQ always equals TOTAL (`tests/data/test4`: 2 instead of 1).
+
+### H. Code, packaging and documentation
+
+- **H1 (P2) — Legacy packaging.** *[verified]* `setup.py` only (no `pyproject.toml`), `scripts=`
+  instead of entry points, classifiers for Python 3.0–3.4, `distutils` fallback (removed from
+  Python 3.12). `pip install .` still works in a venv (legacy path).
+- **H2 (P3) — Obsolete Debian packaging.** *[code]* `misc/debian/` uses debhelper 7 and
+  `dh_pysupport` (removed from Debian long ago), installs `scripts/pydfm_nox` (wrong name) and
+  depends on `python (>= 3.4)` (the Python 2 package name); `debian8-dist.sh` installs into
+  `/usr/local/lib/python3.0/dist-packages`.
+- **H3 (P2) — Documentation outdated or missing.** *[code]* README "Example usage: TODO", link to
+  a non-existent API page, Windows 7 / Python 3.4 instructions, man page documenting `-h` and
+  `-v` only, nothing explaining how the directory detection works (a `TODO.md` item).
+- **H4 (P2) — Weak error model.** *[code]* `compute_files_hash` silently returns the digest of
+  nothing for non-regular files (`# TODO: exception !!!`), errors are `warnings.warn` calls or
+  uncaught exceptions, no logging.
+- **H5 (P3) — Module hygiene.** *[verified]* The three `pydfm.database` imports of `core.py`
+  look unused to ruff (F401) but are used by `scripts/pydfm-nox` through `pydfm.core`
+  (`dfm.get_default_db_path`, `dfm.print_db`, `dfm.clear_db`): `ruff --fix` would remove them
+  and break the CLI. Also `dbm.dumb  # TODO` / `hashlib  # TODO` markers, 61 style issues with
+  the ruff rule sets E, F, W, B, UP, SIM and PL (none critical), no type hints.
+- **H6 (P3) — French docstrings and comments** in `core.py`, the rest being English.
+- **H7 (P3) — Dead or misleading metadata.** *[code]* jdhp.org and readthedocs links,
+  `Development Status :: 4 - Beta`, copyright years, `CHANGES.rst` stopped at 0.3.
+- **H8 (P2) — No configuration** (everything is a constant or a CLI flag), no notion of a scan
+  as an object that can be saved, compared or resumed. *[code]*
+- **H9 (P2) — Legacy `TODO.md`.** Its items are integrated in this plan (empty files, strict
+  identity with names, disjoint directories, unreadable files, GUI, docs, Debian package); it
+  can be removed once the developer agrees.
+
+### T. Tests
+
+- **T1 (P0) — The core logic has no test.** *[verified]* The 4 existing tests only check the
+  four hash functions on three files. Nothing tests the walk, directory digests, grouping,
+  redundancy filtering, likeness, the report, the cache or the CLI.
+- **T2 (P1) — The hand-made trees `tests/data/test1`…`test6` are not used** by any test and
+  have no recorded expected result.
+- **T3 (P0) — No regression or adversarial tests.** *[verified]* None of the defects above is
+  covered. FIFOs, sockets, devices, permissions (other than the executable bit), hard links,
+  empty directories, bind mounts and concurrent changes cannot be committed as fixtures and must
+  be generated at test time (git can store symlinks and non-UTF-8 names, but generating them too
+  keeps the fixtures readable).
+- **T4 (P2) — No property-based tests, no scale tests, no CI.** *[code]*
+
+## 2. Improvements With the Current Stack (Python)
+
+Guiding principles, in this order:
+
+1. **Integrity before speed.** A "duplicate" claim must be exact, explainable and based on a
+   complete view of what it covers; incomplete knowledge must never produce a positive claim.
+2. **Separate facts, analysis and actions.** The scan records facts in a persistent catalog;
+   the analysis is a set of pure functions over that catalog; actions (later) go through a
+   plan, an independent verifier and a journal.
+3. **Read as little as possible, in the best order for the device.** A file whose size is
+   unique never needs to be read, and a small head + tail read eliminates most of the others:
+   in the end, mostly the real duplicates are read in full.
+4. **Persist everything.** Rescans are incremental, interrupted scans resume, and the reports
+   and the user interface query the catalog instead of re-walking the disk.
+
+### 2.1 Integrity (P0)
+
+- **I1 — Identity and aliasing (fixes A1, A11, C7, E7).** Resolve every root with
+  `os.path.realpath` and record `(st_dev, st_ino)` for every node. A directory inode met twice
+  (symlinked or bind-mounted roots, overlapping roots) is scanned once and reported as an alias,
+  never as a duplicate. Hard links of a file are grouped as "the same file" (no space to
+  recover). Stay on the root's file system by default: mount points come from
+  `/proc/self/mountinfo` (recorded, not entered unless asked), not from `st_dev` changes, since
+  every btrfs subvolume has its own `st_dev` without being a mount point (skipped subvolumes
+  are reported). Two network or FUSE mounts of the same share (CIFS, NFS, sshfs) have different
+  `st_dev` values, so `(st_dev, st_ino)` cannot see that they alias: compare the mount sources
+  (server, share, subpath) in `mountinfo`, and warn when aliasing cannot be excluded.
+- **I2 — Complete or poisoned (fixes A2, A3, A4, B2).** Every entry is recorded with its type
+  (regular file, directory, symlink with its target, FIFO/socket/device) and its status (ok,
+  unreadable, vanished, changed during scan, excluded). A directory whose subtree is not fully
+  known is *incomplete*: it is never reported as a duplicate of anything; at most "identical on
+  their readable part", in a separate section. The report lists all errors, and the exit status
+  says when the analysis is partial.
+- **I3 — Typed, exact directory identities (fixes A5, A6, A10).** A directory is identified by
+  the sorted list of its children's *typed* records (type tag and content class; target for
+  symlinks; type for special files): exact canonical ids in memory (2.3.3), and, when a digest
+  must be persisted, a domain-separated, length-prefixed encoding with a child count. Compute
+  two identities: a **content identity** (names ignored, the current semantics) and a **layout
+  identity** (names included), so that the report can say "identical copies" or "same
+  contents, different names/organization". Never combine child digests with XOR or sums
+  (rmlint had to fix an XOR cancellation issue in its directory mode in 2.11.0, 2026-11:
+  https://github.com/sahib/rmlint/releases/tag/v2.11.0).
+- **I4 — Strong content identity and verification (fixes A7).** Replace MD5 by SHA-256 by default
+  (decision 13): standard library, hardware-accelerated on current x86 CPUs (2.1 GB/s per core
+  here, faster than the disks once spread over a few threads), robust to deliberately colliding
+  files, and interoperable with `sha256sum` and published checksums (BLAKE3 is not packaged in
+  Debian 13). The algorithm is configurable and recorded in the catalog: xxh3-128
+  (`python3-xxhash`) is an option for CPUs without SHA acceleration, and is used in every case
+  for the head + tail prefilter. Never a 64-bit hash as a content identity. Before any
+  destructive action, compare the bytes (or let the kernel
+  do it with `FIDEDUPERANGE`), as jdupes and fdupes do by default; a `--paranoid` mode can
+  byte-compare during the analysis too.
+- **I5 — Consistent reads of a live tree (fixes A8, C2).** `lstat` → `open(O_RDONLY |
+  O_NOFOLLOW | O_NONBLOCK | O_NOATIME)` (`O_NONBLOCK` is harmless on regular files and prevents
+  hanging on an entry replaced by a FIFO) → `fstat` (must report a regular file matching the
+  `lstat`: same inode, size, `mtime_ns`, `ctime_ns`) → read and hash → `fstat` again. Any
+  difference marks the file "changed during scan" (rehashed later, or reported as such), never
+  silently hashed. A vanished entry is recorded, not fatal.
+- **I6 — Strict cache validation (fixes A9, D1, D2).** Key the cached digests by inode where
+  inode numbers are stable: `(file system UUID, st_ino)` on ext4 or XFS (survives renames and
+  moves, like fclones), `(file system UUID, subvolume id, st_ino)` on btrfs (subvolumes and
+  snapshots share the file-system UUID and reuse inode numbers: without the subvolume, a live
+  file and its snapshot would look like hard links of each other), and fall back to
+  `(volume, relative path)` where inode numbers are synthesized at mount time (vfat, exFAT,
+  many FUSE and network file systems). Validate with size,
+  `mtime_ns` and `ctime_ns` (like fdupes; `ctime` cannot be set from user space) plus the hash
+  algorithm and the partial-hash parameters; apply git's "racy timestamp" rule (an entry
+  modified within the timestamp granularity of the scan time is rehashed next time). A cached
+  digest is never enough for a destructive action.
+- **I7 — The analysis never writes to the analyzed volumes (fixes E10, D4).** `O_NOATIME`
+  when allowed (files owned by the user), no extended attributes written into the scanned trees
+  (unlike rmlint's `--xattr` cache), the catalog in `$XDG_DATA_HOME/pydfm/` (data, not cache:
+  decision 6; or a path given by the user), and the catalog with its WAL and temporary files always excluded from the scan
+  (they lie inside `~` when the home directory is analyzed).
+- **I8 — Safe actions, later (fixes A12).** pydfm only reports until this exists. Then:
+  *plan* (rules chosen by the user) → *independent verifier* (every content keeps at least one
+  copy outside the deleted set, on a readable, non-volatile and non-excluded location: not the
+  Trash, a cache, `/tmp` or a snapshot) → *apply* with a journal (undo log) and a re-`stat` and
+  byte comparison of each victim against its surviving copy right before acting. Prefer
+  reversible or space-sharing actions: move to the freedesktop Trash or to a quarantine
+  directory, reflink deduplication with `FIDEDUPERANGE` on btrfs/XFS (the kernel compares the
+  data itself), hard links on explicit request (they change the semantics of later edits).
+  Roots get roles: *reference* (never modified) or *candidate*. Dry run by default.
+- **I9 — Robust runs (fixes C1, C6, C8, F6, H4).** Every per-entry error is recorded and the
+  scan continues; once the catalog exists (phase 2), progress is checkpointed into it, so Ctrl-C
+  or a crash loses at most a few seconds of work; no `assert` for runtime checks; `logging`
+  instead of `warnings`; meaningful exit statuses (e.g. 0 = nothing found, 1 = duplicates found,
+  2 = usage or internal error, 3 = partial analysis), with a top-level handler so that a crash
+  can never read as "duplicates found" (1 is Python's status for an uncaught exception).
+
+### 2.2 Tests and Engineering Base (P0, the very first step)
+
+- **Regression tests first.** Turn every scenario of the appendix into a `pytest` test built
+  in `tmp_path` (marked `xfail` until fixed); trees are generated at test time (T3). Bind mounts
+  need a user namespace (`unshare -Urm`): run those tests in a subprocess and skip them when
+  unavailable. Races are tested deterministically through injection points (a hook between
+  `lstat` and `open`), not with timing.
+- **Oracle and properties.** A brute-force reference implementation for small trees (compare
+  every pair of directories by full recursive content) and property-based tests (`hypothesis`)
+  on random trees: equal identities if and only if equal canonical trees, maximal groups are
+  maximal and complete, containment figures are exact, no item is ever reported as a duplicate
+  of itself or of an alias.
+- **Golden reports** for `tests/data/test1`…`test6`, the MD5 collision pair (must not be
+  reported as duplicates any more) and a few synthetic scale tests (10⁵ synthetic entries in
+  memory) that fail on accidental quadratic behavior.
+- **Modernization, aligned with the other apps of `apps/`, and a standalone project.** pydfm
+  must remain editable on its own, outside this meta repository:
+  - `pyproject.toml` (setuptools or hatchling, both packaged in Debian 13), a `src/` layout,
+    a `pydfm` console entry point with subcommands (decision 11), the business core as an
+    independent library without UI dependencies, exposing one `scan()` / `analyze()` API
+    instead of the copy-pasted pipeline (decision 9);
+  - Python ≥ 3.13 (decision 10), type hints everywhere checked by `mypy`, formatting with
+    `black` and `isort`, linting with `pylint`, tests with `pytest`, `pytest-cov` and
+    `hypothesis`: all packaged in Debian 13 (`ruff`, used by the other apps, is not: it would
+    need pip, excluded by decision 8; careful anyway with automatic import removal, see H5);
+  - a `justfile` with the same recipe names as the other apps where they apply (`lint`,
+    `mypy`, `test`, `coverage`...);
+  - its own `.devcontainer/` built on `debian:trixie` with the system `python3` (3.13) and the
+    `python3-*` dependencies from apt, so that the development environment *is* the target
+    environment (unlike the other apps, based on `python:3.14-slim`), plus the reference
+    duplicate finders for the benchmarks;
+  - `CLAUDE.md` (and `AGENTS.md` for Codex) and `.claude/skills/` like the other apps (`run`,
+    `git-commit-message`, `session-review`), written for that standalone devcontainer;
+  - CI on GitHub Actions (the repository is on GitHub), in a `debian:trixie` container with
+    apt packages only, so that the tests run against Debian 13's versions of the
+    dependencies (GitHub has no Debian runners; Ubuntu 24.04 runners restrict unprivileged
+    user namespaces through AppArmor, so the bind-mount tests need
+    `sysctl kernel.apparmor_restrict_unprivileged_userns=0` in the job, or they stay
+    skipped);
+  - packaging as a `.deb` with `dh-python` and `pybuild-plugin-pyproject` (decision 8: the
+    installation path for users), replacing the obsolete `misc/debian/` and
+    `debian8-dist.sh`; `misc/tools/check` removed (or fixed, G4); the Tk GUI removed once the
+    CLI replaces it.
+
+### 2.3 Detection Algorithm (P1)
+
+The algorithms of 2.3.1–2.3.7 were validated by an in-memory prototype (numpy + Python loops over
+directories only, single thread) on synthetic trees with realistic shapes (heavy-tailed
+fan-outs, log-normal sizes, copied subtrees, near-duplicates, scattered copies, hard links,
+empty items, symlinks, FIFOs, unreadable entries): **10⁷ files (12·10⁶ entries) analyzed in
+17 s with a 2.45 GB peak**, the whole pipeline (classes, top-most groups, redundancy,
+similarity). It was checked against a brute-force oracle on 6,000 random trees written to disk,
+with 0 mismatches, and mutation testing showed that the oracle catches typical bugs (untyped
+keys, missing collapse, missing poisoning). Reading the files is the only real cost.
+
+#### 2.3.1 Model
+
+| Node | Identity | What equality compares |
+|---|---|---|
+| Directory | `(st_dev, st_ino)` | Multiset of the typed keys of its children (recursively) |
+| Regular file | `(st_dev, st_ino)` (hard links share it) | Bytes (content class) |
+| Symlink | path | Target bytes (`readlink`), never followed |
+| FIFO, socket, device | path | Type (and `rdev`), never opened |
+| Incomplete entry | — | Unknown: unique, equal to nothing |
+
+An *incomplete* entry is a directory that cannot be listed, a file whose content is needed but
+unreadable, or an entry that changed or vanished during the scan (an unreadable file whose size
+is unique is not incomplete: its class is known without reading it). Three levels of directory
+equality are distinguished:
+
+- **C (same contents):** a one-to-one matching of children preserving kind and class,
+  recursively. Deleting one of two C-identical directories loses no content: this is the
+  relation that matters for cleanup;
+- **N (same contents and names):** the "strictly identical" of `TODO.md`;
+- **M (same metadata too):** modes, owners, times, xattrs; on demand only (backup checks).
+
+The report shows C-groups, each labelled "identical including names" or "same contents, k
+entries named differently" (both are computed in the same pass, 2.45 s at 12·10⁶ entries).
+
+#### 2.3.2 Exact Content Classes With Minimal Reads (the I/O funnel)
+
+For each inode (one representative path per inode):
+
+1. **Size groups.** A size seen only once gets a unique class without any read; size 0 is one
+   "empty" class.
+2. **Head + tail hash** (e.g. 4 KiB + 4 KiB) for shared sizes; files of at most 8 KiB are read
+   entirely here and hashed with the full, cryptographic hash, which counts as step 3 for them
+   (never merge on a prefilter hash).
+3. **Full hash** (SHA-256, I4) of the groups that survive.
+4. **Byte-by-byte comparison** (or `FIDEDUPERANGE`) just before acting, after re-checking size,
+   `mtime_ns`, `ctime_ns` and inode.
+
+Steps 1 and 2 only *split* groups (different sizes or partial hashes imply different bytes);
+only step 3 *merges*, so the only residual risk is a collision of the full hash (negligible by
+chance with a 256-bit cryptographic hash, trivial on purpose with MD5 or any non-cryptographic
+hash), and step 4 removes it. Partial hashes are never enough alone: a corrupted copy (a bad
+block in the middle, a preallocated and partially downloaded file from a multi-segment or
+BitTorrent download) has the same size, head and tail.
+An unreadable file in a shared-size group gets a unique "unknown" class.
+
+**How much is read.** Monte-Carlo simulation of photo/music/PDF-like collections (log-normal
+sizes per category; head + tail assumed to separate distinct media of equal size, which EXIF,
+ID3 tags and PDF trailer IDs make true):
+
+| Collection | Files | Redundant paths | Unique sizes | Full reads (% of bytes) | Size grouping alone would read |
+|---|---|---|---|---|---|
+| media, 4 MB mean | 10⁶ | 10 % | 66 % | 17.9 % | 23.1 % |
+| media, 4 MB mean | 10⁷ | 10 % | 31 % | 17.9 % | 54.1 % |
+| 8 TB / 10⁷ files (0.8 MB mean: 65 % small files, PDFs, photos, music) | 10⁷ | 10 % | 14 % | 17.8 % | 43.7 % |
+| same | 10⁷ | 30 % | 10 % | 48.5 % | 62.2 % |
+
+So the full reads are roughly the bytes of the real duplicates, plus about 0.8 % of the volume
+for the head + tail pass (8 KiB × 8.6·10⁶ files = 61 GB in the 8 TB case). **At 10⁷ files,
+size alone is no longer selective** (most sizes are shared): the head + tail step is essential.
+It must be adaptive: below a device-dependent size, reading the whole file is cheaper than two
+partial reads (2.4.1). A **metadata-only preview** (groups by size and name,
+no read, minutes) is valuable on an HDD, clearly labelled "unverified", each group being
+verifiable on demand.
+
+#### 2.3.3 Exact Directory Classes (AHU naming)
+
+Each child becomes a typed integer key (`tag << 56 | id`, tags: regular file, symlink, special
+file, directory); the sorted key sequence of a directory is looked up in a dictionary that
+gives its class. This is the Aho-Hopcroft-Ullman canonical naming of unordered trees: exact
+given the file classes (no additional hash at the directory level, so no new collision risk),
+linear after sorting, and a file can never be confused with a directory (an empty directory is
+a directory key, distinct from the empty file). An incomplete directory gets a fresh unique
+id: every ancestor becomes unique automatically, and a propagated `incomplete_subtree` flag
+feeds the report. The same pass over (name, N-key) pairs, using the children's N classes
+recursively, gives the N classes.
+
+Persistent digests are only needed to compare across runs or machines: then use a
+domain-separated cryptographic hash, `H("pydfm-dir-v1" ‖ u64 count ‖ sorted records)` with a
+record = `tag ‖ u64 size ‖ 32-byte digest` (random bytes for incomplete entries). Such digests
+need the full hash of *every* file, including those whose size is unique within one scan: they
+belong to the "complete hash inventory" mode (decisions 5 and 6). Otherwise, directory
+classes depend on the whole scan (which sizes are shared), so they are recomputed at each
+analysis (seconds), never persisted; only per-file facts are.
+
+#### 2.3.4 Top-Most Duplicate Groups (replaces `remove_redundant_entries`)
+
+The *position* of a member m of class c is `(class(parent(m)), rank of m among its class-c
+siblings)`; a root has a unique position. Members inside copies of a duplicated parent share
+their position, so they collapse into one. The collapsed size of a class is exactly
+
+    collapsed(c) = Σ over distinct parent classes p of cnt(c, p) / m(p)   (+1 per root member)
+
+where `cnt(c, p)` counts the class-c children of class-p directories and `m(p)` is the number
+of class-p directories (the division is exact: a free consistency check). **Report c if and
+only if `collapsed(c) ≥ 2`**, showing one representative per distinct position (for each
+parent class p, the class-c children of the class-p directory with the smallest DFS time,
+which stays consistent from top to bottom) and "+k copies implied by duplicated parents".
+Every equal pair is then either shown or implied by a shown ancestor pair, and no
+shown group is entirely implied by its ancestors (by induction on depth). Cost O(N). This fixes
+B1 and B3; EXAMPLE2 then shows `D/1 == E/1`, under the similar pair (D, E). On the 10⁷-file
+synthetic tree: 1.79·10⁶ raw file groups become 1.14·10⁶ reported groups and 21,375 raw
+directory groups become 14,726, where the current rule would hide 6,101 legitimate groups and
+show 67,602 non-collapsed ones. Empty items go to a summary section; hard links, and
+directories whose files are all hard links of each other (`cp -al`, rsnapshot), to an "already
+deduplicated" section.
+
+#### 2.3.5 What Would Deleting a Directory Lose? (containment)
+
+The classes considered are all the typed leaf classes: regular files (empty ones included),
+symlinks, special files and empty directories, so that no kind of entry silently disappears
+(A3). For each class c, let L(c) be the lowest common ancestor of the directories holding its
+copies (the LCA of the copies with the smallest and largest preorder DFS times; several roots
+hang under a virtual super-root). All copies of c are inside D exactly when D contains L(c),
+so one bottom-up count gives, for every directory D:
+
+    lost_contents(D) = number of classes c with L(c) in subtree(D)
+    lost_bytes(D)    = Σ size(c) over those classes
+    fully_redundant(D) ⟺ lost_contents(D) = 0 ∧ entries(D) > 0 ∧ ¬incomplete(D)
+
+Copies in volatile or excluded places (Trash, caches, snapshots: A12) do not count as copies
+here. Cost O(N·depth), or O(N) with an LCA structure (3.4 s at 12·10⁶ entries). This answers the
+question no existing tool answers well ("is everything in this directory also somewhere
+else?"): on the 10⁷-file synthetic tree, 22,208 top-most directories are fully redundant but
+**only 11,385 of them are exact copies** of another directory; the others (subsets, scattered
+copies) are invisible to an exact-duplicate report. Directories at least 95 % redundant are
+reported with the list of their few unique files. **Trap:** redundancy is evaluated one
+directory at a time: if D1 and D2 are copies, both are fully redundant, but deleting both loses
+everything. The report shows the witnesses ("redundant thanks to X, Y"), and any multiple
+deletion goes through the planner (2.3.7), which updates the copy counts after each choice.
+
+#### 2.3.6 Similar Directories at Scale
+
+Replaces `compute_directory_likeness` (fixes B4, C3, C4, E1, F3).
+
+- **Candidates from an inverted index** over the immediate children: child key → directories
+  containing it (files by class, subdirectories by directory class), weighted by bytes; a key
+  present in `df` directories yields `df(df−1)/2` pair updates. Pairs already in the same class
+  and ancestor/descendant pairs are excluded (an O(1) test on DFS intervals). Scores:
+  byte-weighted Jaccard = shared / (|A| + |B| − shared), and containment both ways.
+- **Pruning** of the quadratic danger: ignore items under 64 KiB and keys present in more than
+  64 directories (icons, `Thumbs.db`, empty files) for candidate generation. At 12·10⁶
+  entries: 1.6·10⁶ pair updates, 4.03·10⁵ candidate pairs, 12,234 with a Jaccard ≥ 0.5, in
+  2.8 s.
+- **Exact recursive similarity on demand.** With files sorted by the DFS time of their parent,
+  the whole content of any directory is one contiguous slice, so the exact recursive similarity
+  of a pair costs O(|A| + |B|) without precomputation (checked against brute force on 10,514
+  pairs). Apply it to the top candidates and to their ancestor pairs.
+- **Larger scales or lower thresholds:** prefix filtering (for a Jaccard ≥ t, index only the
+  first `|A| − ⌈t·|A|⌉ + 1` items of each directory, sorted by global rarity), or MinHash/LSH
+  over recursive contents (signatures merge bottom-up by element-wise minimum, O((N + D)·k));
+  `datasketch` offers MinHash LSH and LSH Ensemble (containment). Not needed at the target
+  scale: exact methods fit in RAM.
+- **What to show:** the top N by recoverable or shared bytes, each with a drill-down diff (only
+  in A, only in B, identical, renamed = same content and different name, modified = same name
+  and different content).
+- For comparison, on the same synthetic trees, the current all-pairs approach would compute
+  2.9·10⁸ pairs (about 37 GB at 126–130 bytes per pair) at 10⁶ files and 3·10¹⁰ pairs (about
+  3.8 TB, weeks of `listdir` calls) at 10⁷.
+
+#### 2.3.7 Cleanup Planning
+
+Candidates J = the top-most fully redundant directories (none contains another); C' = the
+content classes with no copy outside the candidates (copies in volatile or excluded places do
+not count); `S_c` = the candidates holding class c; `B_j` = bytes freed by deleting j, counted
+per inode (a file with hard links outside j frees nothing):
+
+    max Σ_j B_j·x_j   subject to   Σ_{j ∈ S_c} x_j ≤ |S_c| − 1  for every c in C',
+                                   x_j = 0 for protected candidates (user rules),  x ∈ {0, 1}
+
+This is a minimum-weight hitting set (NP-hard in general; a weighted vertex cover when every
+content has exactly two copies), extensible to file-level deletions (keep variables `y_f ≤ 1 −
+x_j` for the ancestors j of f, `Σ_{f ∈ c} y_f ≥ 1`), penalties for scattered deletions and
+preferences ("rather delete under `/backup`"). It decomposes into the connected components of
+the bipartite graph candidates ↔ classes (union-find). Measured, with greedy = "by decreasing
+bytes, delete a candidate if every class still keeps a copy":
+
+| Instance | Greedy | Exact or best solver |
+|---|---|---|
+| synthetic tree, 10⁶ files (2,099 candidates, 549 components) | 0.01 s, 0.10 % below optimum | HiGHS per component: 0.5 s, all optimal |
+| synthetic tree, 10⁷ files (22,208 candidates, 6,458 components, largest 10,771) | 0.1 s, 0.24 % below optimum | HiGHS: 11.7 s in total, all optimal |
+| dense "backup sprawl", 100 folders / 5,000 contents | 6.8 % below optimum | CP-SAT optimal in 1 s, HiGHS in 3 s |
+| dense sprawl, 1,000 folders / 50,000 contents | 10.6 % below CP-SAT's solution | HiGHS never improved on greedy in 120 s |
+
+Recommendation: user rules (reference roots, keep paths, never keep a copy in a volatile place)
+and an explainable greedy plan by default; an optional "optimize" action running a MILP solver
+per component, with a time limit, the greedy solution as a starting point and the reported gap.
+OR-Tools CP-SAT performed best on this pure 0/1 problem but is not packaged in Debian 13
+(decision 8); the candidates are thus HiGHS (`python3-highspy`, which accepts a starting
+solution, or `scipy.optimize.milp`) and COIN-OR CBC (`python3-pulp` + `coinor-cbc`), to be
+compared on the dense-sprawl instances in phase 6 (CBC was not tested; published MILP
+benchmarks rank it behind HiGHS). Whatever produced the plan, **the
+independent verifier of I8 is authoritative**, and a plan is never applied automatically.
+
+#### 2.3.8 Near-Duplicate Media (P3, optional, never a deletion criterion)
+
+Stored as separate derived hashes in the catalog, shown for review only: pictures with
+perceptual hashes (a dHash or pHash written with `python3-pil` and `python3-numpy`, since
+`imagehash` and Meta's PDQ are not packaged in Debian 13, decision 8) searched in Hamming space
+with a BK-tree or multi-index hashing; music with the MD5 of the decoded audio stored in FLAC's STREAMINFO block
+(RFC 9639; nearly free to read), a payload hash that skips ID3/APE tags (`mutagen` gives the
+offsets), and Chromaprint fingerprints (`fpcalc`, `pyacoustid`, both packaged in Debian 13);
+PDF by normalizing the trailer `/ID` and dates before hashing, or by comparing extracted text.
+This matters for re-tagged music collections, where the byte-exact hash misses obvious
+duplicates.
+
+#### 2.3.9 Graph Theory and Solvers: an Honest Assessment
+
+- Exact detection is hashing, sorting and one bottom-up pass (AHU naming), plus DFS intervals,
+  lowest common ancestors, union-find and inverted indexes: this is already optimal, since the
+  bytes must be read to prove equality anyway. No graph algorithm or solver can do better here.
+- Tree edit distance is not an option: it is NP-complete for unordered trees and far too costly
+  at 10⁶ nodes even for ordered ones. Set-based similarities over content classes (2.3.6) are
+  the practical substitute, as in code-clone detection.
+- Graph tools are useful as *structure*: connected components to decompose planning, clusters
+  of similar directories, the DAG of identical subtrees (hash-consing) for visualization.
+- Solvers (CoinOR CBC, HiGHS, CP-SAT) are only useful for cleanup planning. On tree-shaped
+  duplication (whole backup copies, the common case), they prove optimality even for components
+  of 10⁴ candidates, but greedy is already within 0.3 % of the optimum. They pay off on dense,
+  overlapping backup sprawl, where greedy is 7–28 % below the best solution; there, optimality
+  is only proven quickly up to a few hundred candidates, and beyond that CP-SAT still improves
+  on greedy (10.6 % at 1,000 folders) without a proof. None of the surveyed duplicate finders
+  uses a solver: they all use rules.
+
+### 2.4 Performance: I/O Strategy, Parallelism and Memory (P1)
+
+#### 2.4.1 Strategy per Storage Type
+
+| | HDD | SATA SSD | NVMe |
+|---|---|---|---|
+| Limits | 150–250 MB/s sequential; one access ≈ 8–13 ms (75–125 random I/O per s at queue depth 1) | ≈ 550 MB/s; AHCI queue depth 32 | 3–7 GB/s; needs 16–64 outstanding requests (QD1 is 20–30× slower than QD32); 3.7–4.4 GB/s measured here, through dm-crypt (LUKS) |
+| Readers per device | 1 (2 to keep NCQ busy), never several unrelated trees on the same disk | 4–8 | depends on the file size (measured): 4–8 for large files (256 MiB: ceiling at 4, 16 is slower), 16–32 for ~200 KiB files |
+| Read order | by physical offset (first extent from FIEMAP), or by inode number as a cheap proxy | any | any |
+| Partial hash (2.3.2) | **adaptive**: a seek costs as much as transferring T* ≈ access time × bandwidth ≈ 1.4 MB, so shared-size files up to ≈ 2 MiB are read whole in one access, head + tail only above | adaptive too, threshold to calibrate | adaptive too: for ~200 KiB files, head + tail (14k files/s) was *not* faster than whole reads (19k files/s) with 16+ threads; probably worth it from ~1 MB (photos), to calibrate |
+| Metadata scan | sort directory entries by inode number before `lstat` (gnulib `fts` does it on ext3/ext4) | parallel subtrees (processes) | parallel subtrees (processes) |
+
+Partial reads must disable readahead (`posix_fadvise(RANDOM)`): measured, the kernel's
+readahead otherwise reads three times the requested bytes (1,229 MB from the device for 410 MB
+of head + tail payload, 614 MB with `RANDOM`).
+
+Device classes are detected from each mount's source device in `/proc/self/mountinfo` (not from
+`st_dev`, an anonymous `0:N` device on btrfs), then `/sys/dev/block/MAJ:MIN`, following
+`slaves/` through LVM, dm-crypt and md to the physical disks, then `queue/rotational`, with a
+`--device-type hdd|ssd|nvme` override: USB bridges often report SSDs as rotational, and
+overlayfs, network or FUSE file systems give no answer. One thread pool per device (as fclones
+does) lets several disks work in parallel. Every read uses `O_NOATIME` (fallback without it on
+`EPERM`), large fixed reads (256 KiB–1 MiB), `posix_fadvise(SEQUENTIAL)` for big files and
+`posix_fadvise(DONTNEED)` after hashing, so that terabytes streamed through the page cache do
+not evict the precious metadata cache (2.4.4).
+
+**Estimated duration for an 8 TB volume of 10⁷ files** (mean 0.8 MB, the mix of 2.3.2; model,
+not a measurement: HDD 180 MB/s and 8 ms per access, *assumed* to drop to 2.5 ms per access
+when reads are sorted by physical offset; SATA 530 MB/s at QD32; NVMe 6.5 GB/s at QD64;
+hashing assumed fast enough, see 2.4.2):
+
+| Strategy | HDD, 10 % redundant | HDD, 30 % redundant | SATA SSD, 10 % | NVMe, 10 % |
+|---|---|---|---|---|
+| hash everything at device speed (parallel reads; the current single-threaded pydfm is slower still) | 35 h | 35 h | 4.2 h | 0.3 h |
+| funnel, naive (head + tail for every shared size) | 34 h | **45 h (worse!)** | 0.8 h | 0.06 h |
+| funnel, adaptive threshold | 24 h | 29 h | — | — |
+| funnel, adaptive + reads sorted by physical offset | **10 h** | **14 h** | — | — |
+
+With the ceilings measured on this machine's encrypted NVMe (≈ 3.8 GB/s and ≈ 20k files/s,
+2.9) rather than the nominal 6.5 GB/s, the NVMe column is rather ≈ 15 min (3.1). On an HDD the
+device dominates whatever the language: the algorithm and the read order are the only levers,
+and **incremental rescans (2.6) are what makes repeated analyses practical** (a rescan reads
+only new or modified files).
+
+#### 2.4.2 Hashing and Parallelism
+
+- Single-thread throughput measured on this machine (two independent measurements, Python 3.14
+  and 3.13 alike, in-memory buffers): MD5 0.94–0.95 GB/s, SHA-1 2.1–2.3, **SHA-256 2.05–2.1**
+  (hardware SHA extensions), SHA-512 0.93, BLAKE2b 1.04–1.06, SHA3-256 0.62, **BLAKE3 3.8–4.3
+  GB/s on one thread and 19–22 GB/s multi-threaded** (`max_threads=AUTO`, useless below ~1 MB
+  files), xxh3-128 ≈ 21 GB/s. Hashing is therefore not a bottleneck for an HDD or a SATA SSD,
+  nor for an NVMe with a few threads; MD5 (0.94 GB/s, and not collision-resistant) needs about
+  4 cores to follow this NVMe.
+- **Threads for content reads.** `hashlib` releases the GIL for inputs larger than 2047 bytes,
+  and so do `read`/`readinto`: measured cold on this NVMe, 16–32 threads reach the device
+  ceiling (19–20k files/s of ~200 KiB, ≈ 3.8 GB/s) **whatever the hash**, MD5 included; 12
+  processes stay at 15k files/s (not enough requests in flight).
+- **Processes for cheap per-file operations.** When the work per file is small (metadata walk,
+  head + tail reads, warm caches, files under ~40 KiB), the Python glue (≈ 10 µs per file) and
+  the GIL dominate: threads stop scaling beyond about 4 (and the threaded metadata walk was even
+  *slower* than one thread), whereas processes scale (head + tail pass: 20–22k files/s with 8
+  processes against 12–14k with threads). Hence: a thread pool per device for full reads,
+  subtrees distributed over a few processes for the metadata scan and the partial pass, and a
+  single writer for the catalog.
+- **Free-threaded CPython** (3.14t, "officially supported but optional" since PEP 779, 5–10 %
+  single-thread penalty) is not available on Debian 13 (decision 10): use processes where
+  threads do not scale, and write the code without relying on the GIL (one writer thread for
+  the catalog) so that a future free-threaded Debian interpreter can be used as is.
+- **Ray: no.** Its per-task overhead (about 0.5 ms) is larger than the work per file, its wheel
+  weighs about 80 MB with many dependencies, and it targets clusters: it would only make sense
+  for scanning several machines at once. Same for Dask.
+- **io_uring: not for now.** Python bindings are young, there is no directory-reading opcode,
+  and threads already saturate SATA and NVMe for files of this size.
+
+#### 2.4.3 Metadata Scan
+
+`os.scandir` gives the entry type without a system call (`d_type`), then one `lstat` per entry
+(note: `DirEntry.stat()` always costs a system call on Linux); no separate counting walk, no
+`islink`/`getsize`/`getmtime`/`isfile` quadruplet. Measured on 3·10⁵ files with a warm cache:
+6.35 µs per file for the current code, **2.71 µs with `scandir` + one `lstat`** (27 s for 10⁷
+files), about 1 µs per file with 4–8 processes over subtrees (about 10 s for 10⁷ files,
+optimistic); threads are slower than a single thread (GIL). Cold, the disk latency dominates:
+not measurable here without root (batch 2), and the reason why inode-ordered `lstat` matters on
+HDD. `os.statx` (birth time, mount id) only arrives with Python 3.15.
+
+#### 2.4.4 Memory: 32 GB vs 128 GB
+
+| Representation (measured, 10⁶ entries) | Bytes per entry |
+|---|---|
+| current: `{absolute path: MD5 hex}` | 218 |
+| current, with the reversed dict and the `file_dir_dict` copy | 368 |
+| names as `list[str]` + `array` columns + 16-byte digests | 125 |
+| numpy columns (name blob + offsets, parent, size, times, inode, device, digest, class) | 91 (172 while building) |
+| SQLite rows, without / with the (parent, name), size and digest indexes (on disk) | 73 / 145 |
+| prototype's whole analysis, peak with temporaries | 211–225 |
+
+- **10⁷ files fit comfortably in 32 GB.** Measured at 10⁷ entries: the current dict layout takes
+  3.05 GiB (75-character paths; about 5 GiB with real path lengths), `array` columns with the
+  names in one bytes blob plus offsets only **0.52 GiB (55 bytes per file)**, a SQLite file
+  1.1 GB. So memory is not the binding constraint up to about 10⁸ files, *except* for the
+  current likeness phase and its O(k²) dictionary (126–130 bytes per pair: beyond 128 GB as soon
+  as k ≈ 45,000). Never store full paths: store (parent id, name as bytes) and rebuild paths for
+  display.
+- **What 128 GB really changes is the kernel's metadata cache:** about 1.1 KB of
+  `ext4_inode_cache` + 0.2 KB of dentry per file, i.e. 11–13 GB for 10⁷ files. With 128 GB, a
+  rescan (metadata only) stays in RAM and is CPU-bound (minutes); with 32 GB, that cache
+  competes with everything else, and on an HDD a rescan that misses it costs hours of seeks. In
+  both cases, `posix_fadvise(DONTNEED)` after hashing keeps the streamed file data from evicting
+  it (optionally `vm.vfs_cache_pressure` lowered by the administrator).
+- 128 GB also allows bigger similarity accumulators, or keeping the whole catalog in the page
+  cache; it does not change the algorithms.
+
+### 2.5 Persistence: a SQLite Catalog (P1)
+
+Fixes D1–D7 for good (the old cache is simply removed in phase 1, see 2.10), C6 and H8.
+
+- **SQLite (standard library `sqlite3`; Debian 13 ships SQLite 3.46.1) as the single store.**
+  It is embedded, transactional, crash-safe, needs no server and suits one writer with many
+  readers (WAL mode: the UI and reports read while a scan writes). Measured on this machine
+  (WAL, `synchronous=NORMAL`, batched `executemany` in one transaction), with the (parent id,
+  name) layout below: **about 1·10⁶ rows/s** bulk-loaded when the indexes are created after the
+  load (10⁷ rows: 9.7 s + 10.2 s of indexing), but only 88,000 rows/s when the indexes are
+  maintained during the insert (random inserts outgrow the cache: build the indexes after a bulk
+  load, or raise `cache_size`); 111–115 bytes per row on disk with indexes on size and digest
+  (1.1 GB for 10⁷ files; a layout with full paths takes about 209 bytes per row);
+  `GROUP BY digest HAVING count(*) > 1` over 10⁷ rows in 0.93 s. The catalog fits in the page
+  cache with 32 GB of RAM as well as with 128 GB.
+- **Schema principles.** Integer keys; nodes stored as `(parent_id, name)` rather than full
+  paths; names as `BLOB` (Linux file names are bytes; displayed with `surrogateescape` or
+  escaped); `STRICT` tables. Sketch: `volume(id, fs_uuid, mount_point, fstype, device_class)`,
+  `root(id, volume_id, rel_path, role)`, `scan(id, started_ns, finished_ns, status,
+  options)`, `node(id, parent_id, name, kind, volume_id, ino, size, mtime_ns, ctime_ns, nlink,
+  status, last_seen_scan)`, `content(volume_id, subvol, ino, size, partial_digest, full_digest,
+  algo, validated_mtime_ns, validated_ctime_ns)` (one row per inode, so hard links share it;
+  keyed as in I6: with the btrfs subvolume, and per node where inode numbers are not stable),
+  `dir_identity(node_id, content_class, layout_class, files, bytes, complete)`,
+  `error(scan_id, node_id, errno, message)` and, later, `action_journal(...)`.
+- **Durability.** `synchronous=NORMAL` is acceptable for the scan data (after a power loss, the
+  last transactions are rolled back and the files are simply rehashed); the action journal
+  uses `synchronous=FULL`. One writer thread; `wal_checkpoint(TRUNCATE)` at the end of a scan.
+- **Volumes, not paths.** Identify a volume by its file-system UUID and store paths relative to
+  its mount point, so that an external disk mounted elsewhere keeps its catalog.
+- **What not to use.** *DuckDB* (an analytics engine that can `ATTACH` the SQLite file for heavy
+  self-joins) is excluded: PyPI only, not in Debian 13 (decision 8), and not needed at this
+  scale. *LMDB* brings nothing a SQLite index on `(volume, inode)` does not
+  already give. *Redis* keeps the whole dataset in RAM, adds a server and has weaker
+  persistence; the OS page cache and SQLite's own cache already keep the hot data in memory.
+  *CouchDB/MongoDB* are servers (not even packaged in Debian 13) with a document model ill-suited
+  to `GROUP BY`/joins over 10⁷ rows. *PostgreSQL* would work but is a server to administer,
+  unjustified with a single writer.
+
+### 2.6 Incremental Rescans and File-System Integration (P2)
+
+- **No usable change journal on ext4 or XFS.** ext4's jbd2 journal is a block-level recovery
+  log, discarded once applied; `STATX_CHANGE_COOKIE` (the `i_version` counter) is kernel-internal
+  and not exposed to user space in Linux 6.12. So the baseline must be a **metadata rescan**.
+- **Baseline (every file system, no privileges).** Each run walks the metadata (`scandir` +
+  one `lstat`, no content read) and compares `(volume, ino, size, mtime_ns, ctime_ns)` with the
+  catalog; only new or changed files are rehashed; entries not seen during the scan are deleted
+  ones. This is what restic (path, mtime, ctime, size, inode) and borg (ctime, size, inode) do.
+  Plus:
+  - the **racy-timestamp rule**: Debian 13's kernel 6.12 has coarse (per-tick) timestamps
+    (multigrain timestamps arrived in later kernels), so an entry whose mtime or ctime is not older than
+    the scan start minus a margin (2–3 s, to cover FAT's 2 s granularity) is flagged and
+    rehashed at the next scan;
+  - a `--rehash` full mode, and an optional random sample re-verified at each run (a matching
+    `stat` is a strong heuristic, not a proof).
+- **Optional accelerators, behind capability checks:**
+  - btrfs: `btrfs subvolume find-new <subvol> <generation>` lists files modified since a
+    transaction generation (not deletions); `btrfs send --no-data -p <parent>` between two
+    read-only snapshots gives creations, deletions and renames (a snapshot per scan); both need
+    root;
+  - XFS: `XFS_IOC_BULKSTAT` returns the stat data of inodes in inode order without walking
+    directories (root only; speed to be measured);
+  - ZFS: `zfs diff` between snapshots (ZFS is not in Debian's kernel: out of scope);
+  - a **watch mode** with fanotify (`FAN_MARK_FILESYSTEM` + `FAN_REPORT_DFID_NAME`, kernel ≥
+    5.9, needs `CAP_SYS_ADMIN`; unprivileged fanotify only supports per-inode marks). Events can
+    be lost on queue overflow, so a watcher only *accelerates* the next rescan, it never
+    replaces it. inotify needs one watch per directory (about 1 KB of unswappable kernel memory
+    each; the default `max_user_watches` is derived from the RAM and is at most 1,048,576, and
+    65,536 in this devcontainer): fine up to about 10⁵ directories, impractical at 10⁶.
+- **Expected cost of the baseline** (see 2.9): with a warm metadata cache, about 30 s of walking
+  per 10⁷ files plus the comparison with the catalog, i.e. a minute or two; cold on an HDD,
+  dominated by inode reads (sorting entries by inode number before
+  `lstat` helps: gnulib's `fts` does it for large directories on ext3/ext4 after measuring
+  hours for 2·10⁶ entries unsorted).
+
+### 2.7 User Experience: CLI, Reports and Web UI (P2)
+
+Fixes F1–F9, G1 and the output part of C5.
+
+- **CLI with subcommands** over the catalog: `pydfm scan ROOT...`, `pydfm report`,
+  `pydfm similar`, `pydfm diff DIR_A DIR_B`, `pydfm where PATH` (every copy of a file or of a
+  directory's contents), `pydfm verify`, later `pydfm plan` / `pydfm apply`, and `pydfm serve`.
+  Options: exclusion globs, minimum size, one-file-system (default), device profile and number
+  of jobs (auto-detected, overridable), hash algorithm, paranoid mode. Output formats: text
+  (control characters escaped), JSON, CSV, NUL-separated path lists.
+- **Reports that answer "where is my space and what can I safely remove?"** Groups sorted by
+  recoverable bytes, with sizes, counts and the kind of match (identical copies / same contents
+  with different names / different structure); sections: duplicated subtrees, directories
+  whose contents all exist elsewhere, similar directories (top N), duplicated files outside
+  duplicated subtrees, duplicates inside duplicated subtrees (B1), hard links and aliases,
+  empty files and directories (summary only), errors and unanalyzed paths. Live progress
+  (files, bytes, rate, ETA per phase) on stderr.
+- **Web UI (`pydfm serve`).** A local FastAPI + uvicorn server and a single-page application
+  (ECharts for the charts):
+  1. volume overview: treemap / sunburst / icicle colored by redundancy (share of bytes that
+     exist elsewhere), with level-of-detail (ECharts `visibleMin`, `leafDepth`) and lazy
+     drill-down (an endpoint returns the top-K children of a node plus an "other" aggregate:
+     the 10⁷ leaves are never sent to the browser);
+  2. duplicate groups table, paged and sorted server-side;
+  3. side-by-side directory comparison (common, only left, only right; names matched or not);
+  4. similar directories: ranked list, and a cluster graph (Sigma.js or Cytoscape.js) limited
+     to the top few thousand edges;
+  5. "where else is this?" for any file or directory;
+  6. later, the cleanup plan builder (rules, preview of the freed bytes, verifier result,
+     apply with journal and undo), and scan control with progress (SSE or WebSocket).
+- **Security of a local server that can delete files.** Bind to `127.0.0.1`/`::1` only; a
+  random per-launch token in the URL, exchanged for an `HttpOnly; SameSite=Strict` cookie (as
+  Jupyter does); `TrustedHostMiddleware` restricted to loopback names (DNS rebinding); `Origin`
+  check and a custom header on state-changing requests (CSRF), no permissive CORS; destructive
+  operations take catalog ids (never client paths) and are re-validated server-side (I8), with
+  an append-only audit table.
+- **Stack choice.** `python3-fastapi` + `python3-uvicorn` (Debian 13) for the local server,
+  and a Svelte single-page application (decision 9) with ECharts. Neither Svelte nor ECharts is
+  packaged in Debian 13 (only an old D3, 3.5): the front-end is built at development time with
+  npm and only its static files are shipped in the `.deb`, so that the runtime stays
+  Debian-only (point to confirm in section 4). FastAPI is the stack of this repository's pyscaff
+  templates, but those templates generate multi-user, deployable apps (JWT auth, Alembic,
+  PostgreSQL); a local single-user tool needs none of that: reuse their conventions, not the
+  templates. NiceGUI and Streamlit are not packaged in Debian 13 (decision 8). A Textual TUI
+  (`python3-textual`, packaged) is a good complement for review over SSH, not the main
+  interface.
+
+### 2.8 Dependencies and Debian 13 Packaging (P2)
+
+- **Runtime dependencies: Debian 13 packages only** (decision 8; no PyPI, no `pipx`, no
+  `uv`), on Debian's Python 3.13 (decision 10). Core: the standard library (`os.scandir`,
+  `hashlib`, `sqlite3`, `concurrent.futures`, `argparse`, `logging`). Optional extras, all in
+  Debian 13: `python3-xxhash` (3.2.0, prefilter), `python3-numpy` (2.2.4, columnar analysis),
+  `python3-scipy` (1.15.3) / `python3-highspy` (1.10) or `python3-pulp` + `coinor-cbc`
+  (planner), `python3-textual` (2.1.2, TUI), `python3-fastapi` (0.115) + `python3-uvicorn`
+  (0.32, web server), later `python3-mutagen` (1.47), `python3-acoustid` +
+  `libchromaprint-tools`, `python3-pil` (near-duplicates). Not available, hence not used:
+  `blake3` (SHA-256 instead), `ortools` (HiGHS or CBC instead), `imagehash` (a dHash is a few
+  lines with Pillow + numpy), `datasketch` (not needed), `duckdb` (not needed). Code and
+  tests target Debian's versions, which are frozen for the whole Debian 13 cycle.
+- **Installation:** a `.deb` built from the repository with `dh-python` +
+  `pybuild-plugin-pyproject` (`apt install ./pydfm_4.0_all.deb` pulls the dependencies);
+  developers run from the source tree with the system interpreter. (`pip` on Debian refuses to
+  install into the system environment anyway, PEP 668.)
+- **Running in a Podman container: not retained** (it was the only way to keep PyPI and
+  Python 3.14). With a plain bind mount (`-v /data:/data:ro`), there is no performance cost:
+  same kernel, same page cache, the user-namespace mapping is applied by the kernel at access
+  time, without any per-file preparation (the benchmarks of 2.9 ran this way). The slow first
+  starts proportional to the number of files come from other mechanisms, and two of them are
+  *dangerous* for pydfm: the `:U` volume option (recursive `chown` of the mounted tree) and
+  SELinux relabeling (`:z`/`:Z`, recursive extended attributes) rewrite every file of the
+  host volume, changing ownership or labels and the `ctime` of every file (which would also
+  invalidate every cached hash). The other slow starts concern the image, not the data:
+  per-user-namespace copies of the image layers with the `vfs` storage driver or old Podman
+  versions, the copy-up of a named volume mounted on a non-empty directory of the image, VS
+  Code's `updateRemoteUserUID` layer. Other limits: files owned by unmapped host users (root,
+  other accounts) appear as `nobody` (65534) inside the container, so pydfm would record
+  wrong owners; Podman's default `pids_limit` (2048 here) counts threads; inotify limits are
+  shared with the host user; plus the frictions of a desktop tool in a container (command
+  lines, container paths, no `/dev/disk/by-uuid`, host Trash invisible). The open-file limit is
+  not a constraint (pydfm keeps a few dozen files open; 524,288 allowed here).
+- **Reference tools packaged in Debian 13** (to cross-check pydfm's file-level results in
+  tests): `rmlint` 2.10.2, `jdupes` 1.28, `fdupes` 2.3.2, `rdfind` 1.6, `czkawka-cli` 8.0,
+  `duperemove` 0.11.2 (fclones is not packaged).
+
+### 2.9 Benchmarks (development machine, 2026-11-28)
+
+**Conditions.** Intel i5-12400F (6 cores, 12 threads, SHA and AVX2 extensions), 125 GB of RAM,
+Linux 6.12, Python 3.14.10 (Debian's 3.13.5 gives the same hash speeds). Storage: Samsung 990
+PRO NVMe → dm-crypt (LUKS2) → LVM → ext4 → overlayfs; no HDD and no SATA SSD reachable from
+the devcontainer. No root: cold reads were obtained by evicting each file with
+`posix_fadvise(DONTNEED)` (verified on the device counters), but the metadata cache could not be
+dropped. Other jobs ran at the same time: figures are best or median of 3–5 runs (±10 %).
+Synthetic trees of about 30 files per directory. Estimates are marked *(est.)*. The scripts
+lived in the session's scratch directory: batch 2 should version them (e.g. `benchmarks/`) and
+rerun them on the real disks.
+
+**Current pydfm, phase by phase** (warm cache, `--nodb`, files of 1–64 KiB):
+
+| Files (directories) | Walk + MD5 | Likeness | All other phases | Peak RSS |
+|---|---|---|---|---|
+| 10,062 (343) | 0.38 s | 3.5 s | 0.02 s | 33 MiB |
+| 30,007 (1,012) | 1.03 s | 32.2 s | 0.1 s | 128 MiB |
+| 100,323 (3,382) | 3.54 s | 364 s | 0.9 s | 1,117 MiB |
+| 300,012 (10,041) | 10.5 s | stopped (est. 55 min, 6.5 GB) | 0.4 s | 260 MiB before likeness |
+
+Walk + hash is linear (34–37 µs per small file, ≈ 6 µs of which are `stat` calls): about 350 s
+and 5 GB for 10⁷ small files with a warm cache *(est.)*, cold I/O on top. The likeness phase is
+exactly quadratic (64–69 µs and 126–130 bytes per pair, see E1). The cache: never hits, +55 % /
++75 % of run time, 860 bytes per entry, quadratic clearing (D1, D5, D6).
+
+**Hashing**, CPU only, one thread, in memory (GB/s):
+
+| MD5 | SHA-1 | SHA-256 | SHA-512 | BLAKE2b | SHA3-256 | BLAKE3 (multi-thread) | xxh3-64 / 128 |
+|---|---|---|---|---|---|---|---|
+| 0.94 | 2.32 | 2.10 | 0.93 | 1.06 | 0.62 | 4.27 (19.2) | 20.9 / 21.0 |
+
+Reading by 4 KiB chunks instead of 1 MiB costs only 3–5 % with MD5.
+
+**Cold reads on the NVMe.** 16 files of 256 MiB (GB/s):
+
+| Threads | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| read only | 1.41 | 2.68 | 4.17 | 3.85 | 3.66 |
+| read + MD5 | 0.56 | 1.11 | 2.15 | 3.73 | 3.45 |
+| read + xxh3-128 | 1.37 | 2.46 | 3.84 | 3.78 | 3.68 |
+| read + BLAKE3 | ≈ 0.87 | 2.02 | 3.45 | 4.39 | 3.63 |
+
+50,000 files of 64–320 KiB (mean 197 KiB, 9.8 GB), files per second:
+
+| Workers | read only | MD5 | xxh3-128 | BLAKE3 |
+|---|---|---|---|---|
+| 1 thread | 1,661 | 583 | 1,727 | 1,171 |
+| 4 threads | 5,817 | 2,231 | 5,596 | 4,345 |
+| 16 threads | 19,031 | 19,124 | 18,791 | 19,106 |
+| 32 threads | 18,686 | 18,439 | 19,659 | 18,676 |
+| 64 threads | 17,697 | 17,845 | 17,872 | 17,277 |
+| 12 processes | 14,750 | 14,184 | 15,013 | 14,491 |
+
+Caveat: with 1 or 4 workers, the per-file latency of MD5 and BLAKE3 (≈ 1.7 ms) is twice what
+the read time plus the hashing time predict (≈ 0.8 ms), and higher than with 16 workers:
+probably CPU power states (idle cores at 800 MHz between I/Os) or the concurrent jobs. The
+low-concurrency figures are to be rechecked in batch 2.
+
+Head + tail (2 × 4 KiB) vs whole file, MD5, files/s: 3,297 vs 567 with one thread; 12,605 vs
+19,006 with 16 threads; 20,042 vs 6,230 with 8 processes. Python ceilings per file (warm cache,
+same files): one thread does at most 131k `open`+`fstat` or 47k whole reads per second, and
+threads stop scaling beyond 4 on such cheap operations; 8 processes reach 469k and 106k.
+
+**Metadata walk** (3·10⁵ files, warm): current code 6.35 µs/file (63 s per 10⁷ files);
+`scandir` + one `lstat` 2.71 µs (27 s); 4–8 threads 4.9–5.2 µs (slower); 4–8 processes about
+1 µs (≈ 10 s, optimistic: start-up included, counts only).
+
+**RAM at 10⁷ entries** (measured): current dicts 3.05 GiB; tuples `(parent, name, digest)`
+2.23 GiB; `__slots__` objects 2.98 GiB (no better than tuples); `array` columns + list of names
+1.02 GiB; `array` columns + one names blob 0.52 GiB; numpy columns + list of names 1.26 GiB
+(grouping by a 128-bit digest with `argsort`: 18.8 s); SQLite 1.1 GB on disk for about 70 MiB of
+RSS (bulk load ≈ 10⁶ rows/s, `GROUP BY digest` 0.93 s, point lookup ≈ 5 µs).
+
+**Prototype of the corrected analysis (2.3)**, reading excluded, one thread: 10⁵ files in
+0.1 s (64 MB), 10⁶ in 1.1 s (289 MB), 10⁷ in 17.2 s (2.45 GB).
+
+### 2.10 Proposed Roadmap
+
+Each phase starts with its tests and ends with all of them passing; the order follows the
+priorities (integrity, then scale, then comfort).
+
+| Phase | Content | Fixes | Exit criterion |
+|---|---|---|---|
+| **0. Safety net** | Regression tests for every scenario of the appendix (`xfail` first), oracle and property-based tests, golden reports; modernization and standalone project (2.2: `pyproject.toml`, `src/` layout, `pydfm` entry point, one library API, type hints, `black`, `isort`, `mypy`, `pylint`, `justfile`, own `.devcontainer/`, `CLAUDE.md`/`AGENTS.md`, `.claude/skills/`, CI in `debian:trixie`, `.deb` packaging); removal of the obsolete Debian packaging and of `misc/tools/check`, metadata cleanup, `TODO.md` merged into this plan. | T1–T4, G2, G4, H1, H2, H5, H7, H9 | Every verified defect is an automated test. |
+| **1. A correct read-only analyzer** | I1–I5, I7, I9 (error recording and exit statuses); exact directory identities and maximal groups (2.3); the new report (sizes, ordering, kinds of match, errors, internal duplicates, empty items) and JSON output; the quadratic likeness phase and the never-hitting `dbm.dumb` cache are *removed* (replaced in phases 4 and 2); the Tk GUI removed (decision 11); code and docstrings in English. | A1–A8, A10, A11, B1–B3, C1–C5, C7, C8, D1, D3–D7 (by removal), E1 (by removal), E5, E7, E10, F1, F2, F4–F8, G3 (by removal), H4, H6 | All regression and oracle tests pass; never a duplicate claim on incomplete or aliased data. |
+| **2. Catalog and incremental scans** | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
+| **3. Scale and speed** | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
+| **4. Similarity and containment** | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
+| **5. Web UI** | `pydfm serve` (2.7), and possibly the Textual TUI. | | Usable on the developer's largest catalog. |
+| **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer. | A12 | The verifier proves the "never the last copy" invariant on every plan. |
+| **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
+
+The documentation (H3) is updated at the end of every phase; the README gets its usage section
+and an explanation of the detection algorithm with phase 1.
+
+## 3. Prospective: Changes of Technical Stack
+
+Reference point: the *corrected* Python version of section 2 (I/O funnel, device-aware
+threads, SQLite catalog), not the current code.
+
+### 3.1 Where the Time Goes Once the Algorithm Is Right
+
+Order of magnitude for an 8 TB volume of 10⁷ files with 10 % of redundant paths, with the
+corrected Python version (model of 2.4.1 and measured ceilings of 2.9):
+
+| Phase | HDD | SATA SSD | NVMe | Does the language matter? |
+|---|---|---|---|---|
+| Metadata scan, cold | seek-bound; hours if unordered (to be measured) | minutes *(est.)* | minutes *(est.)* | no: device latency |
+| Metadata scan, warm (rescans) | ≈ 30 s with one process, ≈ 10 s with several | same | same | a little: a native walker would take a few seconds |
+| Content reads, first scan (funnel) | ≈ 10 h *(model: adaptive, sorted by physical offset)* | ≈ 50 min *(model)* | ≈ 15 min (measured ceilings: 3.8 GB/s, 20k files/s) | only on NVMe, for the head + tail pass: Python's per-file overhead caps it at 12–22k files/s, far below the device's random-read capacity |
+| Analysis (2.3) | 17 s | 17 s | 17 s | no |
+| Rescan, nothing changed | metadata only: ≈ 1 min if the metadata cache is warm (128 GB), hours if cold (to be measured) | ≈ 1 min | ≈ 1 min | barely |
+
+So a native engine would save almost nothing on an HDD, about 10 % on a SATA SSD, and perhaps
+half of the first scan on an NVMe (mostly the head + tail pass, which a native engine could run
+at the device's random-read rate), i.e. 5–10 minutes.
+What a native language really brings is elsewhere: compact memory by default, no GIL to work
+around, and a single binary.
+
+The lesson of the existing tools agrees: on the fclones author's benchmark (1.46·10⁶ files,
+316 GB, NVMe, cold cache), the C tools jdupes, fdupes and rdfind (5–6 min) are as far behind
+fclones (35 s, Rust) as the Python dupeGuru (7 min 50 s), while the C rmlint (2 min 28 s) is
+close to the Rust czkawka (2 min 09 s); on an independent HDD benchmark (1.5·10⁵ files, cold),
+the C dupd (49 s) beats fclones (124 s). **The algorithm and the I/O strategy dominate; the
+language comes second**, except for very large numbers of small files on fast SSDs, where the
+per-file overhead of the interpreter becomes visible.
+
+### 3.2 Candidates
+
+| Option | What it brings over corrected Python | What it costs |
+|---|---|---|
+| **Hybrid Python + Rust** (PyO3 + maturin) | The hot loop (parallel walk, `lstat`, ordered reads, hashing) in Rust without the GIL, writing compact records straight into the catalog; Python keeps the analysis, the planner (SciPy/HiGHS), the web server and the tests. Proven pattern (`blake3`, `pydantic-core`, `polars` are built this way). | Two languages, an FFI boundary to design (batches, not one Python object per file), and, with decision 8, a compiled `.deb` (`python3-maturin` 1.8.3 and `cargo` are packaged in Debian 13; the Rust crates must then be vendored or come from Debian). |
+| **Full Rust rewrite** | Everything above, plus a single static binary, compact memory everywhere (a file record in a few tens of bytes), strong typing for an integrity-critical tool, existing reference code (fclones: per-device pools, FIEMAP ordering, reflink). `cargo` 1.85 is packaged in Debian 13. | A rewrite, slower iteration on the analysis and the UI (the web frontend stays a JS SPA anyway), smaller pool of contributors. |
+| **Go** | Simpler language, goroutines well suited to concurrent I/O, fast builds, static binaries, an excellent standard HTTP server for the UI, `fastwalk` (parallel walk), CGo-free SQLite (`modernc.org/sqlite`). `golang` 1.24 is packaged in Debian 13. | Garbage-collected memory (more than Rust), no easy embedding into Python (a separate process), thinner ecosystem for FIEMAP/dedupe ioctls. |
+| **Reuse fclones as the file-level engine** | A battle-tested funnel with per-device pools and HDD ordering, for free: `fclones group --format json` gives the duplicate groups and every other file is unique; pydfm keeps the directory layer, the similarity analysis, the planner and the UI. | An external binary (not packaged in Debian), no byte-by-byte verification (pydfm must verify before acting anyway), a weaker cache validation (mtime in ms + length), and pydfm still needs its own metadata scan (types, errors, directory structure): only the hashing stage is saved. |
+| C, C++, Zig | Nothing that Rust does not bring more safely. | Memory safety, productivity. |
+
+### 3.3 Recommendation
+
+1. **Build the corrected Python version first.** It fixes every integrity defect and most of
+   the performance gap, since the bottlenecks are the storage and the algorithm. Keep a strict
+   boundary: the scan engine writes the catalog, everything else reads it.
+2. **Measure on the real volumes** (batch 2 below) against the device limits and against
+   fclones/rmlint on the same trees.
+3. **If, and only if,** the Python scan stays far from the device limits (typically on NVMe with
+   millions of small files), write the scan engine in Rust behind the same catalog schema, as a
+   PyO3 module (or a standalone binary writing the catalog). This hybrid is the most pragmatic
+   step: it targets the only part where the language matters and keeps the Python ecosystem for
+   the rest.
+4. A full rewrite (Rust, or Go if simplicity matters more than peak efficiency) only makes sense
+   if pydfm should become a single self-contained binary or a long-running service.
+
+## 4. Decisions (answers of the developer, 2026-11-28)
+
+1. **File systems: ext4.** Nothing in pydfm requires another one. What btrfs or XFS (with
+   reflink, the default of current `mkfs.xfs`) would add: deduplication by shared extents
+   (`FIDEDUPERANGE`), the safest possible action since the kernel compares the bytes itself and
+   every path keeps working; and on btrfs, data checksums (bit-rot detection), snapshots (an
+   undo point before a cleanup) and cheap change listings (`find-new`, `send --no-data`). On ext4
+   the actions are limited to the Trash, a quarantine directory, or hard links. Changing the
+   file system of an existing volume is a migration of its own, not worth it for pydfm alone.
+2. **Disks: internal SATA and NVMe.** No USB bridge to work around; the HDD strategy stays
+   supported but is not the priority.
+3. **Actions:** approved by the user (possibly by batch), or automatic only if easily
+   reversible; integrity first. This is I8: plan → verifier → user approval → apply with a
+   journal; on ext4, "reversible" means Trash or quarantine, never a direct `unlink`.
+4. **Duplicates are defined by contents only** (names ignored), with side effects handled and
+   reported (names, structure, hard links, symlinks, metadata that would be lost): the C
+   relation of 2.3.1, the N relation only as a label in the report.
+5. **Re-hash only when the metadata says the file changed.** Agreed: it is I6. One correction:
+   the mtime alone is not enough (tag editors, `rsync -t`, `cp -p`, `touch -r` restore it, and
+   the coarse timestamps of Linux 6.12 make "modified just after hashing" invisible), hence
+   size + `mtime_ns` + `ctime_ns` + inode, and the racy-timestamp rule. The question was about
+   something else: should the first scan hash *every* file (complete inventory), or only the
+   files that may have a duplicate (the funnel of 2.3.2, which skips files of unique size)? With
+   answer 6, this matters (see there). **Decided:** three levels, chosen per volume, with the
+   difference explicit in every interface:
+   - *Preview* (metadata only, minutes, no read): groups by size and name, labelled
+     "unverified";
+   - *Analysis* (the funnel): exact duplicates among the volumes known to the catalog, reading
+     only what can be a duplicate;
+   - *Inventory*: every file fully hashed; needed for a volume that will be unplugged (answer
+     6), and allows later bit-rot checks.
+   Analysis and Inventory are *equally exact* for the volumes present: they differ by coverage
+   for future comparisons, not by reliability (avoid calling Analysis "quick" in the UI). The
+   catalog records the hash state of every file (none, partial, full) and the mode of every
+   volume; unplugged inventoried volumes take part in the size groups (a new file whose size
+   matches theirs gets hashed); a comparison involving an unplugged volume that was only
+   analyzed reports "N files of volume X never hashed: uniqueness not established", never
+   "unique". An analyzed volume can be upgraded to an inventory incrementally. Default:
+   Inventory for volumes declared removable or backup, Analysis otherwise.
+6. **One central catalog in the user's home, remembering unplugged disks.** Understood
+   correctly. Consequences: volumes identified by file-system UUID with paths relative to the
+   mount point (2.5); pydfm follows the XDG Base Directory specification (no more `~/.pydfm*`):
+   the catalog lives in `$XDG_DATA_HOME/pydfm/`, i.e. `~/.local/share/pydfm/` (data, not cache: it holds
+   the only knowledge of unplugged disks, so it must be backed up and not be wiped like a
+   cache); and to answer "is this file also on my unplugged backup disk?", the files of that
+   disk must have been fully hashed while it was plugged in, even those whose size was unique
+   at that time: hence the inventory mode of answer 5.
+7. **Near-duplicates: later, not in the MVP.** Metadata-only differences (tags, EXIF) in a
+   version after the MVP: no vector database needed, a second "payload" hash that skips the tags is enough
+   (2.3.8). Content differences (re-encoding) even later: perceptual hashes and audio
+   fingerprints are compact binary codes searched by Hamming distance (BK-tree or multi-index
+   hashing), which fits in RAM at 10⁷ files; a vector database (or a library such as FAISS)
+   only becomes useful for semantic similarity with learned embeddings.
+8. **Dependencies: Debian 13 packages only** (no PyPI, no `pipx`, no `uv`). The first answer
+   allowed PyPI for reputable and actively maintained libraries; it was revised once running
+   pydfm in a Podman container was ruled out (2.8): pydfm must install natively on Debian 13.
+   Consequences in 2.8 (SHA-256 instead of BLAKE3, HiGHS or CBC instead of CP-SAT, a `.deb`
+   package, development tools from Debian too).
+9. **CLI + JSON first, maybe a TUI, then a Svelte web UI; the business core is an independent
+   Python library.** Adopted: a `pydfm` library (scan, catalog, analysis, plans, without any UI
+   dependency) with a documented API returning plain data, and thin front-ends on top (CLI,
+   TUI, web server). Yes, it eases a partial move to Rust: the engine can be replaced behind
+   the same API and the same catalog schema (3.3).
+10. **Python 3.13**, Debian 13's interpreter (`requires-python >= 3.13`). The first answer was
+    3.14; revised with decision 8. What 3.14 would have brought is mostly the officially
+    supported free-threaded build (threads running Python code in parallel), worth a few
+    minutes per 10⁷ files on NVMe and nothing on HDD, and processes give the same parallelism
+    on 3.13 (2.4.2); `asyncio` brings nothing for file I/O. The code does not rely on the GIL,
+    and is also tested on 3.14 so that the next Debian release is a non-event.
+11. **Yes:** keep the PyPI name `pydfm`, next version `4.0`, remove the Tk GUI, the Debian
+    directory and `TODO.md`. **Decided:** a single command `pydfm` with subcommands
+    (`pydfm scan`, `pydfm report`, later `pydfm tui` and `pydfm serve`), the TUI and web
+    front-ends as optional parts whose dependencies are `Recommends`/`Suggests` of the `.deb`
+    (or separate binary packages), and no `pydfm-nox` alias: 4.0 is a major version, and the old command has had practically no users
+    since 2017. A `-cli` suffix would only be useful if the bare name were taken by another
+    front-end.
+12. **Yes:** a Rust component is acceptable later, if the measurements call for it.
+13. **Content hash: SHA-256 by default** (I4). Collision resistance against attacks is not the
+    goal in itself, but speed is not the bottleneck either: one core of SHA-256 is 4–10 times
+    faster than an HDD or a SATA SSD, and on NVMe every hash measured (MD5, twice slower than
+    SHA-256 here, included) reached the device ceiling with 8–16 threads; a full inventory of
+    8 TB costs about one core-hour, hidden behind the 35 minutes of reading. SHA-256 also
+    resists the publicly circulating colliding files and is interoperable. Configurable and
+    recorded in the catalog; xxh3-128 as an option for CPUs without SHA acceleration (where
+    SHA-256 drops to 0.4–0.5 GB/s per core), xxh3 for the head + tail prefilter, never a 64-bit
+    hash for identity; byte-by-byte comparison before any action whatever the algorithm. To
+    check in batch 2: SHA-256 at the cold NVMe ceiling (deduced from MD5, not measured).
+
+**Still open:** the web UI (phase 5) is to be written in Svelte (decision 9), whose build tools
+come from npm, not Debian: building the static files at development time and shipping only
+the result in the `.deb` keeps the runtime Debian-only; to be confirmed when phase 5 starts.
+
+## 5. Proposed Next Batches
+
+1. **Batch 1 (done):** this analysis, `CLAUDE.md` and this plan.
+2. **Batch 2: decisions and measurements on real hardware.** Section 4 answered; measure the
+   current and reference tools on a copy (or a read-only mount) of a real volume, on the real
+   disks (an HDD in particular: the devcontainer only sees an NVMe and has no root for
+   `drop_caches`). The devcontainer image now provides the reference tools (`rmlint`,
+   `jdupes`, `fdupes`, `rdfind`, `czkawka-cli`, `fclones`), `hyperfine`, `fio`, `iostat` and the
+   Rust toolchain (Go and Redis are not needed). Cold-cache figures still need root
+   (`drop_caches`): run those on the host. Version the scripts of
+   this analysis on the way (reproduction harness, random oracle, prototype, benchmarks): they
+   were written in a temporary directory.
+3. **Batch 3 onwards:** the phases of the roadmap (2.10), one phase per batch, each starting by
+   its tests.
+
+## Appendix: Reproduction Campaign (2026-11-28)
+
+Each defect tagged *[verified]* was reproduced by building a minimal tree in a scratch
+directory and running `PYTHONPATH=. python3 scripts/pydfm-nox --nodb <tree>` (or with a scratch
+`--db`, or `HOME` redirected to a scratch directory for the default cache). The statistics on
+random trees (section 1 introduction, B1, B3) come from a brute-force oracle written during the
+same analysis, to be rewritten as the property-based tests of 2.2. The scenarios, to be turned
+into regression tests (T3):
+
+| Case | Tree | Result of pydfm 3.0.dev3 | Defects |
+|---|---|---|---|
+| symlinked root | `data/`, `data_link -> data`, args `data data_link` | `data == data_link` | A1 |
+| bind mount | `mount --bind data data_bind` (`unshare -Urm`) | `data == data_bind`; same `(st_dev, st_ino)` | A1 |
+| unreadable subdir | `P1 = P2 + secret/` (mode 000) | `P1 == P2`, one warning | A2, B2 |
+| unreadable root | `ur` (mode 000) given with `u1 == u2` | `ur` skipped without any warning, exit 0 | A2, B2 |
+| symlink | `P1 = P2 + link` | `P1 == P2` | A3 |
+| special files | `P1 = {fifo, socket}`, `P2 = {2 empty files}` | `P1 == P2` | A4 |
+| empty dir vs empty file | `P1 = {x/}`, `P2 = {x}` | `P1 == P2` | A5 |
+| digest as content | `P1 = {S/{empty}}`, `P2 = {F = "d41d8cd9..."}` | `P1 == P2` | A6 |
+| MD5 collision | Wang et al. 2004 pair in `A/` and `B/` | `A == B` | A7 |
+| names differ | same 2 contents, different names | `P1 == P2`, nothing said | A10 |
+| hard links | `a/song.mp3`, `b/song.mp3` same inode | reported as duplicate | A11 |
+| hard-linked tree | `cp -al snap snap_copy` | `snap == snap_copy`, "DUPLICATED DIRECTORY" | A11 |
+| internal duplicates | `P == Q`, each with `f == g` and `sub1 == sub2` | only `P == Q` | B1 |
+| root member | `R1 == R2`, root `R3` = copy of `R1/sub` | only `R1 == R2`; `R3` nowhere | B1 |
+| EXAMPLE2 | docstring of `remove_redundant_entries` | redundant file groups | B3 |
+| unreadable file | one file mode 000 | `PermissionError`, no report | C1 |
+| file moved during scan | 4 × 400 MB sparse files, a file renamed after 0.6 s | `FileNotFoundError`, no report | C2 |
+| symlink + duplicates | `P1 != P2` sharing a file, symlink in P1 | `KeyError`, no report | C3 |
+| unreadable subdir + duplicates | same with `secret/` | `KeyError`, no report | C4 |
+| non-UTF-8 name | `caf\xe9.txt` | crash with the cache; crash on print with `en_US.UTF-8` | C5 |
+| cache | 2 runs, same `--db` | 3/3 files rehashed on run 2 | D1 |
+| `--db` | non-existent path | `error: ... is not a file` | D3 |
+| empty items | 4 projects with `.keep` and `build/cache/` | `build/` dirs "duplicated", projects 50 % alike | F2 |
+| newline in a name | `b/x\nc/report.txt` | printed as two paths | F4 |
+| atime | file with atime 3 days old | atime updated by the scan | E10 |
