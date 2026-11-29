@@ -1,0 +1,298 @@
+"""Test support: build trees on disk, run the analysis and read its result.
+
+The tests state their expectations through :class:`Result` (the groups that the analysis
+claims to be duplicates, as paths relative to a base directory, its errors, labels and
+sizes), never through the report text, so that they survive the rewrite of the analysis
+(phase 1 of PLAN.md): only this module has to follow the library API. What the current
+version cannot express (labels, sizes, containment) is left empty or ``None``, and the tests
+that need it are marked ``xfail``.
+
+Run as a script, it prints the claimed groups as JSON (used by the tests that must run the
+analysis in another process, e.g. inside a user namespace)::
+
+    python3 tests/support.py BASE ROOT...
+"""
+
+import contextlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import warnings
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+import pydfm.core
+from pydfm import file_hash
+from pydfm.core import analyze, report
+
+TESTS_DIR = Path(__file__).resolve().parent
+DATA_DIR = TESTS_DIR / "data"
+# Directory holding the "pydfm" package under test (src/, or the build directory of pybuild).
+PACKAGE_PARENT_DIR = Path(pydfm.core.__file__).resolve().parent.parent
+
+# The digest of the empty content, as an MD5 hex string.
+MD5_EMPTY = "d41d8cd98f00b204e9800998ecf8427e"
+
+# A well-known MD5 collision (Wang, Feng, Lai and Yu, 2004): two different 128-byte messages
+# with the same MD5 digest (79054025255fb1a26e4bc422aef54eb4).
+MD5_COLLISION = (
+    bytes.fromhex(
+        "d131dd02c5e6eec4693d9a0698aff95c2fcab58712467eab4004583eb8fb7f89"
+        "55ad340609f4b30283e488832571415a085125e8f7cdc99fd91dbdf280373c5b"
+        "d8823e3156348f5bae6dacd436c919c6dd53e2b487da03fd02396306d248cda0"
+        "e99f33420f577ee8ce54b67080a80d1ec69821bcb6a8839396f9652b6ff72a70"
+    ),
+    bytes.fromhex(
+        "d131dd02c5e6eec4693d9a0698aff95c2fcab50712467eab4004583eb8fb7f89"
+        "55ad340609f4b30283e4888325f1415a085125e8f7cdc99fd91dbd7280373c5b"
+        "d8823e3156348f5bae6dacd436c919c6dd53e23487da03fd02396306d248cda0"
+        "e99f33420f577ee8ce54b67080280d1ec69821bcb6a8839396f965ab6ff72a70"
+    ),
+)
+
+IS_ROOT = os.geteuid() == 0
+skip_if_root = pytest.mark.skipif(IS_ROOT, reason="root ignores file permissions")
+
+
+# TREES ########################################################################
+
+
+@dataclass(frozen=True)
+class Symlink:
+    """A symbolic link to ``target`` (never followed by the analysis)."""
+
+    target: str
+
+
+@dataclass(frozen=True)
+class HardLink:
+    """A hard link to the file at ``target``, relative to the base of :func:`make_tree`."""
+
+    target: str
+
+
+@dataclass(frozen=True)
+class Fifo:
+    """A named pipe."""
+
+
+@dataclass(frozen=True)
+class Socket:
+    """A UNIX domain socket."""
+
+
+@dataclass(frozen=True)
+class Unreadable:
+    """A directory holding ``entries``, made unreadable (mode 000) once filled."""
+
+    entries: "Mapping[str, Entry]" = field(default_factory=dict)
+
+
+type Entry = bytes | str | Mapping[str, Entry] | Symlink | HardLink | Fifo | Socket | Unreadable
+"""A file (bytes or text content), a directory (mapping of names to entries), or else."""
+
+
+def make_tree(base: Path, spec: Mapping[str, Entry]) -> list[Path]:
+    """Create the entries of ``spec`` in ``base`` (created if needed).
+
+    Return the directories made unreadable (deepest first): callers must give them their
+    permissions back (:func:`restore_permissions`) before removing the tree.
+    """
+    unreadable: list[Path] = []
+    _make_entries(base, base, spec, unreadable)
+    return unreadable
+
+
+def _make_entries(
+    base: Path, directory: Path, spec: Mapping[str, Entry], unreadable: list[Path]
+) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, entry in spec.items():
+        path = directory / name
+        match entry:
+            case bytes():
+                path.write_bytes(entry)
+            case str():
+                path.write_text(entry, encoding="utf-8")
+            case Symlink(target):
+                path.symlink_to(target)
+            case HardLink(target):
+                os.link(base / target, path)
+            case Fifo():
+                os.mkfifo(path)
+            case Socket():
+                make_socket(path)
+            case Unreadable(entries):
+                _make_entries(base, path, entries, unreadable)
+                path.chmod(0)
+                unreadable.append(path)
+            case _:
+                _make_entries(base, path, entry, unreadable)
+
+
+def make_socket(path: Path) -> None:
+    """Create a UNIX domain socket file at ``path`` (whatever its length)."""
+    # AF_UNIX addresses are limited to about 107 bytes: bind a relative name.
+    with contextlib.chdir(path.parent), socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(path.name)
+
+
+def restore_permissions(paths: Sequence[Path]) -> None:
+    """Give back their permissions to directories made unreadable (deepest first)."""
+    for path in reversed(paths):  # Parents first, or their children cannot be reached.
+        path.chmod(0o700)
+
+
+# ANALYSIS #####################################################################
+
+
+@dataclass
+class Result:  # pylint: disable=too-many-instance-attributes
+    """What an analysis claims, with paths relative to ``base``."""
+
+    base: Path
+    dir_groups: list[frozenset[str]]
+    """Groups of directories claimed to be duplicates, in report order."""
+    file_groups: list[frozenset[str]]
+    """Groups of files claimed to be duplicates, in report order."""
+    likeness: dict[frozenset[str], float]
+    """Likeness (percent) of the pairs of directories reported as similar."""
+    dir_identities: dict[str, str]
+    """Identity (digest) of every directory found, before any grouping."""
+    errors: list[str]
+    """Errors and warnings of the run (the current version only emits warnings)."""
+    report: str
+    """The text report."""
+    labels: dict[frozenset[str], frozenset[str]] = field(default_factory=dict)
+    """Labels of the claimed groups ("names-differ"...): not available before phase 1."""
+    sizes: dict[frozenset[str], int] = field(default_factory=dict)
+    """Size in bytes of the members of each claimed group: not available before phase 1."""
+    lost_contents: dict[str, int] | None = None
+    """Containment (PLAN.md, 2.3.5): not available before phase 4."""
+
+    @property
+    def groups(self) -> list[frozenset[str]]:
+        """All the claimed groups, directories first."""
+        return self.dir_groups + self.file_groups
+
+    def claimed(self, *paths: str) -> bool:
+        """Whether ``paths`` are claimed to be duplicates of each other (same group)."""
+        wanted = set(paths)
+        return any(wanted <= group for group in self.groups)
+
+    def claimed_paths(self) -> set[str]:
+        """Every path that is a member of a claimed group."""
+        return set().union(*self.groups)
+
+
+def run_analysis(base: Path, roots: Sequence[str], db_path: Path | None = None) -> Result:
+    """Analyze the trees ``base/root`` for each root (relative paths, or ``.``)."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        paths = [os.path.join(base, root) for root in roots]
+        analysis = analyze(paths, None if db_path is None else str(db_path))
+        text = report(analysis)
+
+    def rel(path: str) -> str:
+        return os.path.relpath(path, base)
+
+    def groups(digest_groups: Mapping[str, list[str]]) -> list[frozenset[str]]:
+        return [frozenset(rel(path) for path in paths) for paths in digest_groups.values()]
+
+    return Result(
+        base=base,
+        dir_groups=groups(analysis.duplicated_dirs),
+        file_groups=groups(analysis.duplicated_files),
+        likeness={
+            frozenset((rel(a), rel(b))): value
+            for (a, b), value in analysis.directory_likeness.items()
+            if 0 < value < 100
+        },
+        dir_identities={rel(path): digest for path, digest in analysis.dir_digests.items()},
+        errors=[str(warning.message) for warning in caught],
+        report=text,
+    )
+
+
+# INJECTION POINTS ###########################################################
+# They patch the current implementation and must follow it (phase 1 adds real hooks, I5).
+
+
+def record_content_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the path of every file whose content the analysis reads."""
+    reads: list[str] = []
+
+    def md5sum(file_path: str) -> str:
+        reads.append(file_path)
+        return file_hash.md5sum(file_path)
+
+    monkeypatch.setattr("pydfm.core.md5sum", md5sum)
+    return reads
+
+
+def before_stat(monkeypatch: pytest.MonkeyPatch, hook: Callable[[str], None]) -> None:
+    """Call ``hook(path)`` after a file has been listed and before it is stat'ed."""
+    original = os.path.getmtime
+
+    def getmtime(path: str) -> float:
+        hook(path)
+        return original(path)
+
+    monkeypatch.setattr(os.path, "getmtime", getmtime)
+
+
+def before_read(monkeypatch: pytest.MonkeyPatch, hook: Callable[[str], None]) -> None:
+    """Call ``hook(path)`` after a file has been stat'ed and before its content is read."""
+
+    def md5sum(file_path: str) -> str:
+        hook(file_path)
+        return file_hash.md5sum(file_path)
+
+    monkeypatch.setattr("pydfm.core.md5sum", md5sum)
+
+
+# COMMAND LINE ###############################################################
+
+
+def run_cli(
+    args: Sequence[str | os.PathLike[str]],
+    *,
+    cwd: Path,
+    home: Path,
+    env: Mapping[str, str] | None = None,
+    prefix: Sequence[str] = (),
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ``python3 -m pydfm ARGS`` with ``HOME`` redirected to ``home``.
+
+    The locale defaults to ``C.UTF-8``; ``env`` adds or overrides variables, and ``prefix`` is
+    prepended to the command line (e.g. ``unshare``).
+    """
+    full_env = child_env() | {"HOME": str(home), "LC_ALL": "C.UTF-8"} | dict(env or {})
+    command = [*prefix, sys.executable, "-m", "pydfm", *map(str, args)]
+    return subprocess.run(command, cwd=cwd, env=full_env, capture_output=True, check=False)
+
+
+def child_env() -> dict[str, str]:
+    """The environment of a Python child process importing the package under test.
+
+    Without the locale, XDG, Python and coverage (pytest-cov) variables of this process.
+    """
+    excluded = ("LC_", "XDG_", "PYTHON", "COV_CORE_")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(excluded) and k != "LANG"}
+    env["PYTHONPATH"] = os.pathsep.join([str(PACKAGE_PARENT_DIR), str(TESTS_DIR)])
+    return env
+
+
+def _main(argv: Sequence[str]) -> None:
+    base, *roots = argv
+    result = run_analysis(Path(base), roots)
+    print(json.dumps({"groups": [sorted(group) for group in result.groups]}))
+
+
+if __name__ == "__main__":
+    _main(sys.argv[1:])

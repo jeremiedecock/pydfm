@@ -1,0 +1,8 @@
+*** 1 DUPLICATED DIRECTORY ***
+
+test5/a1
+test5/a2
+
+*** NO DUPLICATED FILE ***
+
+--- warnings ---

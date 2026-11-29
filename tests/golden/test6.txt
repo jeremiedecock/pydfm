@@ -1,0 +1,8 @@
+*** NO DUPLICATED DIRECTORY ***
+
+*** 1 DUPLICATED FILE ***
+
+test6/chinese_file_name_汉字.txt
+test6/latin_file_name_éèêç.txt
+
+--- warnings ---

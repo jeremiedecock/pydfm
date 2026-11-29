@@ -16,11 +16,8 @@ Contents:
    intro
    developer
 
-* Web site: http://www.jdhp.org/projects_en.html#pydfm
-* Online documentation: http://pydfm.readthedocs.org
 * Source code: https://github.com/jeremiedecock/pydfm
 * Issue tracker: https://github.com/jeremiedecock/pydfm/issues
-* PyDuplicateFileManager on PyPI: https://pypi.python.org/pypi/pydfm
 
 
 Indices and tables
@@ -47,5 +44,5 @@ PyDuplicateFileManager is provided under the terms and conditions of the
 
     .. include:: ../LICENSE
 
-.. _Jérémie Decock: http://www.jdhp.org
+.. _Jérémie Decock: https://github.com/jeremiedecock
 .. _MIT license: http://opensource.org/licenses/MIT

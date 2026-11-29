@@ -1,0 +1,31 @@
+Source: pydfm
+Section: utils
+Priority: optional
+Maintainer: Jérémie Decock <jd.jdhp@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-sequence-python3,
+ pybuild-plugin-pyproject,
+ python3-all,
+ python3-setuptools,
+ python3-hypothesis <!nocheck>,
+ python3-pytest <!nocheck>,
+Standards-Version: 4.7.2
+Homepage: https://github.com/jeremiedecock/pydfm
+Vcs-Browser: https://github.com/jeremiedecock/pydfm
+Vcs-Git: https://github.com/jeremiedecock/pydfm.git
+Rules-Requires-Root: no
+
+Package: pydfm
+Architecture: all
+Depends:
+ ${misc:Depends},
+ ${python3:Depends},
+Description: find duplicated files and directory subtrees
+ PyDuplicateFileManager (pydfm) finds duplicated files, duplicated directory
+ subtrees (directories whose recursive content is identical) and similar
+ directories in one or several directory trees, and reports the top-most
+ duplicated subtrees instead of thousands of individual files.
+ .
+ This is a development version: its reports contain known false positives
+ and must not be taken as a proof that something can be deleted.

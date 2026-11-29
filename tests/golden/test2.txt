@@ -1,0 +1,40 @@
+*** 1 DUPLICATED DIRECTORY ***
+
+test2/e
+test2/f
+
+*** DIRECTORIES LIKENESS ***
+
+80.0%
+test2/a
+test2/c
+
+75.0%
+test2/b
+test2/c
+
+60.0%
+test2/a
+test2/b
+
+*** 5 DUPLICATED FILES ***
+
+test2/a/1
+test2/b/1
+test2/c/1
+
+test2/a/2
+test2/b/2
+test2/c/2
+
+test2/a/3
+test2/b/3
+test2/c/3
+
+test2/a/4
+test2/c/4
+
+test2/d/6.1
+test2/d/6.2
+
+--- warnings ---

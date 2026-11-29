@@ -1,0 +1,10 @@
+#!/usr/bin/make -f
+
+export PYBUILD_NAME = pydfm
+# Same Hypothesis examples on every build (reproducible builds), and no scale tests: their
+# time limits are meant for development machines, not for loaded build daemons.
+export HYPOTHESIS_PROFILE = ci
+export PYBUILD_TEST_ARGS = -m "not scale"
+
+%:
+	dh $@ --buildsystem=pybuild

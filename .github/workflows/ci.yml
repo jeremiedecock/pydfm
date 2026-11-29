@@ -1,0 +1,63 @@
+# Lint, type-check, test and package pydfm with Debian's own packages (PLAN.md, decision 8).
+#
+# GitHub has no Debian runner: the checks run in a Debian container started by hand rather
+# than in a `container:` job, because the bind-mount tests need two things a container job
+# cannot provide: a host setting (Ubuntu 24.04 restricts unprivileged user namespaces through
+# AppArmor) and a container without Docker's default AppArmor and seccomp profiles (they
+# forbid mount and unshare). The tests run as a non-root user: root ignores the permissions
+# that the tests of unreadable files and directories rely on.
+#
+# debian:testing previews the next Debian release (and its Python, decision 10); it may break
+# for reasons unrelated to pydfm, hence non-blocking.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:trixie", "debian:testing"]
+    continue-on-error: ${{ matrix.image == 'debian:testing' }}
+    env:
+      CI_SCRIPT: |
+        set -euxo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          black debhelper dh-python dpkg-dev git isort just mount mypy pybuild-plugin-pyproject \
+          pylint python3 python3-all python3-hypothesis python3-pytest python3-pytest-cov \
+          python3-setuptools util-linux
+        useradd --create-home ci
+        cp -a /src /home/ci/pydfm
+        chown -R ci:ci /home/ci/pydfm
+        runuser -u ci -- env HOME=/home/ci HYPOTHESIS_PROFILE=ci bash -euxo pipefail -c '
+          cd ~/pydfm
+          just lint
+          just mypy
+          just test -ra
+          just deb
+        '
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Allow unprivileged user namespaces (bind-mount tests)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Check in ${{ matrix.image }}
+        run: >-
+          docker run --rm
+          --security-opt apparmor=unconfined
+          --security-opt seccomp=unconfined
+          --volume "$PWD:/src:ro"
+          --env CI_SCRIPT
+          "${{ matrix.image }}"
+          bash -c "$CI_SCRIPT"

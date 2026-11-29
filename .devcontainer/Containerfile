@@ -1,0 +1,95 @@
+# Development container of pydfm: Debian 13 itself, with its system Python (python3 = 3.13)
+# and Debian packages only, so that the development environment *is* the target environment
+# (PLAN.md, decisions 8 and 10). Unlike the other apps (python:3.14-slim and pip), nothing
+# comes from PyPI.
+FROM docker.io/library/debian:trixie
+
+ARG CONTAINER_UID=1000
+ARG CONTAINER_GID=1000
+
+# General tools. util-linux (unshare) and mount (mount --bind) run the bind-mount tests in an
+# unprivileged user namespace.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash-completion \
+    ca-certificates \
+    curl \
+    git \
+    jq \
+    just \
+    less \
+    locales \
+    mount \
+    neovim \
+    procps \
+    util-linux \
+    wget \
+    yq \
+    && rm -rf /var/lib/apt/lists/*
+
+# pydfm's runtime, its development tools (formatters, linters, tests) and what builds its
+# .deb package, for the MVP (phases 0-4 of PLAN.md). The web UI and TUI dependencies
+# (python3-fastapi, python3-uvicorn, python3-textual) will be added with phase 5.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    black \
+    coinor-cbc \
+    debhelper \
+    dh-python \
+    dpkg-dev \
+    isort \
+    mypy \
+    pybuild-plugin-pyproject \
+    pylint \
+    python3 \
+    python3-all \
+    python3-build \
+    python3-coverage \
+    python3-highspy \
+    python3-hypothesis \
+    python3-numpy \
+    python3-pulp \
+    python3-pytest \
+    python3-pytest-cov \
+    python3-scipy \
+    python3-setuptools \
+    python3-xxhash \
+    && rm -rf /var/lib/apt/lists/*
+
+# Tools to benchmark pydfm against the reference duplicate finders on the same trees:
+# - rmlint, jdupes, fdupes, rdfind, czkawka-cli: reference duplicate finders packaged in Debian;
+# - hyperfine: repeated timings with statistics;
+# - fio, sysstat (iostat): raw device limits and I/O activity;
+# - cargo, rustc: to build fclones (below), and for a possible Rust engine later.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cargo \
+    czkawka-cli \
+    fdupes \
+    fio \
+    hyperfine \
+    jdupes \
+    rdfind \
+    rmlint \
+    rustc \
+    sysstat \
+    && rm -rf /var/lib/apt/lists/*
+
+# fclones, the fastest reference duplicate finder, is not packaged in Debian: build a pinned
+# release with Debian's Rust toolchain (--locked: the versions of its Cargo.lock). CARGO_HOME
+# is a throw-away directory, so the crate sources and build cache do not stay in the image;
+# the binary goes to /usr/local/bin.
+ARG FCLONES_VERSION=0.35.0
+RUN CARGO_HOME=/tmp/cargo-home cargo install --locked --root /usr/local fclones --version ${FCLONES_VERSION} \
+  && rm -rf /tmp/cargo-home
+
+# Generate the en_US.UTF-8 locale. VS Code propagates the host locale into the container's
+# terminal, and bash-completion copies $LANG into LC_CTYPE, which makes bash emit
+# "setlocale: cannot change locale" warnings on every shell startup as long as that locale
+# has not been generated in the image (Debian images only ship C, C.utf8 and POSIX).
+RUN sed -i 's/^# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
+  && locale-gen
+
+# Create a non-root user (the permission tests of the suite, chmod 000, need one).
+RUN groupadd --gid ${CONTAINER_GID} user \
+  && useradd --uid ${CONTAINER_UID} --gid ${CONTAINER_GID} --no-log-init --shell /bin/bash --create-home user
+
+# Switch to the non-root user.
+USER user

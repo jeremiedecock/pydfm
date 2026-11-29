@@ -115,7 +115,10 @@ file 24, combinations 129), 743 reported groups mixing different contents, 199 c
   read with `getmtime`/`getsize`, then the content is read later; a file modified in between, or
   while being hashed, gets a digest that matches neither state, and directory digests combine
   states taken at different instants (hours apart on a big volume). Nothing detects it (no
-  re-`fstat` after hashing, no "changed during scan" status).
+  re-`fstat` after hashing, no "changed during scan" status). *[verified, phase 0]* A file that
+  vanishes between the `stat` calls and the read is silently hashed as an *empty* file
+  (`compute_files_hash` checks `isfile` and reads nothing), hence a false duplicate of every
+  empty file (`test_file_moved_before_read`).
 - **A9 (P1, latent) — The cache validation is too weak for a dedup tool.** *[code]* A cached
   digest would be reused when `(path, mtime as float, size)` is unchanged. A file rewritten in
   place with the same size and a preserved mtime (tag editors with "preserve file times",
@@ -286,7 +289,9 @@ Numbers from the benchmarks are in section 2.9.
 
 - **F1 (P2) — No sizes, no order.** *[verified]* Groups come in dictionary order, without file
   or directory sizes, number of files, nor wasted bytes: impossible to know where the space
-  goes. The "N DUPLICATED DIRECTORIES/FILES" headers count groups, not items.
+  goes. The "N DUPLICATED DIRECTORIES/FILES" headers count groups, not items. *[verified, phase
+  0]* The order is not even stable from one run to the next: the likeness pairs of equal value
+  follow the iteration order of a `set` of paths, which depends on Python's string hash seed.
 - **F2 (P2) — Noise from empty files and directories.** *[verified]* All empty files form one
   group, all empty directories (or directories holding only empty items, e.g. `build/cache/`)
   are "duplicated directories", and they inflate likeness (four unrelated projects sharing an
@@ -316,7 +321,7 @@ Numbers from the benchmarks are in section 2.9.
   choice, output format, likeness threshold. *[verified/code]*
 - **G2 (P2) — The pipeline is copy-pasted** in `scripts/pydfm-nox`, `scripts/pydfm` and the
   `core.py` docstring instead of being one library function; the scripts are not entry points.
-  *[code]*
+  *[code]* **Fixed in phase 0:** `pydfm.core.analyze()` runs the pipeline, the CLI calls it.
 - **G3 (P3) — The Tk GUI is a placeholder.** *[code]* (Not runnable in the devcontainer: no
   `libtk8.6`.) The analysis runs in the GUI thread (frozen window), the report is printed on
   stdout instead of being shown, cancelling the directory dialog clears the entry
@@ -324,16 +329,19 @@ Numbers from the benchmarks are in section 2.9.
   root only, no cache, the entry widget is packed in the root window instead of the frame.
 - **G4 (P3) — `misc/tools/check` is wrong.** *[verified]* It runs `sort | uniq` on `md5sum`
   lines that include the path, so UNIQ always equals TOTAL (`tests/data/test4`: 2 instead of 1).
+  **Fixed in phase 0:** removed.
 
 ### H. Code, packaging and documentation
 
 - **H1 (P2) — Legacy packaging.** *[verified]* `setup.py` only (no `pyproject.toml`), `scripts=`
   instead of entry points, classifiers for Python 3.0–3.4, `distutils` fallback (removed from
-  Python 3.12). `pip install .` still works in a venv (legacy path).
+  Python 3.12). `pip install .` still works in a venv (legacy path). **Fixed in phase 0:**
+  `pyproject.toml` (setuptools, `src/` layout, `pydfm` entry point).
 - **H2 (P3) — Obsolete Debian packaging.** *[code]* `misc/debian/` uses debhelper 7 and
   `dh_pysupport` (removed from Debian long ago), installs `scripts/pydfm_nox` (wrong name) and
   depends on `python (>= 3.4)` (the Python 2 package name); `debian8-dist.sh` installs into
-  `/usr/local/lib/python3.0/dist-packages`.
+  `/usr/local/lib/python3.0/dist-packages`. **Fixed in phase 0:** removed, replaced by `debian/`
+  (dh-python).
 - **H3 (P2) — Documentation outdated or missing.** *[code]* README "Example usage: TODO", link to
   a non-existent API page, Windows 7 / Python 3.4 instructions, man page documenting `-h` and
   `-v` only, nothing explaining how the directory detection works (a `TODO.md` item).
@@ -344,29 +352,37 @@ Numbers from the benchmarks are in section 2.9.
   look unused to ruff (F401) but are used by `scripts/pydfm-nox` through `pydfm.core`
   (`dfm.get_default_db_path`, `dfm.print_db`, `dfm.clear_db`): `ruff --fix` would remove them
   and break the CLI. Also `dbm.dumb  # TODO` / `hashlib  # TODO` markers, 61 style issues with
-  the ruff rule sets E, F, W, B, UP, SIM and PL (none critical), no type hints.
+  the ruff rule sets E, F, W, B, UP, SIM and PL (none critical), no type hints. **Fixed in phase
+  0:** `core.py` no longer re-exports them (the CLI imports `pydfm.database`), no more `# TODO`
+  markers, type hints checked by `mypy --strict`, pylint clean.
 - **H6 (P3) — French docstrings and comments** in `core.py`, the rest being English.
 - **H7 (P3) — Dead or misleading metadata.** *[code]* jdhp.org and readthedocs links,
-  `Development Status :: 4 - Beta`, copyright years, `CHANGES.rst` stopped at 0.3.
+  `Development Status :: 4 - Beta`, copyright years, `CHANGES.rst` stopped at 0.3. **Fixed in
+  phase 0:** links point to GitHub, `Development Status :: 3 - Alpha`, copyright 2010-2026, a
+  4.0 section in `CHANGES.rst`.
 - **H8 (P2) — No configuration** (everything is a constant or a CLI flag), no notion of a scan
   as an object that can be saved, compared or resumed. *[code]*
 - **H9 (P2) — Legacy `TODO.md`.** Its items are integrated in this plan (empty files, strict
   identity with names, disjoint directories, unreadable files, GUI, docs, Debian package); it
-  can be removed once the developer agrees.
+  can be removed once the developer agrees. **Fixed in phase 0:** removed (decision 11); its
+  last item, a 2010s web article listing duplicate finders, is superseded by the survey of this
+  plan.
 
 ### T. Tests
 
 - **T1 (P0) — The core logic has no test.** *[verified]* The 4 existing tests only check the
   four hash functions on three files. Nothing tests the walk, directory digests, grouping,
-  redundancy filtering, likeness, the report, the cache or the CLI.
-- **T2 (P1) — The hand-made trees `tests/data/test1`…`test6` are not used** by any test and
-  have no recorded expected result.
+  redundancy filtering, likeness, the report, the cache or the CLI. **Fixed in phase 0**
+  (`tests/`, see 2.2).
+- **T2 (P1) — The hand-made trees `tests/data/test1`…`test6` are not used** by any test and have
+  no recorded expected result. **Fixed in phase 0:** golden reports (`tests/test_golden.py`).
 - **T3 (P0) — No regression or adversarial tests.** *[verified]* None of the defects above is
   covered. FIFOs, sockets, devices, permissions (other than the executable bit), hard links,
   empty directories, bind mounts and concurrent changes cannot be committed as fixtures and must
   be generated at test time (git can store symlinks and non-UTF-8 names, but generating them too
-  keeps the fixtures readable).
-- **T4 (P2) — No property-based tests, no scale tests, no CI.** *[code]*
+  keeps the fixtures readable). **Fixed in phase 0:** `tests/test_regressions.py`.
+- **T4 (P2) — No property-based tests, no scale tests, no CI.** *[code]* **Fixed in phase 0:**
+  Hypothesis properties against an oracle, `tests/test_scale.py`, GitHub Actions CI.
 
 ## 2. Improvements With the Current Stack (Python)
 
@@ -501,6 +517,38 @@ Guiding principles, in this order:
     installation path for users), replacing the obsolete `misc/debian/` and
     `debian8-dist.sh`; `misc/tools/check` removed (or fixed, G4); the Tk GUI removed once the
     CLI replaces it.
+
+**Status of phase 0 (done, 2026-11-29).**
+
+- *Tests* (`tests/`, 80 tests, about 20 s): one regression test per verified defect and per
+  scenario of the appendix, asserting the correct behavior and marked `xfail(strict=True)`
+  with the defect id (37); a brute-force oracle (`tests/oracle.py`: content classes of 2.3.1,
+  collapsed positions of 2.3.4, containment of 2.3.5) with Hypothesis properties on random
+  trees: soundness of the claims and "identity iff same contents" hold on plain trees and are
+  `xfail` on any tree (special files, symlinks, empty and unreadable directories, aliased
+  roots), completeness (B1), collapsing (B3) and containment (phase 4) are `xfail`, each with
+  an explicit `@example` so that the strict marker is deterministic; golden reports of
+  `tests/data/test1`…`test6` (checked identical to the output of 3.0.dev3); scale tests (10⁵
+  synthetic entries in memory; E1 and D5 under time limits, `xfail`). Expectations go through
+  `tests/support.py` (`Result`: claimed groups, errors, labels, sizes), never through the
+  report text, so that phase 1 only adapts `run_analysis()` and the injection points
+  (`before_stat`, `before_read`, `record_content_reads`: monkeypatches, to become real hooks
+  with I5). The bind-mount test runs in `unshare -Urm` and is skipped when unavailable.
+- *Modernization:* `src/` layout, `pyproject.toml`, `pydfm` entry point (`python3 -m pydfm`
+  too), `analyze()`/`report()` library API, version `4.0.dev0`, type hints (`mypy --strict` on
+  `src` and `tests`; mypy flags the D1/D2 comparison, kept with `type: ignore` until phase 1),
+  black/isort (line length 100), pylint, `justfile`, `.devcontainer/` (`debian:trixie`),
+  `CLAUDE.md` (+ `AGENTS.md` link), `.claude/skills/` (`run`, `git-commit-message`,
+  `session-review`), CI, `debian/` (`4.0~dev0`, native; the tests run during the build,
+  without the scale tests). The output of the CLI is unchanged, byte for byte, apart from the
+  program name in the usage and version messages.
+- *Deviations:* the `pydfm` command keeps the options of `pydfm-nox` for now: subcommands come
+  with the rewritten CLI (phases 1–2). The Tk GUI is already removed (decision 11; it was a
+  copy of the pipeline and the `pydfm` name now belongs to the CLI). The French docstrings stay
+  until phase 1 (H6).
+- *Not verified here:* the devcontainer image and the CI workflow (no Podman nor Docker in the
+  meta-repo devcontainer); the tests with Python 3.14 (Hypothesis is not installed for it
+  there: the CI's `debian:testing` job covers it).
 
 ### 2.3 Detection Algorithm (P1)
 
@@ -1092,7 +1140,7 @@ priorities (integrity, then scale, then comfort).
 
 | Phase | Content | Fixes | Exit criterion |
 |---|---|---|---|
-| **0. Safety net** | Regression tests for every scenario of the appendix (`xfail` first), oracle and property-based tests, golden reports; modernization and standalone project (2.2: `pyproject.toml`, `src/` layout, `pydfm` entry point, one library API, type hints, `black`, `isort`, `mypy`, `pylint`, `justfile`, own `.devcontainer/`, `CLAUDE.md`/`AGENTS.md`, `.claude/skills/`, CI in `debian:trixie`, `.deb` packaging); removal of the obsolete Debian packaging and of `misc/tools/check`, metadata cleanup, `TODO.md` merged into this plan. | T1–T4, G2, G4, H1, H2, H5, H7, H9 | Every verified defect is an automated test. |
+| **0. Safety net** (done) | Regression tests for every scenario of the appendix (`xfail` first), oracle and property-based tests, golden reports; modernization and standalone project (2.2: `pyproject.toml`, `src/` layout, `pydfm` entry point, one library API, type hints, `black`, `isort`, `mypy`, `pylint`, `justfile`, own `.devcontainer/`, `CLAUDE.md`/`AGENTS.md`, `.claude/skills/`, CI in `debian:trixie`, `.deb` packaging); removal of the obsolete Debian packaging and of `misc/tools/check`, metadata cleanup, `TODO.md` merged into this plan. | T1–T4, G2, G4, H1, H2, H5, H7, H9 | Every verified defect is an automated test. |
 | **1. A correct read-only analyzer** | I1–I5, I7, I9 (error recording and exit statuses); exact directory identities and maximal groups (2.3); the new report (sizes, ordering, kinds of match, errors, internal duplicates, empty items) and JSON output; the quadratic likeness phase and the never-hitting `dbm.dumb` cache are *removed* (replaced in phases 4 and 2); the Tk GUI removed (decision 11); code and docstrings in English. | A1–A8, A10, A11, B1–B3, C1–C5, C7, C8, D1, D3–D7 (by removal), E1 (by removal), E5, E7, E10, F1, F2, F4–F8, G3 (by removal), H4, H6 | All regression and oracle tests pass; never a duplicate claim on incomplete or aliased data. |
 | **2. Catalog and incremental scans** | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
 | **3. Scale and speed** | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
@@ -1266,7 +1314,7 @@ the result in the `.deb` keeps the runtime Debian-only; to be confirmed when pha
    this analysis on the way (reproduction harness, random oracle, prototype, benchmarks): they
    were written in a temporary directory.
 3. **Batch 3 onwards:** the phases of the roadmap (2.10), one phase per batch, each starting by
-   its tests.
+   its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2).
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 
@@ -1275,7 +1323,7 @@ directory and running `PYTHONPATH=. python3 scripts/pydfm-nox --nodb <tree>` (or
 `--db`, or `HOME` redirected to a scratch directory for the default cache). The statistics on
 random trees (section 1 introduction, B1, B3) come from a brute-force oracle written during the
 same analysis, to be rewritten as the property-based tests of 2.2. The scenarios, to be turned
-into regression tests (T3):
+into regression tests (T3), now in `tests/test_regressions.py` (phase 0):
 
 | Case | Tree | Result of pydfm 3.0.dev3 | Defects |
 |---|---|---|---|

@@ -1,24 +1,60 @@
-.TH PY DUPLICATE FILE MANAGER "1" "February 2011" "pydfm 3.0" "User Commands"
+.TH PYDFM 1 "November 2026" "pydfm 4.0.dev0" "User Commands"
 .SH NAME
 pydfm \- find duplicated files and directories
 .SH SYNOPSIS
 .B pydfm
-\fIDIRECTORY_1\fR [\fIDIRECTORY_2\fR]...
-
+[\fB\-\-db\fR \fIPATH\fR | \fB\-\-nodb\fR]
+\fIDIRECTORY\fR...
+.br
 .B pydfm
-[\fIOPTION\fR]
+[\fB\-\-db\fR \fIPATH\fR] \fB\-\-printdb\fR | \fB\-\-cleardb\fR
+.br
+.B pydfm
+\fB\-\-help\fR | \fB\-\-version\fR
 .SH DESCRIPTION
-Find duplicated files and directories in \fIDIRECTORY_1\fR, \fIDIRECTORY_2\fR, ...
+.B pydfm
+walks the trees rooted at the given \fIDIRECTORY\fR arguments, hashes every file and
+directory, and prints the groups of duplicated directories (directories whose recursive
+contents are identical, file names ignored), the likeness of the directories holding
+duplicated files, and the groups of duplicated files. Duplicated directories are reported
+instead of the duplicated files they contain.
+.PP
+The analyzed files are only read, never modified (reading them updates their access time,
+though).
 .SH OPTIONS
 .TP
+\fB\-d\fR, \fB\-\-db\fR \fIPATH\fR
+cache the file digests in the database \fIPATH\fR (files \fIPATH\fR.dat, .dir and .bak);
+\fIPATH\fR must already exist as a file
+.TP
+\fB\-n\fR, \fB\-\-nodb\fR
+do not use any database
+.TP
+\fB\-p\fR, \fB\-\-printdb\fR
+print the database content and exit
+.TP
+\fB\-c\fR, \fB\-\-cleardb\fR
+remove the database content and exit
+.TP
 \fB\-h\fR, \fB\-\-help\fR
-display this help and exit
+display the help and exit
 .TP
 \fB\-v\fR, \fB\-\-version\fR
-output version information and exit
-.SH "REPORTING BUGS"
-Report bugs to <jd.jdhp@gmail.com>.
+display the version and exit
+.SH FILES
+.TP
+.I ~/.pydfm.dat, ~/.pydfm.dir, ~/.pydfm.bak
+the default database, unless \fB\-\-db\fR or \fB\-\-nodb\fR is given
+.SH EXIT STATUS
+0 when the analysis completes, whatever it found; 2 on usage errors; 1 when the run aborts.
+.SH BUGS
+This is a development version. Its reports contain known false positives: the same data
+reached through a symbolic link or a bind mount, directories differing only by an
+unreadable subdirectory, a symbolic link or a special file, hard links, MD5 collisions.
+Never take them as a proof that something can be deleted. An unreadable file, or a file
+moved during the scan, aborts the run. The database never avoids rehashing a file.
+See PLAN.md in the source tree for the complete list and the roadmap.
+.PP
+Report bugs at <https://github.com/jeremiedecock/pydfm/issues>.
 .SH COPYRIGHT
-Copyright \(co 2010,2011,2015 Jeremie DECOCK (http://www.jdhp.org)
-.br
-This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+Copyright \(co 2010\-2026 J\['e]r\['e]mie Decock. MIT license.

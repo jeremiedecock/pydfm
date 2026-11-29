@@ -1,0 +1,25 @@
+*** 1 DUPLICATED DIRECTORY ***
+
+test3/b1
+test3/b2
+
+*** DIRECTORIES LIKENESS ***
+
+66.66666666666667%
+test3/a
+test3/b1
+
+66.66666666666667%
+test3/a
+test3/b2
+
+*** 1 DUPLICATED FILE ***
+
+test3/a/1.1
+test3/a/1.2
+test3/b1/1.1
+test3/b1/1.2
+test3/b2/1.1
+test3/b2/1.2
+
+--- warnings ---

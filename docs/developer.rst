@@ -23,21 +23,17 @@ To search for bugs or report them, please use the PyDFM Bug Tracker at:
 Contribute
 ~~~~~~~~~~
 
-PyDFM is written for Python 3.x. Python 2.x is *not* supported.
+PyDFM is written for Python 3.13 and later, with the standard library only, and its
+development tools come from Debian 13 packages (no PyPI): ``black`` and ``isort`` (format),
+``pylint`` (lint), ``mypy`` (strict type checking), ``pytest`` with ``pytest-cov`` and
+``hypothesis`` (tests). Their configuration is in ``pyproject.toml``; ``just`` lists the
+recipes that run them.
 
-The `TODO.md`_ file contains the TODO list.
-
-All contributions should at least comply with the following PEPs_:
-
-- PEP8_ "Python's good practices"
-- PEP257_ "Docstring Conventions"
-- PEP287_ "reStructuredText Docstring Format"
-
-All contribution should be properly documented and tested with unittest_
-and/or doctest_.
-
-pylint_, `pep8 <https://github.com/PyCQA/pep8>`__ and pyflakes_ should also be
-used to check the quality of each module.
+`PLAN.md`_ holds the verified defects and the evolution plan. Every defect has a regression
+test in ``tests/test_regressions.py`` (marked ``xfail`` until it is fixed), the analysis is
+checked against a brute-force oracle on random trees (``tests/test_oracle.py``), and golden
+reports record the results on ``tests/data/test1`` ... ``test6`` (regenerated with
+``PYDFM_UPDATE_GOLDEN=1``).
 
 
 Changes
@@ -48,13 +44,5 @@ Changes
 
 
 .. _available on GitHub: https://github.com/jeremiedecock/pydfm
-.. _PEP8: https://www.python.org/dev/peps/pep-0008/
-.. _PEP257: https://www.python.org/dev/peps/pep-0257/
-.. _PEP287: https://www.python.org/dev/peps/pep-0287/
-.. _PEPs: https://www.python.org/dev/peps/
-.. _unittest: https://docs.python.org/3/library/unittest.html
-.. _doctest: https://docs.python.org/3/library/doctest.html
-.. _pylint: http://www.pylint.org/
-.. _pyflakes: https://pypi.python.org/pypi/pyflakes
-.. _TODO.md: https://github.com/jeremiedecock/pydfm/blob/master/TODO.md
+.. _PLAN.md: https://github.com/jeremiedecock/pydfm/blob/master/PLAN.md
 

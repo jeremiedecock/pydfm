@@ -102,3 +102,17 @@ ENV/
 
 # Windows Thumbnail files
 Thumbs.db
+
+# Type checker and test caches
+.mypy_cache/
+.pytest_cache/
+
+# Debian package build (dpkg-buildpackage / pybuild)
+.pybuild/
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/pydfm/
+debian/*.substvars
+debian/*.debhelper
+debian/*.debhelper.log

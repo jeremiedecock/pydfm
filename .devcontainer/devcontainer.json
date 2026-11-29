@@ -1,0 +1,55 @@
+// For format details, see https://aka.ms/devcontainer.json. For config options, see the
+// README at: https://github.com/devcontainers/templates/tree/main/src/docker-existing-dockerfile
+{
+    "name": "pydfm-vscode-devcontainer",
+    "build": {
+        // Sets the run context to the .devcontainer folder.
+        "context": ".",
+        "dockerfile": "./Containerfile"
+    },
+
+    // Use 'mounts' to mount a host path or volume into the container. The home directory is
+    // shared with the other devcontainers (Claude Code's settings and history): never
+    // `pip install --user` anything from here (PLAN.md, decision 8: Debian packages only).
+    "mounts": [
+        {
+            "source": "claude-code-home",
+            "target": "/home/user",
+            "type": "volume"
+        }
+    ],
+
+    // Nothing to install after creation: every dependency is a Debian package of the image.
+
+    // Configure tool-specific properties.
+    "customizations": {
+        "vscode": {
+            "settings": {
+                // Debian's interpreter and tools, not the ones bundled with the extensions.
+                "python.defaultInterpreterPath": "/usr/bin/python3",
+                "black-formatter.importStrategy": "fromEnvironment",
+                "isort.importStrategy": "fromEnvironment",
+                "mypy-type-checker.importStrategy": "fromEnvironment",
+                "pylint.importStrategy": "fromEnvironment",
+                "python.testing.pytestEnabled": true,
+                "[python]": {
+                    "editor.defaultFormatter": "ms-python.black-formatter"
+                }
+            },
+            "extensions": [
+                "anthropic.claude-code",  // Claude Code extension for VS Code (https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code)
+                "openai.chatgpt",         // OpenAI Codex extension for VS Code (https://marketplace.visualstudio.com/items?itemName=openai.chatgpt ; https://learn.chatgpt.com/docs/codex/ide)
+                "ms-python.black-formatter",
+                "ms-python.debugpy",
+                "ms-python.isort",
+                "ms-python.mypy-type-checker",
+                "ms-python.pylint",
+                "ms-python.python",
+                "ms-python.vscode-pylance"
+            ]
+        }
+    },
+
+    // Connect as the non-root user of the image.
+    "remoteUser": "user"
+}

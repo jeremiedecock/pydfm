@@ -1,0 +1,7 @@
+pydfm (4.0~dev0) unstable; urgency=medium
+
+  * Development snapshot (phase 0 of PLAN.md): src layout and pyproject.toml,
+    a single pydfm command, a regression test suite, Debian packaging with
+    dh-python replacing the obsolete misc/debian/ directory.
+
+ -- Jérémie Decock <jd.jdhp@gmail.com>  Sun, 29 Nov 2026 12:00:00 +0100

@@ -1,25 +1,28 @@
-=======================
-PyDuplicateFileManager_
-=======================
+======================
+PyDuplicateFileManager
+======================
 
-Copyright (c) 2010,2011,2015,2016 Jérémie DECOCK (http://www.jdhp.org)
+Copyright (c) 2010-2026 Jérémie Decock
 
-
-* Web site: http://www.jdhp.org/projects_en.html#pydfm
-* Online documentation: http://pydfm.readthedocs.org
 * Source code: https://github.com/jeremiedecock/pydfm
 * Issue tracker: https://github.com/jeremiedecock/pydfm/issues
-* PyDuplicateFileManager on PyPI: https://pypi.python.org/pypi/pydfm
 
-Note:
+.. begin-intro
 
-    This project is still in beta stage, so the API is not finalized yet.
+.. warning::
+
+    pydfm 4.0 is under development. Its analysis is still the one of version 3.0, whose
+    reports contain known false positives (listed in ``PLAN.md``, with the roadmap): never
+    take them as a proof that something can be deleted.
 
 
 Description
 ===========
 
-PyDuplicateFileManager finds duplicated files and directories.
+PyDuplicateFileManager (pydfm) finds duplicated files, duplicated directory subtrees
+(directories whose recursive content is identical) and similar directories in one or several
+directory trees. Unlike usual duplicate file finders, it reports the top-most duplicated
+subtrees instead of thousands of individual files.
 
 PyDuplicateFileManager is written in Python and released under the MIT license.
 
@@ -27,108 +30,48 @@ PyDuplicateFileManager is written in Python and released under the MIT license.
 Dependencies
 ============
 
-PyDuplicateFileManager is tested to work with Python 3.4 under Gnu/Linux Debian
-8 and Windows 7.
-It should also work with Python 3.X under recent Gnu/Linux and Windows systems.
-It hasn't been tested (yet) on MacOSX and BSD systems.
+Linux and Python 3.13 or later (the standard library only). The target platform is Debian 13
+with its system Python; Windows and macOS are not supported.
 
-
-.. _install:
 
 Installation
 ============
 
-Gnu/Linux
----------
+Build the Debian package from the source tree, then install it::
 
-You can install, upgrade, uninstall PyDuplicateFileManager with these commands
-(in a terminal)::
+    dpkg-buildpackage -us -uc -b
+    sudo apt install ../pydfm_4.0~dev0_all.deb
 
-    pip install --pre pydfm
-    pip install --upgrade pydfm
-    pip uninstall pydfm
-
-Or, if you have downloaded the PyDuplicateFileManager source code::
-
-    python3 setup.py install
-
-.. There's also a package for Debian/Ubuntu::
-.. 
-..     sudo apt-get install pydfm
-
-Windows
--------
-
-Note:
-
-    The following installation procedure has been tested to work with Python
-    3.4 under Windows 7.
-    It should also work with recent Windows systems.
-
-You can install, upgrade, uninstall PyDuplicateFileManager with these commands
-(in a `command prompt`_)::
-
-    py -m pip install --pre pydfm
-    py -m pip install --upgrade pydfm
-    py -m pip uninstall pydfm
-
-Or, if you have downloaded the PyDuplicateFileManager source code::
-
-    py setup.py install
-
-.. MacOSX
-.. -------
-.. 
-.. Note:
-.. 
-..     The following installation procedure has been tested to work with Python
-..     3.4 under MacOSX 10.6 (*Snow Leopard*).
-..     It should also work with recent MacOSX systems.
-.. 
-.. You can install, upgrade, uninstall PyDuplicateFileManager with these
-.. commands (in a terminal)::
-.. 
-..     pip install --pre pydfm
-..     pip install --upgrade pydfm
-..     pip uninstall pydfm
-.. 
-.. Or, if you have downloaded the PyDuplicateFileManager source code::
-.. 
-..     python3 setup.py install
+The build needs the packages ``debhelper``, ``dh-python``, ``pybuild-plugin-pyproject``,
+``python3-all``, ``python3-setuptools``, ``python3-pytest`` and ``python3-hypothesis``.
+``just deb`` builds it in a temporary copy of the tree instead.
 
 
-Documentation
-=============
+Usage
+=====
 
-.. PyDuplicateFileManager documentation is available on the following page:
-.. 
-..     http://pydfm.rtfd.org/
+::
 
-- Online Documentation: http://pydfm.readthedocs.org
-- API Documentation: http://pydfm.readthedocs.org/en/latest/api.html
+    pydfm --nodb DIRECTORY...
 
-
-Example usage
-=============
-
-TODO...
+prints the groups of duplicated directories, the likeness of the directories holding
+duplicated files, and the groups of duplicated files. Without ``--nodb``, the digests are
+cached in ``~/.pydfm.dat`` (``.dir``, ``.bak``), or next to ``--db PATH``. See ``man pydfm``.
 
 
-Bug reports
+Development
 ===========
 
-To search for bugs or report them, please use the PyDuplicateFileManager Bug
-Tracker at:
+The development tools are Debian packages too (``black``, ``isort``, ``mypy``, ``pylint``,
+``python3-pytest``, ``python3-pytest-cov``, ``python3-hypothesis``, ``just``); the
+``.devcontainer/`` directory describes a ``debian:trixie`` development container providing
+them. From the source tree::
 
-    https://github.com/jeremiedecock/pydfm/issues
+    just              # list the recipes
+    just test         # run the tests (just coverage: with a coverage report)
+    just lint         # black, isort and pylint (just format: reformat the code)
+    just mypy         # type checking
+    just run --nodb DIRECTORY...   # run pydfm from the source tree
 
-
-License
-=======
-
-PyDuplicateFileManager is provided under the terms and conditions of the
-`MIT License`.
-
-.. _PyDuplicateFileManager: http://www.jdhp.org/projects_en.html#pydfm
-.. _MIT License: http://opensource.org/licenses/MIT
-.. _command prompt: https://en.wikipedia.org/wiki/Cmd.exe
+``tests/test_regressions.py`` holds one test per verified defect, marked ``xfail`` until
+it is fixed.

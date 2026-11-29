@@ -1,0 +1,97 @@
+# Every build and development dependency below is packaged in Debian 13 (PLAN.md, decision 8):
+# python3-setuptools, python3-pytest, python3-pytest-cov, python3-hypothesis, black, isort,
+# mypy and pylint. Nothing is to be installed from PyPI.
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pydfm"
+dynamic = ["version"]
+description = "Find duplicated files and directories"
+readme = "README.rst"
+requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jérémie Decock", email = "jd.jdhp@gmail.com" }]
+keywords = ["duplicate", "files", "directories", "deduplication", "hash"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Natural Language :: English",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: System :: Archiving :: Backup",
+    "Topic :: Utilities",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/jeremiedecock/pydfm"
+Issues = "https://github.com/jeremiedecock/pydfm/issues"
+
+[project.scripts]
+pydfm = "pydfm.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "pydfm.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Run from the source tree without installing (src/ layout).
+pythonpath = ["src"]
+# A test marked xfail that passes fails the run: remove its marker when a defect is fixed.
+xfail_strict = true
+markers = [
+    "scale: synthetic scale test, fails on accidental quadratic behavior",
+]
+
+[tool.coverage.run]
+source = ["pydfm"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+
+[tool.black]
+line-length = 100
+target-version = ["py313"]
+
+[tool.isort]
+profile = "black"
+line_length = 100
+
+[tool.mypy]
+python_version = "3.13"
+files = ["src", "tests"]
+mypy_path = "src"
+strict = true
+warn_unreachable = true
+
+[tool.pylint.main]
+py-version = "3.13"
+source-roots = ["src"]
+
+[tool.pylint.basic]
+# Test functions are named after what they check: no docstring required.
+no-docstring-rgx = "^(_|test_)"
+
+[tool.pylint.format]
+max-line-length = 100
+
+[tool.pylint."messages control"]
+disable = [
+    # The legacy pipeline of core.py is kept as is until phase 1 rewrites it (PLAN.md).
+    "too-many-locals",
+    # Formatting is black's job.
+    "line-too-long",
+]
