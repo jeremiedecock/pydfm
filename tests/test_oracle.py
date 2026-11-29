@@ -2,7 +2,8 @@
 
 Hypothesis generates random forests that are written to disk, analyzed, and checked against
 :mod:`oracle`. The properties that the current version violates are marked ``xfail``, with an
-explicit ``@example`` reproducing the defect so that they fail on every run (strict xfail).
+explicit ``@example`` reproducing the defect so that they fail on every run (strict xfail); the
+examples of the defects fixed are kept as explicit examples.
 """
 
 import contextlib
@@ -40,8 +41,8 @@ def directories(entries: st.SearchStrategy[Entry], min_size: int) -> st.SearchSt
     return st.dictionaries(NAMES, entries, min_size=min_size, max_size=4)
 
 
-# Regular files and non-empty directories only: the trees where the current version is right
-# about what it claims.
+# Regular files and non-empty directories only (the trees where version 3.0 was right about
+# what it claimed).
 PLAIN_ENTRIES = st.recursive(CONTENTS, lambda inner: directories(inner, 1), max_leaves=10)
 PLAIN_ROOTS = st.dictionaries(NAMES, PLAIN_ENTRIES, min_size=1, max_size=4)
 
@@ -146,15 +147,14 @@ def test_claims_are_sound(scenario: Scenario) -> None:
     check_claims_are_sound(result, forest)
 
 
-@pytest.mark.xfail(reason="A1-A5: false duplicates (PLAN.md)", strict=True)
 @given(scenarios(ANY_ROOTS, overlap=True))
 @example(SYMLINK_IGNORED)
+@example(EMPTY_DIR_IS_EMPTY_FILE)
 def test_claims_are_sound_on_any_tree(scenario: Scenario) -> None:
     result, forest = analyze_both(scenario)
     check_claims_are_sound(result, forest)
 
 
-@pytest.mark.xfail(reason="A1: aliases reported as duplicates (PLAN.md)", strict=True)
 @given(scenarios(PLAIN_ROOTS, alias=True))
 @example(SYMLINKED_ROOT)
 def test_aliases_are_never_duplicates(scenario: Scenario) -> None:
@@ -178,7 +178,6 @@ def test_identity_iff_same_contents(scenario: Scenario) -> None:
     check_identities(result, forest)
 
 
-@pytest.mark.xfail(reason="A2-A6: ambiguous directory identities (PLAN.md)", strict=True)
 @given(scenarios(ANY_ROOTS))
 @example(EMPTY_DIR_IS_EMPTY_FILE)
 def test_identity_iff_same_contents_on_any_tree(scenario: Scenario) -> None:
@@ -194,7 +193,6 @@ def reportable_classes(forest: Forest) -> Iterator[tuple[str, list[Node]]]:
                 yield kind, members
 
 
-@pytest.mark.xfail(reason="B1: real duplicates hidden by the redundancy filter", strict=True)
 @given(scenarios(PLAIN_ROOTS))
 @example(INTERNAL_DUPLICATES)
 def test_every_duplicate_is_reported(scenario: Scenario) -> None:
@@ -206,7 +204,6 @@ def test_every_duplicate_is_reported(scenario: Scenario) -> None:
         assert any(group <= paths for group in groups), f"hidden: {sorted(paths)}"
 
 
-@pytest.mark.xfail(reason="B3: groups are not collapsed (PLAN.md)", strict=True)
 @given(scenarios(PLAIN_ROOTS))
 @example(EXAMPLE2)
 def test_claims_are_collapsed(scenario: Scenario) -> None:

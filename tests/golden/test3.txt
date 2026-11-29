@@ -1,25 +1,19 @@
-*** 1 DUPLICATED DIRECTORY ***
+Roots:
+  test3
+Scanned: 4 directories, 8 files (16 B), 0 symbolic links, 0 special files.
+Read and hashed with SHA-256: 8 files (16 B).
 
-test3/b1
-test3/b2
+*** 1 GROUP OF DUPLICATED DIRECTORIES, UP TO 6 B RECOVERABLE ***
 
-*** DIRECTORIES LIKENESS ***
+2 copies of 6 B (3 files each), names identical:
+  test3/b1
+  test3/b2
 
-66.66666666666667%
-test3/a
-test3/b1
+*** 1 GROUP OF DUPLICATED FILES, UP TO 6 B RECOVERABLE ***
 
-66.66666666666667%
-test3/a
-test3/b2
-
-*** 1 DUPLICATED FILE ***
-
-test3/a/1.1
-test3/a/1.2
-test3/b1/1.1
-test3/b1/1.2
-test3/b2/1.1
-test3/b2/1.2
-
---- warnings ---
+4 copies of 2 B, names differ:
+  test3/a/1.1
+  test3/a/1.2
+  test3/b1/1.1
+  test3/b1/1.2
+  + 2 more copies inside the copies of duplicated parent directories

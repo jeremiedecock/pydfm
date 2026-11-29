@@ -1,8 +1,12 @@
-*** 1 DUPLICATED DIRECTORY ***
+Roots:
+  test5
+Scanned: 3 directories, 2 files (4 B), 0 symbolic links, 0 special files.
+Read and hashed with SHA-256: 2 files (4 B).
 
-test5/a1
-test5/a2
+*** 1 GROUP OF DUPLICATED DIRECTORIES, UP TO 2 B RECOVERABLE ***
 
-*** NO DUPLICATED FILE ***
+2 copies of 2 B (1 file each), names identical:
+  test5/a1
+  test5/a2
 
---- warnings ---
+*** NO DUPLICATED FILES ***

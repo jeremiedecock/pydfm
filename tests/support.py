@@ -2,10 +2,10 @@
 
 The tests state their expectations through :class:`Result` (the groups that the analysis
 claims to be duplicates, as paths relative to a base directory, its errors, labels and
-sizes), never through the report text, so that they survive the rewrite of the analysis
-(phase 1 of PLAN.md): only this module has to follow the library API. What the current
-version cannot express (labels, sizes, containment) is left empty or ``None``, and the tests
-that need it are marked ``xfail``.
+sizes), never through the report text, so that they survive the changes of the analysis:
+only this module has to follow the library API. What the current version cannot express
+(containment, phase 4 of PLAN.md) is left ``None``, and the tests that need it are marked
+``xfail``.
 
 Run as a script, it prints the claimed groups as JSON (used by the tests that must run the
 analysis in another process, e.g. inside a user namespace)::
@@ -14,28 +14,30 @@ analysis in another process, e.g. inside a user namespace)::
 """
 
 import contextlib
+import dataclasses
 import json
 import os
 import socket
 import subprocess
 import sys
-import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import pydfm.core
-from pydfm import file_hash
-from pydfm.core import analyze, report
+from pydfm.core import Group, analyze
+from pydfm.report import format_text
+from pydfm.scan import Hooks, Kind
 
 TESTS_DIR = Path(__file__).resolve().parent
 DATA_DIR = TESTS_DIR / "data"
 # Directory holding the "pydfm" package under test (src/, or the build directory of pybuild).
 PACKAGE_PARENT_DIR = Path(pydfm.core.__file__).resolve().parent.parent
 
-# The digest of the empty content, as an MD5 hex string.
+# The MD5 digest of the empty content, as a hex string.
 MD5_EMPTY = "d41d8cd98f00b204e9800998ecf8427e"
 
 # A well-known MD5 collision (Wang, Feng, Lai and Yu, 2004): two different 128-byte messages
@@ -161,19 +163,23 @@ class Result:  # pylint: disable=too-many-instance-attributes
     file_groups: list[frozenset[str]]
     """Groups of files claimed to be duplicates, in report order."""
     likeness: dict[frozenset[str], float]
-    """Likeness (percent) of the pairs of directories reported as similar."""
-    dir_identities: dict[str, str]
-    """Identity (digest) of every directory found, before any grouping."""
+    """Likeness (percent) of the pairs of directories reported as similar: none until
+    phase 4 (the likeness phase of 3.0 is removed)."""
+    dir_identities: dict[str, int]
+    """Identity (content class) of every directory found, before any grouping."""
     errors: list[str]
-    """Errors and warnings of the run (the current version only emits warnings)."""
+    """The issues of the run (``path: kind: detail``, paths relative to ``base``)."""
     report: str
     """The text report."""
     labels: dict[frozenset[str], frozenset[str]] = field(default_factory=dict)
-    """Labels of the claimed groups ("names-differ"...): not available before phase 1."""
+    """Labels of the claimed groups: ``names-differ`` or ``names-identical``, and
+    ``inside-duplicate`` for the duplicates inside duplicated directories."""
     sizes: dict[frozenset[str], int] = field(default_factory=dict)
-    """Size in bytes of the members of each claimed group: not available before phase 1."""
+    """Size in bytes of the members of each claimed group."""
     lost_contents: dict[str, int] | None = None
     """Containment (PLAN.md, 2.3.5): not available before phase 4."""
+    partial: bool = False
+    """Whether the analysis says it is partial."""
 
     @property
     def groups(self) -> list[frozenset[str]]:
@@ -190,70 +196,67 @@ class Result:  # pylint: disable=too-many-instance-attributes
         return set().union(*self.groups)
 
 
-def run_analysis(base: Path, roots: Sequence[str], db_path: Path | None = None) -> Result:
+HOOKS = Hooks()
+"""The hooks passed to the analysis (set by the injection points below)."""
+
+
+def run_analysis(base: Path, roots: Sequence[str], *, cross_mounts: bool = False) -> Result:
     """Analyze the trees ``base/root`` for each root (relative paths, or ``.``)."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        paths = [os.path.join(base, root) for root in roots]
-        analysis = analyze(paths, None if db_path is None else str(db_path))
-        text = report(analysis)
+    base = base.resolve()
+    paths = [os.path.join(base, root) for root in roots]
+    analysis = analyze(paths, cross_mounts=cross_mounts, hooks=HOOKS)
 
     def rel(path: str) -> str:
         return os.path.relpath(path, base)
 
-    def groups(digest_groups: Mapping[str, list[str]]) -> list[frozenset[str]]:
-        return [frozenset(rel(path) for path in paths) for paths in digest_groups.values()]
+    def members(group: Group) -> frozenset[str]:
+        return frozenset(rel(member.path) for member in group.members)
 
+    def labels(group: Group) -> frozenset[str]:
+        names = "names-differ" if group.names_differ else "names-identical"
+        return frozenset([names, *(["inside-duplicate"] if group.inside_duplicate else [])])
+
+    tree = analysis.tree
     return Result(
         base=base,
-        dir_groups=groups(analysis.duplicated_dirs),
-        file_groups=groups(analysis.duplicated_files),
-        likeness={
-            frozenset((rel(a), rel(b))): value
-            for (a, b), value in analysis.directory_likeness.items()
-            if 0 < value < 100
+        dir_groups=[members(group) for group in analysis.groups if group.kind == "directory"],
+        file_groups=[members(group) for group in analysis.groups if group.kind == "file"],
+        likeness={},
+        dir_identities={
+            rel(path): analysis.content_class[index]
+            for index, path in enumerate(tree.paths())
+            if tree.kind[index] == Kind.DIRECTORY
         },
-        dir_identities={rel(path): digest for path, digest in analysis.dir_digests.items()},
-        errors=[str(warning.message) for warning in caught],
-        report=text,
+        errors=[f"{rel(issue.path)}: {issue.kind}: {issue.detail}" for issue in analysis.issues],
+        report=format_text(analysis),
+        labels={members(group): labels(group) for group in analysis.groups},
+        sizes={members(group): group.size for group in analysis.groups},
+        partial=analysis.partial,
     )
 
 
 # INJECTION POINTS ###########################################################
-# They patch the current implementation and must follow it (phase 1 adds real hooks, I5).
+
+
+def _set_hook(monkeypatch: pytest.MonkeyPatch, **hooks: Any) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "HOOKS", dataclasses.replace(HOOKS, **hooks))
 
 
 def record_content_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Record the path of every file whose content the analysis reads."""
     reads: list[str] = []
-
-    def md5sum(file_path: str) -> str:
-        reads.append(file_path)
-        return file_hash.md5sum(file_path)
-
-    monkeypatch.setattr("pydfm.core.md5sum", md5sum)
+    _set_hook(monkeypatch, before_open=reads.append)
     return reads
 
 
 def before_stat(monkeypatch: pytest.MonkeyPatch, hook: Callable[[str], None]) -> None:
-    """Call ``hook(path)`` after a file has been listed and before it is stat'ed."""
-    original = os.path.getmtime
-
-    def getmtime(path: str) -> float:
-        hook(path)
-        return original(path)
-
-    monkeypatch.setattr(os.path, "getmtime", getmtime)
+    """Call ``hook(path)`` after an entry has been listed and before it is stat'ed."""
+    _set_hook(monkeypatch, before_stat=hook)
 
 
 def before_read(monkeypatch: pytest.MonkeyPatch, hook: Callable[[str], None]) -> None:
     """Call ``hook(path)`` after a file has been stat'ed and before its content is read."""
-
-    def md5sum(file_path: str) -> str:
-        hook(file_path)
-        return file_hash.md5sum(file_path)
-
-    monkeypatch.setattr("pydfm.core.md5sum", md5sum)
+    _set_hook(monkeypatch, before_open=hook)
 
 
 # COMMAND LINE ###############################################################

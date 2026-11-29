@@ -1,472 +1,392 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2010-2026 Jérémie Decock
 
-"""The Duplicate File Manager core module.
+"""The analysis: exact duplicate groups of files and directories (PLAN.md, section 2.3).
 
 Usage::
 
-    from pydfm.core import analyze, report
+    from pydfm.core import analyze
+    from pydfm.report import format_text
 
-    analysis = analyze(["/path/to/tree", "/path/to/another/tree"], db_path=None)
-    print(report(analysis))
+    analysis = analyze(["/path/to/tree", "/path/to/another/tree"])
+    print(format_text(analysis))
 
-:func:`analyze` runs the whole pipeline: walk the trees and hash every file and directory
-(:func:`build_path_dictionary`), group the paths by digest (:func:`reverse_dictionary`,
-:func:`remove_unique_items`), drop the groups explained by duplicated parents
-(:func:`remove_redundant_entries`) and compute the likeness of the directories holding
-duplicated files (:func:`compute_directory_likeness`).
+:func:`analyze` scans the trees and reads the files (:mod:`pydfm.scan`), then
+:func:`analyze_tree` computes, in one bottom-up pass over the entries, three exact classes
+for every entry (Aho-Hopcroft-Ullman canonical naming of unordered trees: no hash at the
+directory level, hence no new collision risk):
 
-This is the algorithm of pydfm 3.0.dev3, with its known defects (PLAN.md, section 1): its
-reports contain verified false positives and must never be taken as a proof that something can
-be deleted.
+- the *content* class (relation C of 2.3.1): equal for two regular files with the same bytes
+  (same size and SHA-256 digest), two symbolic links with the same target, two special files
+  of the same type, and two directories whose entries match one to one with equal kinds and
+  classes, recursively, names ignored. Every kind has its own keys, so that an empty
+  directory never equals an empty file, nor a directory a file holding a digest;
+- the *layout* class (relation N): the same with the names of the entries;
+- the *physical* class: the same with the inodes of the non-empty files, so that hard-linked
+  copies (``cp -al``) are the same data, not duplicates.
+
+An incomplete entry (unreadable, vanished, changed during the scan, a directory alias, a
+mount point not entered) gets a class of its own, and so does every directory holding one:
+it is never reported as a duplicate of anything.
+
+Each class with two distinct copies or more is reported once at each of its distinct
+*positions* (2.3.4): the members inside copies of a duplicated parent are implied by it, so
+that the groups are the top-most ones, without hiding the duplicates that exist inside a
+duplicated directory or with a root (B1), and are collapsed (B3). Empty items (empty files,
+directories holding only empty items) and hard links are summarized instead.
 """
 
 __all__ = [
     "Analysis",
+    "Group",
+    "HardLinks",
+    "Member",
+    "Stats",
     "analyze",
-    "number_of_files",
-    "build_path_dictionary",
-    "reverse_dictionary",
-    "remove_unique_items",
-    "remove_redundant_entries",
-    "compute_directory_likeness",
-    "report",
-    "walk",
+    "analyze_tree",
 ]
 
-import collections
-import dbm.dumb
-import hashlib
-import itertools
 import os
-import warnings
-from collections.abc import Sequence
+from array import array
+from collections import defaultdict
+from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
-from pydfm.file_hash import md5sum
-
-if TYPE_CHECKING:
-    from dbm.dumb import _Database as HashCache
-
-LIKENESS_THRESHOLD = 0
-
-# {path: hex digest}
-PathDigests = dict[str, str]
-# {hex digest: [path, ...]}
-DigestGroups = dict[str, list[str]]
-# {(directory path, directory path): likeness in percent}
-DirectoryLikeness = dict[tuple[str, str], float]
+from pydfm.scan import NO_HOOKS, Hooks, Issue, Kind, Root, Status, Tree, read_contents, scan
 
 
 @dataclass(frozen=True)
-class Analysis:
-    """Result of :func:`analyze` (plain data, all paths absolute)."""
+class Member:
+    """A copy shown in a group."""
 
-    file_digests: PathDigests
-    """Digest of every file found (``{path: md5 hex}``)."""
-    dir_digests: PathDigests
-    """Digest of every directory found (``{path: md5 hex}``)."""
-    duplicated_files: DigestGroups
-    """Groups of duplicated files, after the redundancy filter (``{md5 hex: [path, ...]}``)."""
-    duplicated_dirs: DigestGroups
-    """Groups of duplicated directories, after the redundancy filter."""
-    directory_likeness: DirectoryLikeness
-    """Likeness (percent) of every pair of directories holding a duplicated file."""
+    path: str
+    same_data: tuple[str, ...] = ()
+    """Other paths of the same data: hard links of the file, or hard-linked copies of the
+    directory (deleting the member alone frees nothing)."""
 
 
-def analyze(root_paths: Sequence[str], db_path: str | None = None) -> Analysis:
-    """Find the duplicated files and directories of the trees rooted at ``root_paths``.
+@dataclass(frozen=True)
+class Group:
+    """A group of duplicated files or directories (same contents)."""
 
-    ``db_path`` is the path of the digest cache (``dbm.dumb``), or ``None`` for no cache.
+    kind: str
+    """``directory`` or ``file``."""
+    size: int
+    """Bytes of regular file content in one copy."""
+    files: int
+    """Regular files in one copy."""
+    members: tuple[Member, ...]
+    """One copy per distinct position, in scan order."""
+    implied_copies: int
+    """Further copies inside duplicated directories (implied by a group of their parents)."""
+    names_differ: bool
+    """Whether the names differ between the copies: the names of their entries,
+    recursively, for directories; their own names for files."""
+    inside_duplicate: bool
+    """Whether every member is inside a duplicated directory (internal duplicates, B1)."""
+
+    @property
+    def recoverable(self) -> int:
+        """Bytes freed by keeping one member only (the implied copies are counted by the
+        groups of their parents)."""
+        return self.size * (len(self.members) - 1)
+
+
+@dataclass(frozen=True)
+class HardLinks:
+    """The same data under several paths: nothing to recover by deleting one."""
+
+    kind: str
+    """``directory`` (hard-linked copies of a tree) or ``file`` (hard links)."""
+    size: int
+    paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Stats:  # pylint: disable=too-many-instance-attributes
+    """Counts of the entries scanned."""
+
+    directories: int
+    files: int
+    symlinks: int
+    special_files: int
+    bytes: int
+    """Bytes of the regular files (hard links counted once per path)."""
+    read_files: int
+    read_bytes: int
+    empty_files: int
+    """Empty files outside the empty directories."""
+    empty_directories: int
+    """Top-most directories holding only empty items (or nothing)."""
+
+
+@dataclass(frozen=True)
+class Analysis:  # pylint: disable=too-many-instance-attributes
+    """Result of :func:`analyze` (plain data, absolute paths)."""
+
+    roots: tuple[Root, ...]
+    stats: Stats
+    groups: tuple[Group, ...]
+    """The duplicated directories, the duplicated files, then the duplicates inside
+    duplicated directories, each by decreasing recoverable bytes."""
+    hard_links: tuple[HardLinks, ...]
+    issues: tuple[Issue, ...]
+    hash_name: str
+    tree: Tree
+    """The scanned entries (low level)."""
+    content_class: "array[int]"
+    """The content class of every entry of ``tree`` (low level)."""
+
+    @property
+    def partial(self) -> bool:
+        """Whether some entries could not be analyzed (see the issues)."""
+        return any(issue.is_error for issue in self.issues)
+
+    @property
+    def found(self) -> bool:
+        """Whether duplicates were found."""
+        return bool(self.groups)
+
+
+def analyze(
+    roots: Sequence[str | os.PathLike[str]], *, cross_mounts: bool = False, hooks: Hooks = NO_HOOKS
+) -> Analysis:
+    """Find the duplicated files and directories of the trees rooted at ``roots``.
+
+    The trees are only read. Mount points below the roots are entered only if
+    ``cross_mounts`` is true.
     """
-    file_dict, dir_dict = build_path_dictionary(root_paths, db_path)
+    tree = scan(roots, cross_mounts=cross_mounts, hooks=hooks)
+    read_contents(tree, hooks)
+    return analyze_tree(tree)
 
-    reversed_file_dict = remove_unique_items(reverse_dictionary(file_dict))
-    reversed_dir_dict = remove_unique_items(reverse_dictionary(dir_dict))
 
-    remove_redundant_entries(reversed_file_dict, dir_dict)
-    remove_redundant_entries(reversed_dir_dict, dir_dict)
-
-    directory_likeness_dict = compute_directory_likeness(reversed_file_dict, file_dict, dir_dict)
-
+def analyze_tree(tree: Tree) -> Analysis:
+    """Analyze the entries of a scanned tree whose files have been read."""
+    classes = _Classes(tree)
+    finder = _GroupFinder(tree, classes)
+    groups = finder.groups()
+    stats = Stats(
+        directories=tree.kind.count(Kind.DIRECTORY),
+        files=tree.kind.count(Kind.FILE),
+        symlinks=tree.kind.count(Kind.SYMLINK),
+        special_files=tree.kind.count(Kind.SPECIAL),
+        bytes=sum(tree.size),
+        read_files=tree.read_files,
+        read_bytes=tree.read_bytes,
+        empty_files=classes.top_empty.count(Kind.FILE),
+        empty_directories=classes.top_empty.count(Kind.DIRECTORY),
+    )
     return Analysis(
-        file_digests=file_dict,
-        dir_digests=dir_dict,
-        duplicated_files=reversed_file_dict,
-        duplicated_dirs=reversed_dir_dict,
-        directory_likeness=directory_likeness_dict,
+        roots=tuple(tree.roots),
+        stats=stats,
+        groups=tuple(groups),
+        hard_links=tuple(finder.hard_links()),
+        issues=tuple(tree.issues),
+        hash_name=tree.hash_name,
+        tree=tree,
+        content_class=classes.content,
     )
 
 
-# TOOLS #######################################################################
+def _zeros(typecode: str, length: int) -> "array[int]":
+    return array(typecode, bytes(array(typecode).itemsize * length))
 
 
-def number_of_files(root_paths: Sequence[str]) -> int:
-    """Return the number of files recursively found in root_paths."""
-    count = 0
+class _Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-methods
+    """The classes of every entry, and the facts about their subtrees."""
 
-    # For each root path specified in command line arguments
-    for path in root_paths:
-        for _, _, file_seq in os.walk(path):
-            count += len(file_seq)
+    def __init__(self, tree: Tree) -> None:
+        length = len(tree)
+        self.content = _zeros("q", length)
+        self.layout = _zeros("q", length)
+        self.physical = _zeros("q", length)
+        self.bytes = _zeros("q", length)
+        self.files = _zeros("q", length)
+        self.empty = bytearray(length)
+        """Only empty files and directories in the subtree."""
+        self.incomplete = bytearray(length)
+        self.top_empty = bytearray(length)
+        """The kind of the top-most empty entries, 0 elsewhere."""
+        self._table: dict[Hashable, int] = {}
+        for index in range(length - 1, -1, -1):  # Children before their parent.
+            self._classify(tree, index)
+        for index in range(length):
+            parent = tree.parent[index]
+            if self.empty[index] and (parent < 0 or not self.empty[parent]):
+                self.top_empty[index] = tree.kind[index]
 
-    return count
+    def _intern(self, key: Hashable) -> int:
+        """The class of ``key``: equal keys, equal classes."""
+        return self._table.setdefault(key, len(self._table))
 
+    def _unique(self) -> int:
+        """A class of its own."""
+        return self._intern(object())
 
-def build_path_dictionary(
-    root_paths: Sequence[str], db_path: str | None = None
-) -> tuple[PathDigests, PathDigests]:
-    """Return dictionaries of all files and directories recursively found
-    in root_paths, using path of files (or directories) as key and their
-    hashs (MD5, SHA, ...) as value.
-
-    Build two dictionaries are returned: one for files and the other for
-    directories."""
-    file_dict: PathDigests = {}
-    dir_dict: PathDigests = {}
-
-    db = None
-    if db_path is not None:
-        db = dbm.dumb.open(db_path, "c")
-
-    # For each root path specified in command line arguments
-    for path in root_paths:
-        local_file_dict, local_dir_dict = walk(path, db)
-        file_dict.update(local_file_dict)
-        dir_dict.update(local_dir_dict)
-
-    if db is not None:
-        db.close()
-
-    return file_dict, dir_dict
-
-
-def reverse_dictionary(dictionary: PathDigests) -> DigestGroups:
-    """Build a reversed dictionary of the one given in argument
-    (i.e. keys become values and values become keys).
-
-    reverse_dictionary({key1:val1, key2:val1, key3:val2})
-    returns {val1:[key1, key2], val2:[key3]}."""
-    reversed_dictionary: DigestGroups = {}
-
-    for key, value in list(dictionary.items()):
-        if value not in reversed_dictionary:
-            reversed_dictionary[value] = []
-        reversed_dictionary[value].append(key)
-
-    return reversed_dictionary
-
-
-def remove_unique_items(reversed_dict: DigestGroups) -> DigestGroups:
-    """Remove non-duplicated items in the reversed dictionary given in
-    argument."""
-    return {md5: paths for md5, paths in list(reversed_dict.items()) if len(paths) > 1}
-
-
-def remove_redundant_entries(reversed_dict: DigestGroups, dir_dict: PathDigests) -> None:
-    r"""Supprime les fichiers redondants avec les répertoires affichés comme
-    clonés...
-
-    reverse_dict = {md5: [path1, path2, ...], ...}
-
-    Pour chaque item du dictionnaire, si le répertoire père de tous les paths
-    ont tous le même MD5 et au moins un chemin différent, alors le fichier peut
-    être supprimé.
-
-    EXEMPLE1:
-
-        A      B      C
-        |      |      |
-        D      E      E
-       / \    /|\    /|\
-      1   2  1 2 3  1 2 3
-                 X      X
-
-      AVANT:
-
-      {3283298720787ba7:[B/E, C/E],
-       769726937697abff:[A/D/1, B/E/1, C/E/1],
-       6bffe3890aa890be:[A/D/2, B/E/2, C/E/2],
-       9fbba679127aa8cb:[B/E/3, C/E/3]}
-
-      APRÈS:
-
-      {3283298720787ba7:[B/E, C/E],
-       769726937697abff:[A/D/1, B/E/1, C/E/1],
-       6bffe3890aa890be:[A/D/2, B/E/2, C/E/2]}
-
-      A/3 doit être retiré du dictinnaire mais pas E/1 et E/2 car sinon, D/1 et
-      D/2 seront affiché comme clonés mais pourtant seront seul dans la liste
-      des chemins...
-
-    EXEMPLE2 (TODO):
-
-        A      B      C      H
-        |      |      |      |
-        D      E      E      D
-       / \    /|\    /|\    / \
-      1   2  1 2 3  1 2 3  1   2
-      X   X  X X X  X X X  X   X
-
-      AVANT:
-
-      {3283298720787ba7:[B/E, C/E],
-       682763179aab2763:[A/D, H/D],
-       769726937697abff:[A/D/1, B/E/1, C/E/1, H/D/1],
-       6bffe3890aa890be:[A/D/2, B/E/2, C/E/2, H/D/2],
-       9fbba679127aa8cb:[B/E/3, C/E/3]}
-
-      APRÈS:
-
-      {3283298720787ba7:[B/E, C/E],
-       682763179aab2763:[A/D, H/D]}
-
-    EXEMPLE3:
-
-        A      B¹     B²
-       / \    /|\    /|\
-      1¹  1² 1¹1²2  1¹1²2
-                 X      X
-
-      AVANT:
-
-      {3283298720787ba7:[B¹, B²],
-       769726937697abff:[A/1¹, A/1², B¹/1¹, B¹/1², B²/1¹, B²/1²],
-       9fbba679127aa8cb:[B¹/2, B²/2]}
-
-      APRÈS:
-
-      {3283298720787ba7:[B¹, B²],
-       769726937697abff:[A/1¹, A/1², B¹/1¹, B¹/1², B²/1¹, B²/1²]}
-    """
-    keys_to_remove = []
-
-    # reverse_dict = {md5: [path1, path2, ...], ...}
-    for md5, path_list in list(reversed_dict.items()):
-        parent_md5_set = set()
-        parent_path_set = set()
-
-        assert len(path_list) > 1, str(path_list)  # C8: vanishes under python -O.
-
-        for path in path_list:
-            parent_path = os.path.dirname(path)
-            if parent_path in dir_dict:
-                parent_md5 = dir_dict[parent_path]
-                parent_md5_set.add(parent_md5)
-                parent_path_set.add(parent_path)
+    def _classify(self, tree: Tree, index: int) -> None:
+        kind = tree.kind[index]
+        if tree.status[index] != Status.OK:
+            self._set_incomplete(index)
+        elif kind == Kind.DIRECTORY:
+            self._classify_directory(tree, index)
+        elif kind == Kind.FILE:
+            size = tree.size[index]
+            self.files[index] = 1
+            self.bytes[index] = size
+            if size == 0:
+                self.empty[index] = 1
+                self._set(index, self._intern(("file", 0)))
+            elif (digest := tree.digest.get(tree.first_link[index])) is None:
+                self._set_incomplete(index)  # Not read.
             else:
-                # Root directories don't have parents in parent_path
-                warnings.warn("root directory ? " + path)
+                self._set(index, self._intern(("file", size, digest)))
+                self.physical[index] = -1 - tree.first_link[index]  # Negative: one per inode.
+        elif kind == Kind.SYMLINK:
+            self._set(index, self._intern(("symlink", tree.target[index])))
+        else:
+            self._set(index, self._intern(("special", *tree.special[index])))
 
-        # if all parents have the same content and if there are at least
-        # 2 parents
-        if len(parent_md5_set) == 1 and len(parent_path_set) > 1:
-            keys_to_remove.append(md5)
+    def _classify_directory(self, tree: Tree, index: int) -> None:
+        children = list(tree.children(index))
+        if any(self.incomplete[child] for child in children):
+            self._set_incomplete(index)
+            return
+        self.content[index] = self._intern(
+            ("dir", tuple(sorted(self.content[child] for child in children)))
+        )
+        self.layout[index] = self._intern(
+            ("layout", tuple(sorted((tree.name[child], self.layout[child]) for child in children)))
+        )
+        self.physical[index] = self._intern(
+            ("physical", tuple(sorted(self.physical[child] for child in children)))
+        )
+        self.bytes[index] = sum(self.bytes[child] for child in children)
+        self.files[index] = sum(self.files[child] for child in children)
+        self.empty[index] = all(self.empty[child] for child in children)
 
-    for key in keys_to_remove:
-        del reversed_dict[key]
+    def _set(self, index: int, class_id: int) -> None:
+        self.content[index] = self.layout[index] = self.physical[index] = class_id
 
-
-def compute_directory_likeness(
-    reversed_file_dict: DigestGroups, file_dict: PathDigests, dir_dict: PathDigests
-) -> DirectoryLikeness:
-    """Compute directories similarity
-
-    reverse_file_dict = {md5: [path1, path2, ...], ...}
-    file_dict = {path: md5, ...}
-    dir_dict = {path: md5, ...}
-
-    1. construit l'ensemble des répertoires contenant des fichiers clonés
-
-    2. construit la liste des combinaisons possibles de ces répertoires avec
-       itertools.combinations():
-
-          [DIR1, DIR2, DIR3] -> ((DIR1,DIR2), (DIR1,DIR3), (DIR2,DIR3))
-
-                                      1 2 3
-                                    1 . x x
-                                    2 . . x
-                                    3 . . .
-
-    3. crée un dictionnaire ayant comme clé les couples construits dans 2.
-       et comme valeur le pourcentage de fichiers clonnées dans le couple
-       (par rapport à l'union de tous les fichiers du couple):
-
-          {(DIR1, DIR2): PERCENT, ...}
-
-       avec PERCENT = #(DIR1 ∩ DIR2) / #(DIR1 ∪ DIR2) * 100.
-
-    4. retourne ce dictionnaire
-    """
-    # Construit l'ensemble des répertoires contenant des fichiers clonés
-    dir_set = set()
-    for paths in list(reversed_file_dict.values()):
-        for path in paths:
-            dir_set.add(os.path.dirname(path))
-
-    # Make file_dir_dict the "union" of file_dict and dir_dict
-    file_dir_dict = file_dict.copy()
-    file_dir_dict.update(dir_dict)
-    assert len(file_dir_dict) == len(file_dict) + len(dir_dict)  # C8
-
-    # Construit la liste des combinaisons possibles de ces répertoires
-    # et le dictionnaire {(DIR1, DIR2): PERCENT, ...}
-    # E1: quadratic in the number of directories, with two listdir calls per pair.
-    directory_likeness_dict: DirectoryLikeness = {}
-    for path_pair in itertools.combinations(dir_set, 2):
-        file_path_list_1 = [os.path.join(path_pair[0], name) for name in os.listdir(path_pair[0])]
-        file_path_list_2 = [os.path.join(path_pair[1], name) for name in os.listdir(path_pair[1])]
-
-        # C3, C4: KeyError on the entries that walk() skipped (symlinks, unreadable dirs).
-        file_md5_list_1 = [file_dir_dict[file_path] for file_path in file_path_list_1]
-        file_md5_list_2 = [file_dir_dict[file_path] for file_path in file_path_list_2]
-
-        # On utilise des multisets (collections.Counter en Python) plutot que
-        # des sets ou des frozensets car il se peut qu'un meme MD5 soit present
-        # plusieurs fois dans le meme repertoire.
-        file_md5_multiset_1 = collections.Counter(file_md5_list_1)
-        file_md5_multiset_2 = collections.Counter(file_md5_list_2)
-
-        inter_file_multiset = file_md5_multiset_1 & file_md5_multiset_2
-        union_file_multiset = file_md5_multiset_1 | file_md5_multiset_2
-
-        likeness = 100.0 * sum(inter_file_multiset.values()) / sum(union_file_multiset.values())
-
-        directory_likeness_dict[path_pair] = likeness
-
-    return directory_likeness_dict
+    def _set_incomplete(self, index: int) -> None:
+        self.incomplete[index] = 1
+        self._set(index, self._unique())
 
 
-def report(analysis: Analysis) -> str:
-    """Return a human readable report text of ``analysis``."""
-    reversed_file_dict = analysis.duplicated_files
-    reversed_dir_dict = analysis.duplicated_dirs
-    directory_likeness_dict = analysis.directory_likeness
+class _GroupFinder:
+    """The groups of duplicates and of hard links of a classified tree."""
 
-    report_str = ""
+    def __init__(self, tree: Tree, classes: _Classes) -> None:
+        self.tree = tree
+        self.classes = classes
+        self.members: dict[int, list[int]] = defaultdict(list)
+        """The distinct copies (one entry per physical class) of every content class."""
+        self.same_data: dict[int, list[int]] = defaultdict(list)
+        """The other entries of the same physical class, by first entry."""
+        first_of: dict[int, int] = {}
+        for index in range(len(tree)):
+            if classes.incomplete[index] or classes.empty[index]:
+                continue
+            kind = tree.kind[index]
+            if kind == Kind.FILE or (kind == Kind.DIRECTORY and classes.bytes[index] > 0):
+                first = first_of.setdefault(classes.physical[index], index)
+                if first != index:
+                    self.same_data[first].append(index)
+                    continue
+            elif kind != Kind.DIRECTORY:
+                continue  # Symbolic links and special files only matter in their directory.
+            self.members[classes.content[index]].append(index)
 
-    # DIRECTORIES
-    num_duplicated_dirs = len(reversed_dir_dict)
-    if num_duplicated_dirs > 0:
-        suffix = "Y" if num_duplicated_dirs == 1 else "IES"
-        report_str += f"*** {num_duplicated_dirs} DUPLICATED DIRECTOR{suffix} ***\n\n"
-        for paths in list(reversed_dir_dict.values()):
-            for path in paths:
-                report_str += path + "\n"
-            report_str += "\n"
-    else:
-        report_str += "*** NO DUPLICATED DIRECTORY ***\n\n"
+    def positions(self, members: list[int]) -> list[int]:
+        """One member per distinct position (PLAN.md 2.3.4).
 
-    # DIRECTORIES LIKENESS
-    directory_likeness_list = [
-        item for item in list(directory_likeness_dict.items()) if LIKENESS_THRESHOLD < item[1] < 100
-    ]
-    directory_likeness_list.sort(key=lambda x: x[1], reverse=True)
-    if len(directory_likeness_list) > 0:
-        report_str += "*** DIRECTORIES LIKENESS ***\n"
-        report_str += "\n"
-        for path_pair, likeness in directory_likeness_list:
-            assert len(path_pair) == 2  # C8
-            report_str += f"{likeness}%\n"
-            report_str += path_pair[0] + "\n"
-            report_str += path_pair[1] + "\n"
-            report_str += "\n"
+        A root has a position of its own; the other members are grouped by the class of their
+        parent: the class-c members of one directory of that class stand for those of all the
+        others (the one holding the most, then the first one).
+        """
+        tree, content = self.tree, self.classes.content
+        shown = [member for member in members if tree.parent[member] < 0]
+        by_parent_class: dict[int, dict[int, list[int]]] = defaultdict(lambda: defaultdict(list))
+        for member in members:
+            parent = tree.parent[member]
+            if parent >= 0:
+                by_parent_class[content[parent]][parent].append(member)
+        for by_parent in by_parent_class.values():
+            _, best = min(by_parent.items(), key=lambda item: (-len(item[1]), item[0]))
+            shown.extend(best)
+        return sorted(shown)
 
-    # FILES
-    num_duplicated_files = len(reversed_file_dict)
-    if num_duplicated_files > 0:
-        suffix = "" if num_duplicated_files == 1 else "S"
-        report_str += f"*** {num_duplicated_files} DUPLICATED FILE{suffix} ***\n\n"
-        for paths in list(reversed_file_dict.values()):
-            for path in paths:
-                report_str += path + "\n"
-            report_str += "\n"
-    else:
-        report_str += "*** NO DUPLICATED FILE ***\n\n"
+    def groups(self) -> list[Group]:
+        """The groups of duplicates, sorted."""
+        tree, classes = self.tree, self.classes
+        shown = {}
+        for class_id, members in self.members.items():
+            if len(members) >= 2 and len(positions := self.positions(members)) >= 2:
+                shown[class_id] = positions
+        duplicated_dirs = {
+            class_id
+            for class_id, members in shown.items()
+            if tree.kind[members[0]] == Kind.DIRECTORY
+        }
+        # Whether a proper ancestor of the entry is a duplicated directory, and the names
+        # (files) or layouts (directories) of the entries of each class shown.
+        inside = bytearray(len(tree))
+        names: dict[int, set[object]] = defaultdict(set)
+        for index in range(len(tree)):
+            parent = tree.parent[index]
+            if parent >= 0 and (inside[parent] or classes.content[parent] in duplicated_dirs):
+                inside[index] = 1
+            if classes.content[index] in shown:
+                if tree.kind[index] == Kind.DIRECTORY:
+                    names[classes.content[index]].add(classes.layout[index])
+                else:
+                    names[classes.content[index]].add(tree.name[index])
+        found = []
+        for class_id, positions in shown.items():
+            group = self._group(
+                positions, len(self.members[class_id]), len(names[class_id]) > 1, inside
+            )
+            section = (group.inside_duplicate, group.kind != "directory")
+            found.append(((*section, -group.recoverable, positions[0]), group))
+        found.sort(key=lambda item: item[0])
+        return [group for _, group in found]
 
-    return report_str
+    def _group(
+        self, positions: list[int], copies: int, names_differ: bool, inside: bytearray
+    ) -> Group:
+        tree, first = self.tree, positions[0]
+        return Group(
+            kind="directory" if tree.kind[first] == Kind.DIRECTORY else "file",
+            size=self.classes.bytes[first],
+            files=self.classes.files[first],
+            members=tuple(
+                Member(tree.path(member), tuple(map(tree.path, self.same_data.get(member, ()))))
+                for member in positions
+            ),
+            implied_copies=copies - len(positions),
+            names_differ=names_differ,
+            inside_duplicate=all(inside[member] for member in positions),
+        )
 
-
-# BUILD {PATH:MD5,...} DICTIONARY (WALK THE TREE) #############################
-
-
-def walk(root_path: str, db: "HashCache | None") -> tuple[PathDigests, PathDigests]:
-    """Walk the tree starting from "root_path" and build the {path:md5,...}
-    dictionary"""
-    local_file_dict: PathDigests = {}
-    local_dir_dict: PathDigests = {}
-
-    # current_dir_path = a string, the path to the directory.
-    # dir_names        = a list of the names (strings) of the subdirectories in
-    #                    current_dir_path (excluding '.' and '..').
-    # file_names       = a list of the names (strings) of the non-directory files
-    #                    in current_dir_path.
-    for current_dir_path, dir_names, file_names in os.walk(
-        root_path, topdown=False, followlinks=False
-    ):
-        # ABSOLUTE PATH OF current_dir_path (A1: symlinks are not resolved)
-        current_dir_path = os.path.abspath(current_dir_path)
-
-        # MAKE THE MD5 LIST OF CURRENT_DIR'S CONTENT (REQUIRED TO COMPUTE
-        # CURRENT_DIR'S MD5)
-        current_dir_md5_list = []
-
-        # CHILD FILES (A3: symlinks are skipped)
-        for file_name in file_names:
-            file_path = os.path.join(current_dir_path, file_name)
-
-            if not os.path.islink(file_path):
-                file_mtime = os.path.getmtime(file_path)
-                file_size = os.path.getsize(file_path)
-                file_md5: str | None = None
-
-                if db is not None and file_path in db:
-                    db_file_mtime, db_file_size, db_file_md5 = db[file_path].split()
-                    # D1: bytes compared with a float and an int, never equal (the cache
-                    # never hits). D2: a naive fix would feed a bytes digest to the
-                    # directory hash below.
-                    if (
-                        file_mtime == db_file_mtime  # type: ignore[comparison-overlap]
-                        and file_size == db_file_size  # type: ignore[comparison-overlap]
-                    ):
-                        # The file is known and hasn't changed since the
-                        # last walk => don't compute the MD5, use the one
-                        # in db.
-                        file_md5 = db_file_md5  # type: ignore[assignment]
-
-                if file_md5 is None:
-                    file_md5 = md5sum(file_path)
-                    if db is not None:
-                        db[file_path] = f"{file_mtime} {file_size} {file_md5}"
-
-                local_file_dict[file_path] = file_md5
-
-                current_dir_md5_list.append(file_md5)
-
-        # CHILD DIRECTORIES
-        for dir_name in dir_names:
-            dir_path = os.path.join(current_dir_path, dir_name)
-
-            if not os.path.islink(dir_path):
-                try:
-                    dir_md5 = local_dir_dict[dir_path]
-                    current_dir_md5_list.append(dir_md5)
-                except KeyError:
-                    # A2: "local_dir_dict[dir_path]" should exist as we are doing a
-                    # bottom-up tree walk, unless os.walk could not list dir_path.
-                    warnings.warn("can't access " + dir_path, UserWarning)
-
-        # CURRENT_DIRECTORY'S MD5
-        current_dir_md5_generator = hashlib.md5()
-
-        # current_dir_md5_list have to be sorted because even for an identical
-        # set of items, different order implies different MD5
-        current_dir_md5_list.sort()
-
-        # A5, A6: no type tag and no framing (an empty directory hashes like an empty file).
-        for item in current_dir_md5_list:
-            current_dir_md5_generator.update(bytes(item, "utf-8"))
-        local_dir_dict[current_dir_path] = current_dir_md5_generator.hexdigest()
-
-    return local_file_dict, local_dir_dict
+    def hard_links(self) -> list[HardLinks]:
+        """The hard-linked copies of directories, and the hard links of files outside them."""
+        tree = self.tree
+        folded = bytearray(len(tree))
+        for first, others in self.same_data.items():
+            if tree.kind[first] == Kind.DIRECTORY:
+                for other in others:
+                    folded[other] = 1
+        under_folded = bytearray(len(tree))
+        for index in range(len(tree)):
+            parent = tree.parent[index]
+            if parent >= 0 and (under_folded[parent] or folded[parent]):
+                under_folded[index] = 1
+        found = []
+        for first, others in self.same_data.items():
+            entries = [first, *(other for other in others if not under_folded[other])]
+            if len(entries) >= 2 and not under_folded[first]:
+                kind = "directory" if tree.kind[first] == Kind.DIRECTORY else "file"
+                links = HardLinks(kind, self.classes.bytes[first], tuple(map(tree.path, entries)))
+                found.append((-links.size, first, links))
+        found.sort(key=lambda item: item[:2])
+        return [item[2] for item in found]

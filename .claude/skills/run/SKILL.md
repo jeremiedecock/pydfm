@@ -21,21 +21,26 @@ mkdir -p "$tree"/{P1,P2} && echo same > "$tree/P1/a" && echo same > "$tree/P2/a"
 Special cases: `mkfifo`, `ln -s`, `ln` (hard links), `chmod 000` (works: the agent is not
 root; give the permissions back before `rm -rf`), a non-UTF-8 name with
 `python3 -c "open(b'$tree/caf\xe9.txt', 'wb')"`, a bind mount inside a user namespace with
-`unshare -Urm sh -c 'mount --bind A B && PYTHONPATH=src python3 -m pydfm --nodb A B'`.
+`unshare -Urm sh -c 'mount --bind A B && PYTHONPATH=src python3 -m pydfm A B'`.
 
 ## Run the CLI
 
 ```bash
-just run --nodb "$tree"            # PYTHONPATH=src /usr/bin/python3 -m pydfm --nodb "$tree"
+just run "$tree"                   # PYTHONPATH=src /usr/bin/python3 -m pydfm "$tree"
+just run --json "$tree" | jq .     # the same data as JSON
 ```
 
-**Always pass `--nodb`** (or `--db` on a pre-created file in a scratch directory, or set `HOME`
-to a scratch directory): otherwise pydfm creates its cache `~/.pydfm.{dat,dir,bak}` in the
-shared home directory. From Python: `from pydfm.core import analyze, report` with
-`PYTHONPATH=src`.
+pydfm writes nothing anywhere (no cache since phase 1; the catalog of phase 2 will live in
+`$XDG_DATA_HOME/pydfm/`: then set `HOME` or `XDG_DATA_HOME` to a scratch directory). The exit
+status tells what was found: 0 nothing, 1 duplicates, 2 usage or internal error, 3 partial
+analysis. Live progress appears on stderr only when it is a terminal. From Python:
+`from pydfm.core import analyze` and `from pydfm.report import format_text, to_json`, with
+`PYTHONPATH=src`. Mount points below a root are not entered (`--cross-mounts` enters them):
+to test them without root, bind-mount in a user namespace as above, or pass fake mounts to
+`pydfm.scan.scan(roots, mounts=[...])`.
 
-The report order depends on the directory listing order and on Python's string hash seed:
-compare two runs with `PYTHONHASHSEED=0`, or compare sorted outputs.
+The report order is deterministic (entries in name order, groups by decreasing recoverable
+bytes): two runs on the same tree give the same report.
 
 ## Tests, lint, types
 
@@ -48,9 +53,9 @@ compare two runs with `PYTHONHASHSEED=0`, or compare sorted outputs.
 | `just mypy` | strict type checking of `src` and `tests` |
 | `just check` | lint, mypy and tests, like the CI |
 
-`xfail` tests are expected (one per known defect, strict): a test that unexpectedly passes
-(XPASS) fails the run and means that a defect is fixed, so remove its marker (see `CLAUDE.md`,
-"Tests"). Golden reports: `PYDFM_UPDATE_GOLDEN=1 just test tests/test_golden.py`, then review
+`xfail` tests are expected (one per known defect not fixed yet, strict): a test that
+unexpectedly passes (XPASS) fails the run and means that a defect is fixed, so remove its
+marker (see `CLAUDE.md`, "Tests"). Golden reports: `PYDFM_UPDATE_GOLDEN=1 just test tests/test_golden.py`, then review
 the diff.
 
 ## Debian package

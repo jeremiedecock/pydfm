@@ -3,57 +3,73 @@
 pydfm \- find duplicated files and directories
 .SH SYNOPSIS
 .B pydfm
-[\fB\-\-db\fR \fIPATH\fR | \fB\-\-nodb\fR]
+[\fB\-\-json\fR] [\fB\-\-cross\-mounts\fR]
 \fIDIRECTORY\fR...
-.br
-.B pydfm
-[\fB\-\-db\fR \fIPATH\fR] \fB\-\-printdb\fR | \fB\-\-cleardb\fR
 .br
 .B pydfm
 \fB\-\-help\fR | \fB\-\-version\fR
 .SH DESCRIPTION
 .B pydfm
-walks the trees rooted at the given \fIDIRECTORY\fR arguments, hashes every file and
-directory, and prints the groups of duplicated directories (directories whose recursive
-contents are identical, file names ignored), the likeness of the directories holding
-duplicated files, and the groups of duplicated files. Duplicated directories are reported
-instead of the duplicated files they contain.
+analyzes the directory trees rooted at the given \fIDIRECTORY\fR arguments and prints the
+groups of duplicated directories (directories whose recursive contents are identical, names
+ignored), the groups of duplicated files outside them, and the duplicates inside duplicated
+directories. Each group shows one copy per distinct position, its size, its number of copies
+and whether the names differ, and the groups are sorted by recoverable bytes. Copies inside
+duplicated directories are counted as implied by them instead of being listed.
 .PP
-The analyzed files are only read, never modified (reading them updates their access time,
-though).
+Files are compared by the SHA\-256 digest of their content, directories by the contents of
+their entries, recursively: a file never equals a directory, a symbolic link only a symbolic
+link with the same target (links are never followed), a special file only a special file of
+the same type (never opened). Empty files and directories are counted, never reported as
+duplicates.
+.PP
+The roots are resolved: the same directory given twice (also through a symbolic link, a bind
+mount or as a subdirectory of another root) is scanned once. Hard links of a file, and
+hard\-linked copies of a directory, are reported as the same data, not as duplicates.
+.PP
+An entry that cannot be read, that vanishes or changes during the analysis, a mount point not
+entered, or a directory met twice (bind mount) makes every directory holding it unique: such
+a directory is never reported as a duplicate. These entries are listed at the end of the
+report.
+.PP
+The analyzed trees are only read: files and directories are opened with \fBO_NOATIME\fR when
+allowed (their access time is kept), and nothing is written anywhere. The claims are exact as
+of the analysis; the trees may change afterwards, so check before deleting anything.
 .SH OPTIONS
 .TP
-\fB\-d\fR, \fB\-\-db\fR \fIPATH\fR
-cache the file digests in the database \fIPATH\fR (files \fIPATH\fR.dat, .dir and .bak);
-\fIPATH\fR must already exist as a file
+\fB\-\-json\fR
+print the report as JSON (paths as decoded by Python's \fBos.fsdecode\fR, ASCII output)
 .TP
-\fB\-n\fR, \fB\-\-nodb\fR
-do not use any database
-.TP
-\fB\-p\fR, \fB\-\-printdb\fR
-print the database content and exit
-.TP
-\fB\-c\fR, \fB\-\-cleardb\fR
-remove the database content and exit
+\fB\-\-cross\-mounts\fR
+enter the mount points found below the directories (by default, they are listed and not
+entered)
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 display the help and exit
 .TP
 \fB\-v\fR, \fB\-\-version\fR
 display the version and exit
-.SH FILES
-.TP
-.I ~/.pydfm.dat, ~/.pydfm.dir, ~/.pydfm.bak
-the default database, unless \fB\-\-db\fR or \fB\-\-nodb\fR is given
 .SH EXIT STATUS
-0 when the analysis completes, whatever it found; 2 on usage errors; 1 when the run aborts.
+.TP
+.B 0
+the analysis is complete and found no duplicate
+.TP
+.B 1
+the analysis is complete and found duplicates
+.TP
+.B 2
+usage or internal error
+.TP
+.B 3
+partial analysis: some entries could not be analyzed (see the errors of the report)
+.TP
+.B 130
+interrupted
 .SH BUGS
-This is a development version. Its reports contain known false positives: the same data
-reached through a symbolic link or a bind mount, directories differing only by an
-unreadable subdirectory, a symbolic link or a special file, hard links, MD5 collisions.
-Never take them as a proof that something can be deleted. An unreadable file, or a file
-moved during the scan, aborts the run. The database never avoids rehashing a file.
-See PLAN.md in the source tree for the complete list and the roadmap.
+This is a development version: nothing is incremental (every run reads every non\-empty file
+again), similar directories are not reported yet, and a change made to a file within the same
+clock tick as its examination can go unnoticed (coarse timestamps). See PLAN.md in the source
+tree for the roadmap.
 .PP
 Report bugs at <https://github.com/jeremiedecock/pydfm/issues>.
 .SH COPYRIGHT

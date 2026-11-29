@@ -27,5 +27,5 @@ Description: find duplicated files and directory subtrees
  directories in one or several directory trees, and reports the top-most
  duplicated subtrees instead of thousands of individual files.
  .
- This is a development version: its reports contain known false positives
- and must not be taken as a proof that something can be deleted.
+ This is a development version: its duplicate claims are exact as of the
+ scan, but must be checked before deleting anything.

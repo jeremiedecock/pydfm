@@ -5,24 +5,17 @@ hundredths of a second here) and far below what a quadratic one needs.
 """
 
 import contextlib
-import dbm.dumb
 import signal
 from collections.abc import Iterator
-from pathlib import Path
 from types import FrameType
 
 import pytest
 from conftest import TreeBuilder
 from support import run_analysis
 
-from pydfm.core import (
-    Analysis,
-    remove_redundant_entries,
-    remove_unique_items,
-    report,
-    reverse_dictionary,
-)
-from pydfm.database import clear_db
+from pydfm.core import analyze_tree
+from pydfm.report import format_text
+from pydfm.scan import Kind, Tree
 
 pytestmark = pytest.mark.scale
 
@@ -45,32 +38,43 @@ def time_limit(seconds: float) -> Iterator[None]:
         signal.signal(signal.SIGALRM, previous)
 
 
-def test_grouping_and_report_in_memory() -> None:
-    """10⁵ files in 10⁴ directories, every content twice: grouping and report."""
-    file_dict = {f"/s/d{i % 10_000}/f{i}": f"{i % (N // 2):032x}" for i in range(N)}
-    dir_dict = {f"/s/d{j}": f"{j:032x}" for j in range(10_000)} | {"/s": "0" * 32}
+def synthetic_tree(directories: int, files_per_directory: int) -> Tree:
+    """A root holding ``directories`` directories of files, every content twice.
+
+    Directory ``j`` holds the files ``i = j * files_per_directory + k``, file ``i`` the content
+    number ``i`` modulo half the number of files: directories ``j`` and ``j + directories // 2``
+    are copies.
+    """
+    tree = Tree()
+    root = tree.append(-1, "/s", Kind.DIRECTORY)
+    contents = directories * files_per_directory // 2
+    for j in range(directories):
+        directory = tree.append(root, f"d{j}", Kind.DIRECTORY)
+        for k in range(files_per_directory):
+            i = j * files_per_directory + k
+            index = tree.append(directory, f"f{i}", Kind.FILE)
+            tree.size[index] = 100
+            tree.ino[index] = index
+            tree.digest[index] = (i % contents).to_bytes(32)
+        tree.close(directory)
+    tree.close(root)
+    return tree
+
+
+def test_analysis_and_report_in_memory() -> None:
+    """10⁵ files in 10⁴ directories, every directory twice: classes, groups and report."""
+    tree = synthetic_tree(10_000, N // 10_000)
     with time_limit(10):
-        file_groups = remove_unique_items(reverse_dictionary(file_dict))
-        remove_redundant_entries(file_groups, dir_dict)
-        text = report(Analysis(file_dict, dir_dict, file_groups, {}, {}))
-    assert len(file_groups) == N // 2
-    assert text.count("\n") > N
+        analysis = analyze_tree(tree)
+        text = format_text(analysis)
+    assert len(analysis.groups) == 5_000
+    assert all(group.kind == "directory" for group in analysis.groups)
+    assert text.count("\n") > 3 * 5_000
 
 
-@pytest.mark.xfail(reason="E1: the likeness phase is quadratic (PLAN.md)", strict=True)
-def test_likeness_phase(tree: TreeBuilder) -> None:
-    """1,500 directories sharing one file: about 10⁶ pairs for the current likeness phase."""
+def test_many_directories_sharing_a_file(tree: TreeBuilder) -> None:
+    """1,500 directories sharing one file: about 10⁶ pairs for the likeness phase of 3.0 (E1)."""
     base = tree({f"d{i}": {"shared": b"shared", "own": f"own {i}"} for i in range(1_500)})
     with time_limit(5):
-        run_analysis(base, ["."])
-
-
-@pytest.mark.xfail(reason="D5: --cleardb is quadratic (PLAN.md)", strict=True)
-def test_clear_database(tmp_path: Path) -> None:
-    """Clear a database of 10⁴ entries."""
-    db_path = tmp_path / "db"
-    with dbm.dumb.open(str(db_path), "c") as db:
-        for i in range(10_000):
-            db[f"/some/path/{i}"] = f"1.0 {i} {i:032x}"
-    with time_limit(5):
-        clear_db(str(db_path))
+        result = run_analysis(base, ["."])
+    assert len(result.file_groups) == 1

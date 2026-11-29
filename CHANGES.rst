@@ -23,6 +23,26 @@ Phase 0 (safety net), the analysis and its report being unchanged:
 - A ``justfile``, a ``debian:trixie`` development container, GitHub Actions CI, and
   instructions for AI agents (``CLAUDE.md``, ``.claude/skills/``).
 
+Phase 1 (a correct read-only analyzer):
+
+- New analysis: exact canonical classes of files and directories (no more false duplicates
+  from symbolic links, special files, empty or unreadable directories, digest confusions or
+  MD5 collisions), SHA-256 content digests, groups shown once per distinct position (no
+  duplicate hidden inside duplicated directories or with a root, groups collapsed).
+- Integrity: roots resolved and scanned once, aliases (bind mounts) and hard links reported
+  as the same data, mount points not entered by default (``--cross-mounts``), entries that
+  cannot be read or that change during the scan recorded and never claimed as duplicates,
+  files opened without following links, blocking or updating their access time.
+- Robustness: no error aborts the run any more; exit statuses 0 (nothing found), 1
+  (duplicates found), 2 (usage or internal error), 3 (partial analysis).
+- New report: sizes, copies, names identical or not, sorted by recoverable bytes, sections
+  for the duplicates inside duplicated directories, hard links, empty items, errors and mount
+  points not entered; escaped paths; ``--json``; progress on stderr.
+- Removed: the digest cache (``--db``, ``--nodb``, ``--printdb``, ``--cleardb``; the catalog
+  of phase 2 replaces it), the directory likeness (phase 4 replaces it), the
+  ``pydfm.file_hash`` and ``pydfm.database`` modules. Library API: ``pydfm.core.analyze()``,
+  ``pydfm.report.format_text()`` and ``to_json()``.
+
 0.1 (2010-02-16)
 ----------------
 

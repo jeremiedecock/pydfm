@@ -90,8 +90,6 @@ max-line-length = 100
 
 [tool.pylint."messages control"]
 disable = [
-    # The legacy pipeline of core.py is kept as is until phase 1 rewrites it (PLAN.md).
-    "too-many-locals",
     # Formatting is black's job.
     "line-too-long",
 ]

@@ -81,6 +81,13 @@ file 24, combinations 129), 743 reported groups mixing different contents, 199 c
   `abspath` simplifies it lexically, so the report names files that were never read (observed:
   a crash with `FileNotFoundError`). Overlapping roots without aliasing (`data` and
   `data/album`) are merged in the report, but the overlap is walked, hashed and counted twice.
+  **Fixed in phase 1:** roots resolved with `os.path.realpath`; a root equal to or inside another
+  one is scanned once (unless a mount point not entered separates them), a root that is the same
+  directory as one already scanned (bind mount) is not scanned again, and a directory met twice
+  inside the scan (a bind mount entered with `--cross-mounts`) is an `alias`, which makes its
+  parents incomplete; two network or FUSE mounts with related sources get a `possible-alias` issue
+  (partial analysis). Residual: with bind mounts the order of the roots matters (a directory that is
+  the same as a root scanned *earlier* is an alias of it: give the outer root first).
 - **A2 (P0) — An unreadable subdirectory silently vanishes from its parent's hash.** *[verified]*
   `P1 = {common.txt, secret/ (mode 000, holds unique data)}` and `P2 = {common.txt}`: only a
   warning `can't access P1/secret` is printed, and P1 and P2 are reported as duplicated
@@ -88,17 +95,22 @@ file 24, combinations 129), 743 reported groups mixing different contents, 199 c
   list, `walk()` catches the resulting `KeyError` and ignores the child. An unreadable **root**
   is worse still: it is skipped without any warning and the run exits with status 0, as if it
   held nothing.
+  **Fixed in phase 1:** an unreadable directory, root included, is `unreadable`: its parents are
+  incomplete and the run is partial (exit status 3).
 - **A3 (P1) — Symlinks are ignored in directory hashes.** *[verified]* `P1 = P2 + a symlink`:
   P1 and P2 are reported as duplicated; deleting P1 loses the link (a link, not file content,
   hence P1). Symlinks are neither hashed nor reported anywhere.
+  **Fixed in phase 1:** a symlink is an entry of its directory, with its target as content.
 - **A4 (P1) — Special files are hashed as empty files.** *[verified]* A FIFO and a UNIX socket
   get the MD5 of the empty string (`compute_files_hash` silently skips non-regular files), so a
   directory holding them is "identical" to one holding two empty files. Same for device files
   *[code]*.
+  **Fixed in phase 1:** special files are entries with their type and `st_rdev`, never opened.
 - **A5 (P1) — An empty directory and an empty file have the same hash.** *[verified]*
   `P1 = {x/}` vs `P2 = {x}` (plus identical files): reported as duplicated directories. Both
   hashes are `md5("")`, and the parent's hash mixes file and directory digests without a type
   tag. (The 2010 commit that separated `file_dict` and `dir_dict` only fixed the top level.)
+  **Fixed in phase 1:** typed exact classes (2.3.3).
 - **A6 (P1) — No domain separation between file and directory digests.** *[verified]* A
   directory holding a subdirectory `S/` (one empty file) is "identical" to a directory holding a
   text file whose content is `d41d8cd98f00b204e9800998ecf8427e`: a directory digest is the MD5 of
@@ -106,11 +118,13 @@ file 24, combinations 129), 743 reported groups mixing different contents, 199 c
   reproduces. Same with `P1 = {S/{g = "hello"}}` and `P2 = {F = md5hex("hello")}`: deleting P1
   loses `g`, whose content exists nowhere else. Contrived (a file must contain exactly a hex
   digest), but it shows that the Merkle encoding is ambiguous (no type, no framing).
+  **Fixed in phase 1:** exact classes, no hash at the directory level (2.3.3).
 - **A7 (P1) — MD5 collisions are accepted without any verification.** *[verified]* With the
   well-known Wang et al. (2004) pair of 128-byte messages, `A/data.bin` and `B/data.bin` differ
   but A and B are reported as duplicated directories. MD5 collisions are cheap to compute since
   2005 and colliding files circulate (security courses, test corpora, crafted PDF/JPEG pairs);
   nothing ever compares the bytes.
+  **Fixed in phase 1:** SHA-256 (the byte comparison before acting comes with the actions, phase 6).
 - **A8 (P1) — No consistency check while scanning a live tree.** *[code]* Size and mtime are
   read with `getmtime`/`getsize`, then the content is read later; a file modified in between, or
   while being hashed, gets a digest that matches neither state, and directory digests combine
@@ -119,6 +133,9 @@ file 24, combinations 129), 743 reported groups mixing different contents, 199 c
   vanishes between the `stat` calls and the read is silently hashed as an *empty* file
   (`compute_files_hash` checks `isfile` and reads nothing), hence a false duplicate of every
   empty file (`test_file_moved_before_read`).
+  **Fixed in phase 1:** the I5 protocol for every file read, and every directory re-`lstat`'ed once
+  its subtree is scanned ("changed" if its times moved). Residual: the coarse timestamps of Linux
+  6.12 hide a change made within the clock tick of the `stat` (status of phase 1, 2.10).
 - **A9 (P1, latent) — The cache validation is too weak for a dedup tool.** *[code]* A cached
   digest would be reused when `(path, mtime as float, size)` is unchanged. A file rewritten in
   place with the same size and a preserved mtime (tag editors with "preserve file times",
@@ -131,11 +148,15 @@ file 24, combinations 129), 743 reported groups mixing different contents, 199 c
   contents are reported as duplicated, exactly like true copies. Content-only equality is a
   legitimate criterion, but the report must say whether names (and structure) match too:
   deleting P2 loses its file names and organization.
+  **Fixed in phase 1:** every group says whether the names differ (layout classes, relation N).
 - **A11 (P2) — Hard links are reported as duplicates.** *[verified]* Two hard links to the same
   inode form a "DUPLICATED FILE" group: deleting one frees nothing, and the report counts it as
   waste. Same at the directory level: a hard-linked copy of a tree (`cp -al`, rsnapshot-style
   backups) is reported as a "DUPLICATED DIRECTORY". Reflinked copies (`cp --reflink` on
   btrfs/XFS) have the same issue *[code]*.
+  **Fixed in phase 1:** one member per inode, and directories whose non-empty files are the same
+  inodes (same physical class) are one copy; both are listed in a hard links section, not as
+  duplicates. Reflinked copies are still duplicates (shared extents: phase 7).
 - **A12 (P1, for future actions) — Every copy is considered a safe copy.** *[code]* A copy in
   the Trash (`~/.local/share/Trash`), a cache, `/tmp`, or a snapshot directory (`.snapshots`,
   `.zfs`, Timeshift) is treated like any other. When pydfm proposes deletions, a copy in a
@@ -156,10 +177,14 @@ file 24, combinations 129), 743 reported groups mixing different contents, 199 c
     identical" (86 cases);
   - *cascades*: a false parent equality (A2–A5) makes the filter drop the groups below it, so
     every false positive also hides real information (200 cases).
+  **Fixed in phase 1:** positions of 2.3.4, a root being a position of its own; the duplicates
+  inside duplicated directories have their own section.
 - **B2 (P1) — The report never says what was not analyzed.** *[verified]* Unreadable
   subdirectories only produce a warning on stderr, mixed with the report, and an unreadable root
   none at all; nothing tells the user that the results are partial, nor which duplicates may be
   wrong because of it (see A2).
+  **Fixed in phase 1:** every issue is listed at the end of the report (and in the JSON), and the
+  exit status is 3.
 - **B3 (P2) — Groups are not collapsed.** *[verified]* Groups partly explained by duplicated
   parents are kept whole instead of being collapsed to one representative per duplicated parent
   (3,300 non-minimal groups in the random oracle). The docstring's EXAMPLE2 (`A/D == H/D`,
@@ -167,6 +192,9 @@ file 24, combinations 129), 743 reported groups mixing different contents, 199 c
   `{A/D/1, B/E/1}` + "2 more copies implied by duplicated parents" is enough. Note that the
   "AFTER" result expected by that docstring is wrong too: it would drop the information that D
   and E share files 1 and 2, which is real and belongs to the similar pair (D, E).
+  **Fixed in phase 1:** one member per distinct position, the others counted as implied copies;
+  EXAMPLE2 now reports `A == H`, `B == C`, `{A/D/1, B/E/1}` and `{A/D/2, B/E/2}` (2 implied copies
+  each).
 - **B4 (P1) — Similar directories are mostly missed.** *[code]* The likeness phase only
   considers directories that directly contain a remaining duplicated file, and compares their
   immediate children only (a child directory counts as one opaque digest): two directories
@@ -180,34 +208,48 @@ A crash after hours of hashing loses everything: there is no checkpoint and no p
 - **C1 (P0) — Any unreadable file aborts the run.** *[verified]* One file with mode 000:
   `PermissionError` traceback, no report. Common on real volumes (files of other users, system
   files, lost+found, broken NTFS/exFAT permissions).
+  **Fixed in phase 1:** recorded (`unreadable`), the scan goes on.
 - **C2 (P0) — A file moved or deleted during the scan aborts the run.** *[verified]* A file
   renamed 0.6 s after the start: `FileNotFoundError` in `getmtime`. The window is large: the
   bottom-up walk lists a directory first and stats its files only after its whole subtree has
   been hashed. Any live tree (home directory, music library being indexed, thumbnails being
   generated) triggers it. Worse, a regular file replaced by a FIFO between the `isfile` check
   and `open` (`file_hash.py`) would block the scan forever *[code]*.
+  **Fixed in phase 1:** recorded (`vanished` or `changed`); files are opened with `O_NONBLOCK` and
+  checked with `fstat`, so that a FIFO is never waited for.
 - **C3 (P0) — A symlink in a directory holding a duplicated file crashes the likeness phase.**
   *[verified]* `KeyError: 'P1/link_to_own1'`: `compute_directory_likeness` re-lists directories
   with `os.listdir`, which includes the symlinks that `walk()` skipped. Very common in real
   trees.
+  **Fixed in phase 1:** the likeness phase is removed (similar directories: phase 4).
 - **C4 (P0) — Same crash with an unreadable subdirectory** in such a directory *[verified]*
   (`KeyError: 'P1/secret'`), and with any entry created between the walk and the likeness phase
   *[code]* (time-of-check to time-of-use).
+  **Fixed in phase 1:** same (likeness phase removed).
 - **C5 (P0) — Non-UTF-8 file names crash the run.** *[verified]* A Latin-1 name such as
   `caf\xe9.txt`: with the cache (the default), `UnicodeEncodeError` in `dbm.dumb` as soon as the
   file is met; without the cache, the analysis completes but printing the report crashes when
   stdout's error handler is strict (e.g. `LANG=en_US.UTF-8`, the usual case on a desktop; it
   works under `C.UTF-8`). Probably the "bug on Latin* characters" of `TODO.md`.
+  **Fixed in phase 1:** no cache any more, and the text report escapes undecodable bytes
+  (`caf\xe9.txt`), stdout using `backslashreplace` as a last resort.
 - **C6 (P1) — No interruption handling nor resumability.** *[code]* Ctrl-C or a crash loses all
   the hashing work; the cache that could mitigate it never hits (D1).
 - **C7 (P1) — The walk crosses mount points.** *[code]* `os.walk` has no "one file system"
   mode: scanning a directory that contains mount points enters network shares, removable media,
   snapshots or pseudo-filesystems. Combined with A1, bind mounts make data appear twice.
+  **Fixed in phase 1:** mount points below a root (from `/proc/self/mountinfo`, `st_dev` changes
+  only without it) are recorded and not entered, unless `--cross-mounts`; their parents are
+  incomplete (`rm -r` would cross them).
 - **C8 (P2) — Runtime invariants are checked with `assert`.** *[code]*
   (`remove_redundant_entries`, `compute_directory_likeness`, `report`): they vanish under
   `python -O`, and otherwise crash the run instead of reporting the inconsistency.
+  **Fixed in phase 1:** no `assert` left in `src/`.
 
 ### D. Hash cache (`dbm.dumb`)
+
+**Removed in phase 1** with its options (`--db`, `--nodb`, `--printdb`, `--cleardb`): D1 and
+D3–D7 are fixed by removal; the catalog of phase 2 replaces it, and D2 and A9 apply to it.
 
 - **D1 (P1) — The cache never hits.** *[verified, measured]* Two runs on the same tree with
   the same database: every file is rehashed (30,007 hash computations out of 30,007 files on
@@ -253,6 +295,7 @@ Numbers from the benchmarks are in section 2.9.
   tree) takes about 55 min and 6.5 GB; k = 10⁵ about 92 h and 650 GB; a 10⁷-file volume
   (3–5·10¹⁰ pairs) weeks and several TB. In practice the tool never finishes at the target
   scale.
+  **Fixed in phase 1** by removal (similar directories at scale: phase 4).
 - **E2 (P1) — Every file is read and hashed in full, even when its size is unique.** *[code]*
   No size grouping, no partial (head/tail) hashing: 100 % of the volume is read, whereas a file
   whose size is unique cannot have a duplicate. On an HDD, reading 8 TB takes 11 hours at the
@@ -271,12 +314,15 @@ Numbers from the benchmarks are in section 2.9.
   walks the whole tree once only to print a count (cheap when cached, a full extra traversal
   when cold), then `walk()` runs `islink`, `getmtime`, `getsize` and `isfile` per file: 6.35 µs
   per file warm, against 2.71 µs with `os.scandir` and a single `lstat`.
+  **Fixed in phase 1:** one walk, `os.scandir` and one `lstat` (`fstatat`) per entry: 3.7 µs per
+  entry with a warm cache (10⁵ files).
 - **E6 (P2) — Memory-hungry data structures.** *[measured]* Every absolute path is stored as a
   `str` key (several times: `file_dict`, `dir_dict`, reversed lists, and a full copy
   `file_dir_dict` in the likeness phase), digests as 32-character `str`, and the report is
   built as one big string: 350–500 bytes per file with real path lengths, i.e. 3–5 GB for 10⁷
   files. That still fits in 32 GB; E1's pair dictionary is what explodes.
 - **E7 (P2) — Hard links are hashed once per link.** *[code]* No `(st_dev, st_ino)` memo.
+  **Fixed in phase 1:** one read per inode.
 - **E8 (P2) — No exclusion or filtering options.** *[code]* No minimum size, no exclusion
   patterns (`.git`, caches, Trash...), no "one file system": everything is read.
 - **E9 (P2) — Nothing is incremental.** *[code]* Each run starts from scratch (D1), although
@@ -284,6 +330,8 @@ Numbers from the benchmarks are in section 2.9.
 - **E10 (P3) — The scan updates the atime of the analyzed files.** *[verified]* Under
   `relatime`, every file not read for 24 h gets its atime rewritten: up to 10⁷ inode writes for
   a read-only analysis. `O_NOATIME` (allowed on files the user owns) avoids it.
+  **Fixed in phase 1:** files and directories are opened with `O_NOATIME` when allowed (the user's
+  own, or as root).
 
 ### F. Report and usability
 
@@ -292,24 +340,38 @@ Numbers from the benchmarks are in section 2.9.
   goes. The "N DUPLICATED DIRECTORIES/FILES" headers count groups, not items. *[verified, phase
   0]* The order is not even stable from one run to the next: the likeness pairs of equal value
   follow the iteration order of a `set` of paths, which depends on Python's string hash seed.
+  **Fixed in phase 1:** size, number of copies (and of files), recoverable bytes per group and
+  section, groups sorted by recoverable bytes; a deterministic order (entries by name).
 - **F2 (P2) — Noise from empty files and directories.** *[verified]* All empty files form one
   group, all empty directories (or directories holding only empty items, e.g. `build/cache/`)
   are "duplicated directories", and they inflate likeness (four unrelated projects sharing an
   empty `.keep` and an empty `build/` are 50 % alike). (`TODO.md` already lists it.)
+  **Fixed in phase 1:** empty items (only empty files and directories, recursively) are never
+  groups, only counted (top-most ones) in a summary.
 - **F3 (P2) — The likeness list is unbounded and noisy.** *[verified]* Threshold 0: every pair
   above 0 % is listed, including ancestor/descendant pairs (`test1/a` vs `test1/a/e`), with 17
   significant digits (`33.333333333333336%`).
+  *Phase 1:* the likeness list is removed; its test holds trivially until phase 4 brings similar
+  directories back.
 - **F4 (P2) — Ambiguous output.** *[verified]* Paths are printed raw: a name containing a
   newline (`b/x\nc`) reads as two paths. No machine-readable output (JSON, CSV, NUL-separated).
+  **Fixed in phase 1:** paths escaped in the text report (`\n`, `\xNN`...), `--json` (CSV and
+  NUL-separated lists: with the options of phase 2).
 - **F5 (P2) — No progress information** during a run that can last hours, besides the initial
   file count. *[code]*
+  **Fixed in phase 1:** live progress on stderr when it is a terminal: entries scanned, then files
+  and bytes read, rate and ETA (updated per file).
 - **F6 (P2) — Exit status not meaningful.** *[verified]* 0 whatever was found, 1 with a
   traceback on any I/O error: scripts cannot tell "duplicates found", "nothing found" and
   "partial analysis" apart.
+  **Fixed in phase 1:** 0 nothing found, 1 duplicates found, 2 usage or internal error, 3 partial
+  analysis (I9), 130 when interrupted.
 - **F7 (P3) — Misleading or noisy messages.** *[verified]* `Using None database` with `--nodb`,
   `root directory ? <path>` warnings for every group at the roots, warnings interleaved with the
   report on the terminal.
+  **Fixed in phase 1:** these messages are gone; the issues are in the report only.
 - **F8 (P3) — Typos** ("analize", "dictionnary", "argmuents"...). *[code]*
+  **Fixed in phase 1** (code rewritten).
 - **F9 (P2) — No explanation of the results.** *[code]* For two "duplicated" directories, the
   user cannot see what matched (content only? names? structure?), and for similar directories
   which files are common and which are specific to each side.
@@ -327,6 +389,7 @@ Numbers from the benchmarks are in section 2.9.
   stdout instead of being shown, cancelling the directory dialog clears the entry
   (`askdirectory` returns `''`, not `None`), a non-directory raises a bare `Exception`, one
   root only, no cache, the entry widget is packed in the root window instead of the frame.
+  **Fixed in phase 0:** removed (decision 11).
 - **G4 (P3) — `misc/tools/check` is wrong.** *[verified]* It runs `sort | uniq` on `md5sum`
   lines that include the path, so UNIQ always equals TOTAL (`tests/data/test4`: 2 instead of 1).
   **Fixed in phase 0:** removed.
@@ -348,6 +411,8 @@ Numbers from the benchmarks are in section 2.9.
 - **H4 (P2) — Weak error model.** *[code]* `compute_files_hash` silently returns the digest of
   nothing for non-regular files (`# TODO: exception !!!`), errors are `warnings.warn` calls or
   uncaught exceptions, no logging.
+  **Fixed in phase 1:** every problem is an `Issue` of the result and a status of its entry; no
+  `warnings`, and no `logging` either so far (the result carries everything, printed by the CLI).
 - **H5 (P3) — Module hygiene.** *[verified]* The three `pydfm.database` imports of `core.py`
   look unused to ruff (F401) but are used by `scripts/pydfm-nox` through `pydfm.core`
   (`dfm.get_default_db_path`, `dfm.print_db`, `dfm.clear_db`): `ruff --fix` would remove them
@@ -356,6 +421,7 @@ Numbers from the benchmarks are in section 2.9.
   0:** `core.py` no longer re-exports them (the CLI imports `pydfm.database`), no more `# TODO`
   markers, type hints checked by `mypy --strict`, pylint clean.
 - **H6 (P3) — French docstrings and comments** in `core.py`, the rest being English.
+  **Fixed in phase 1:** `core.py` rewritten in English.
 - **H7 (P3) — Dead or misleading metadata.** *[code]* jdhp.org and readthedocs links,
   `Development Status :: 4 - Beta`, copyright years, `CHANGES.rst` stopped at 0.3. **Fixed in
   phase 0:** links point to GitHub, `Development Status :: 3 - Alpha`, copyright 2010-2026, a
@@ -1141,7 +1207,7 @@ priorities (integrity, then scale, then comfort).
 | Phase | Content | Fixes | Exit criterion |
 |---|---|---|---|
 | **0. Safety net** (done) | Regression tests for every scenario of the appendix (`xfail` first), oracle and property-based tests, golden reports; modernization and standalone project (2.2: `pyproject.toml`, `src/` layout, `pydfm` entry point, one library API, type hints, `black`, `isort`, `mypy`, `pylint`, `justfile`, own `.devcontainer/`, `CLAUDE.md`/`AGENTS.md`, `.claude/skills/`, CI in `debian:trixie`, `.deb` packaging); removal of the obsolete Debian packaging and of `misc/tools/check`, metadata cleanup, `TODO.md` merged into this plan. | T1–T4, G2, G4, H1, H2, H5, H7, H9 | Every verified defect is an automated test. |
-| **1. A correct read-only analyzer** | I1–I5, I7, I9 (error recording and exit statuses); exact directory identities and maximal groups (2.3); the new report (sizes, ordering, kinds of match, errors, internal duplicates, empty items) and JSON output; the quadratic likeness phase and the never-hitting `dbm.dumb` cache are *removed* (replaced in phases 4 and 2); the Tk GUI removed (decision 11); code and docstrings in English. | A1–A8, A10, A11, B1–B3, C1–C5, C7, C8, D1, D3–D7 (by removal), E1 (by removal), E5, E7, E10, F1, F2, F4–F8, G3 (by removal), H4, H6 | All regression and oracle tests pass; never a duplicate claim on incomplete or aliased data. |
+| **1. A correct read-only analyzer** (done) | I1–I5, I7, I9 (error recording and exit statuses); exact directory identities and maximal groups (2.3); the new report (sizes, ordering, kinds of match, errors, internal duplicates, empty items) and JSON output; the quadratic likeness phase and the never-hitting `dbm.dumb` cache are *removed* (replaced in phases 4 and 2); the Tk GUI removed (decision 11); code and docstrings in English. | A1–A8, A10, A11, B1–B3, C1–C5, C7, C8, D1, D3–D7 (by removal), E1 (by removal), E5, E7, E10, F1, F2, F4–F8, G3 (by removal), H4, H6 | All regression and oracle tests pass; never a duplicate claim on incomplete or aliased data. |
 | **2. Catalog and incremental scans** | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
 | **3. Scale and speed** | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
@@ -1151,6 +1217,61 @@ priorities (integrity, then scale, then comfort).
 
 The documentation (H3) is updated at the end of every phase; the README gets its usage section
 and an explanation of the detection algorithm with phase 1.
+
+**Status of phase 1 (done, 2026-11-29).** Exit criterion met: every regression test of a
+defect of the phase and every oracle property pass (200 examples each, and once 4,000), none
+is `xfail` any more but D1/E9 (the catalog, phase 2) and the containment (phase 4).
+
+- *Code* (the defects fixed carry a note in section 1): `scan.py` records the facts (2.3.1)
+  in a `Tree` of parallel arrays, one entry per path in preorder (names sorted: the report is
+  deterministic), from one walk with an explicit stack: each directory opened with
+  `O_DIRECTORY | O_NOFOLLOW | O_NOATIME`, checked by `fstat`, listed by `os.scandir(fd)` with one
+  `fstatat` per entry, re-`lstat`'ed after its subtree; roots, aliases and mount points as in
+  I1; `read_contents()` hashes every non-empty file once per inode with the I5 protocol
+  (SHA-256, 1 MiB reads, byte count). `core.py` computes the content (C), layout (N) and
+  physical classes by AHU naming (2.3.3), the positions and groups of 2.3.4, the hard links and
+  the empty items; `report.py` formats the text report and the JSON (format 1); `cli.py` gives
+  the exit statuses of I9 (130 on Ctrl-C), a top-level handler, progress on stderr. Removed:
+  the `dbm.dumb` cache and its four options, the likeness phase, the preliminary count walk,
+  `pydfm.file_hash` and `pydfm.database`. The injection points of the tests are real hooks
+  (`scan.Hooks`).
+- *Tests:* 103 tests and 2 `xfail` (about 13 s); new `test_scan.py` (reads, I5 races, roots,
+  mounts, `mountinfo`) and `test_analysis.py` (hard links, sections, labels, empty items,
+  escaping, JSON); golden reports regenerated and checked by hand against `tests/data`; the
+  scale tests run the analysis of 10⁵ synthetic files in memory and the 1,500 directories that
+  made the likeness phase explode (0.5 and 0.25 s).
+- *Measured* (10⁵ files, 1.2 GiB, 2,122 directories, warm page cache, this NVMe, one thread):
+  scan 0.39 s (3.7 µs per entry), reads 3.8 s (about 300 MiB/s, SHA-256 bound), classes and
+  groups 0.29 s, report 0.02 s; peak RSS 119 MiB, i.e. about 1.1 KB per entry (to be reduced
+  in phase 3, E6).
+- *Choices made within the plan:* every non-empty file is read in full (the funnel is phase 3),
+  empty files never (their class is known); "empty" means only empty files and directories,
+  recursively, and such items are only counted (top-most ones); symbolic links and special files
+  count within their directories but are never groups themselves (a directory of symbolic links
+  only is a group, of size 0); a mount point not entered or an alias makes its parents
+  incomplete, but only the other issues make the run partial (exit 3); a group is "inside
+  duplicated directories" when all its members are (B1's section), so that a group with one
+  member outside stays a top-level group; recoverable bytes are `size × (members − 1)`, the
+  implied copies being counted by their parents' groups, and hard links leaving the group
+  are ignored (exact per-inode accounting: the planner, phase 6); the hash is fixed to SHA-256
+  until the catalog records it (phase 2); no `--paranoid` byte comparison (actions, phase 6);
+  the CLI keeps the form `pydfm DIRECTORY...` (subcommands: phase 2); no "identical on their
+  readable part" section (I2 says "at most"); no `logging` (the issues are data of the
+  result).
+- *Residual limits found:*
+  - **Coarse timestamps.** Linux 6.12 timestamps advance by clock ticks (a few ms): a file
+    rewritten with the same size within the tick of its `lstat`, or a directory changed within
+    the tick of its listing, keeps its `mtime_ns` and `ctime_ns`, and only the size or byte
+    count can reveal it (the tests of these races wait for the next tick). Claims are exact as
+    of the scan, which is why phase 2 needs the racy-timestamp rule and phase 6 the re-check of
+    every victim right before acting.
+  - **Order of the roots with bind mounts** (A1's residual): an inner directory that is the same
+    as a root scanned earlier is an alias that poisons its parents; scanning the outer root
+    first avoids it. Only with bind mounts, and safe either way.
+  - **Recoverable bytes are optimistic with hard links** going out of a group: e.g. a directory
+    whose only file is a hard link of a file kept elsewhere is a real duplicate of an
+    independent copy, but deleting it frees nothing.
+  - The read progress is updated per file (a single huge file shows no progress until done).
 
 ## 3. Prospective: Changes of Technical Stack
 
@@ -1314,7 +1435,8 @@ the result in the `.deb` keeps the runtime Debian-only; to be confirmed when pha
    this analysis on the way (reproduction harness, random oracle, prototype, benchmarks): they
    were written in a temporary directory.
 3. **Batch 3 onwards:** the phases of the roadmap (2.10), one phase per batch, each starting by
-   its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2).
+   its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2), phase 1 on 2026-11-29
+   (status in 2.10).
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 
