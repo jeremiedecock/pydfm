@@ -8,6 +8,7 @@ without a marker are the defects fixed (phase 1 of PLAN.md fixed all those of th
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -235,6 +236,39 @@ def test_example2_groups_are_collapsed(tree: TreeBuilder) -> None:
             assert len(holders) <= 1, f"{sorted(group)} not collapsed under {sorted(dir_group)}"
 
 
+def test_similar_directories_are_found_whatever_their_organization(tree: TreeBuilder) -> None:
+    """B4: the same pictures in other subdirectories, compared by bytes."""
+    pictures = {f"{number}.jpg": bytes([number]) * 2000 for number in range(6)}
+    by_year = {"2019": dict(list(pictures.items())[:3]), "2020": dict(list(pictures.items())[3:])}
+    base = tree(
+        {
+            "photos": {**pictures, "notes.txt": "notes\n"},
+            "backup": {"by year": by_year, "index.txt": "index\n"},
+        }
+    )
+    result = run_analysis(base, ["."])
+    assert result.likeness[frozenset({"photos", "backup/by year"})] > 99
+    # The same bytes in common, and less alike (index.txt): not shown.
+    assert frozenset({"photos", "backup"}) not in result.likeness
+    assert result.redundant["backup"] == {"backup/index.txt"}  # All the rest is elsewhere.
+
+
+def test_similarity_is_weighted_by_bytes(tree: TreeBuilder) -> None:
+    """B4: a shared large file weighs more than shared small ones."""
+    small = {f"{number}.txt": f"text {number}\n" for number in range(10)}
+    base = tree(
+        {
+            "video1": {"film.mkv": b"f" * 100_000, "notes.txt": "one\n"},
+            "video2": {"film.mkv": b"f" * 100_000, "notes.txt": "two\n", "x.txt": "x\n"},
+            "text1": {**small, "big.bin": b"1" * 100_000},
+            "text2": {**small, "big.bin": b"2" * 100_000},
+        }
+    )
+    result = run_analysis(base, ["."])
+    assert result.likeness[frozenset({"video1", "video2"})] > 99
+    assert frozenset({"text1", "text2"}) not in result.likeness  # 10 files of 20, few bytes.
+
+
 # C. ROBUSTNESS ##############################################################
 
 
@@ -411,12 +445,21 @@ def test_empty_items_are_not_duplicates(tree: TreeBuilder) -> None:
 
 
 def test_likeness_is_bounded(home: Path) -> None:
-    """Holds since the likeness phase is removed: phase 4 (similar directories) keeps it."""
+    """F3: no pair of a directory and its descendant, rounded percentages, a threshold and a
+    limit."""
     data = TESTS_DIR / "data"
     result = run_analysis(data, ["test1"])
     assert frozenset({"test1/a", "test1/a/e"}) not in result.likeness
+    assert all(likeness >= 50 for likeness in result.likeness.values())
     completed = scan_and_report(["test1"], cwd=data, home=home)
     assert b"33.333333333333336%" not in completed.stdout
+    similar = run_cli(
+        ["similar", "--min-similarity", "1", "--limit", "1", "test1"], cwd=data, home=home
+    )
+    assert similar.returncode == 1, similar.stderr
+    assert re.findall(rb"\b\d+% alike", similar.stdout)
+    assert not re.findall(rb"\d\.\d+%", similar.stdout)
+    assert similar.stdout.count(b" alike, ") == 1
 
 
 def test_newline_in_name_is_unambiguous(tree: TreeBuilder) -> None:
@@ -440,3 +483,32 @@ def test_no_misleading_messages(tree: TreeBuilder, home: Path) -> None:
     completed = scan_and_report(["P1", "P2"], cwd=base, home=home)
     assert b"Using None database" not in completed.stdout
     assert b"root directory ?" not in completed.stderr
+
+
+def test_differences_are_explained(tree: TreeBuilder, home: Path) -> None:
+    """F9: what matched, and what is specific to each side."""
+    base = tree(
+        {
+            "a": {
+                "same.txt": "same\n",
+                "old name.txt": "moved\n",
+                "notes.txt": "v1\n",
+                "a.txt": "a\n",
+            },
+            "b": {"same.txt": "same\n", "sub": {"new name.txt": "moved\n"}, "notes.txt": "v2\n"},
+        }
+    )
+    run_cli(["scan", "."], cwd=base, home=home)
+    completed = run_cli(["diff", "--json", "a", "b"], cwd=base, home=home)
+    assert completed.returncode == 1, completed.stderr
+    data = json.loads(completed.stdout)
+    changes = [
+        (item["change"], item["a"] and item["a"]["path"], item["b"] and item["b"]["path"])
+        for item in data["differences"]
+    ]
+    assert changes == [
+        ("only-a", "a.txt", None),
+        ("modified", "notes.txt", "notes.txt"),
+        ("renamed", "old name.txt", "sub/new name.txt"),
+    ]
+    assert data["identical_files"] == 1

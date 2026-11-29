@@ -5,7 +5,8 @@
 
 Subcommands: ``scan`` (walk trees into the catalog, reading only the new and changed files
 that may have a copy),
-``report`` (the duplicates among what the catalog knows), ``where`` (every copy of some
+``report`` (the duplicates among what the catalog knows), ``similar`` (the pairs of similar
+directories), ``diff`` (what differs between two directories), ``where`` (every copy of some
 files or directories) and ``forget`` (remove roots from the catalog).
 """
 
@@ -31,18 +32,23 @@ from typing import Any, TextIO
 
 from pydfm import __version__
 from pydfm.catalog import Catalog, CatalogError
+from pydfm.compare import MIN_SIMILARITY, compare, similar
 from pydfm.config import Config, ConfigError, load_config, parse_size
 from pydfm.contents import MODES
 from pydfm.devices import ReadPolicy
 from pydfm.report import (
+    comparison_to_json,
+    format_comparison,
     format_locations,
     format_scan,
+    format_similar,
     format_size,
     format_text,
     locations_to_json,
+    similar_to_json,
     to_json,
 )
-from pydfm.scan import Hooks, Progress
+from pydfm.scan import Hooks, Kind, Progress
 
 EXIT_NOTHING = 0
 """Complete, and no duplicate found (``report``) or no copy (``where``); ``scan``: complete."""
@@ -55,8 +61,9 @@ EXIT_PARTIAL = 3
 EXIT_INTERRUPTED = 130
 
 EPILOG = f"""\
-exit status: {EXIT_NOTHING} complete (and, for report and where, nothing found), \
-{EXIT_DUPLICATES} duplicates or copies found, {EXIT_ERROR} usage or internal error, \
+exit status: {EXIT_NOTHING} complete (and, for report, similar, diff and where, nothing \
+found), {EXIT_DUPLICATES} duplicates, similar directories, differences or copies found, \
+{EXIT_ERROR} usage or internal error, \
 {EXIT_PARTIAL} partial (some entries could not be scanned or analyzed: see the errors), \
 {EXIT_INTERRUPTED} interrupted. Files: the catalog in $XDG_DATA_HOME/pydfm/catalog.sqlite \
 (~/.local/share/pydfm/), the configuration in $XDG_CONFIG_HOME/pydfm/config.toml \
@@ -113,6 +120,26 @@ def _positive(text: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from error
     if value < 1:
         raise argparse.ArgumentTypeError(f"must be at least 1: {text}")
+    return value
+
+
+def _percentage(text: str) -> float:
+    try:
+        value = float(text.removesuffix("%"))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"invalid percentage: {text!r}") from error
+    if not 0 < value <= 100:
+        raise argparse.ArgumentTypeError(f"must be more than 0 and at most 100: {text}")
+    return value / 100
+
+
+def _count_or_all(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from error
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be 0 (all) or more: {text}")
     return value
 
 
@@ -210,6 +237,59 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("paths", nargs="*", metavar="PATH", help="a directory in the catalog")
     report.set_defaults(run=_report)
 
+    similar_parser = commands.add_parser(
+        "similar",
+        parents=[common],
+        help="list the pairs of similar directories",
+        description="List the pairs of similar directories among PATHs (scanned directories, or "
+        "directories inside them), or in the whole catalog, as of their scans, by decreasing "
+        "bytes in common: the contents of their files are compared, names and organization "
+        "ignored. Exact copies (see pydfm report), a directory and its own subdirectories, and "
+        "the pairs inside a similar pair are left out.",
+        epilog=EPILOG,
+    )
+    similar_parser.add_argument("--json", action="store_true", help="print the pairs as JSON")
+    similar_parser.add_argument(
+        "--min-similarity",
+        type=_percentage,
+        default=MIN_SIMILARITY,
+        metavar="PERCENT",
+        help="the bytes in common over the bytes of either directory, at least (default: "
+        f"{round(MIN_SIMILARITY * 100)}%%)",
+    )
+    similar_parser.add_argument(
+        "--min-size",
+        type=_size,
+        metavar="SIZE",
+        help="leave out the pairs of directories of less than SIZE (e.g. 1MiB)",
+    )
+    similar_parser.add_argument(
+        "--limit",
+        type=_count_or_all,
+        default=50,
+        metavar="N",
+        help="show the first N pairs only (default: 50; 0: all)",
+    )
+    similar_parser.add_argument(
+        "paths", nargs="*", metavar="PATH", help="a directory in the catalog"
+    )
+    similar_parser.set_defaults(run=_similar)
+
+    diff = commands.add_parser(
+        "diff",
+        parents=[common],
+        help="list what differs between two directories",
+        description="List what differs between the contents of two directories of the "
+        "catalog, as of their scans: the entries renamed or moved (the same contents at another "
+        "path), modified (the same path, other contents), only in one of them (contents found "
+        "nowhere in the other), or whose contents are not known.",
+        epilog=EPILOG,
+    )
+    diff.add_argument("--json", action="store_true", help="print the differences as JSON")
+    diff.add_argument("dir_a", metavar="DIR_A", help="a directory in the catalog")
+    diff.add_argument("dir_b", metavar="DIR_B", help="another directory in the catalog")
+    diff.set_defaults(run=_diff)
+
     where = commands.add_parser(
         "where",
         parents=[common],
@@ -283,6 +363,48 @@ def _report(args: argparse.Namespace, config: Config) -> int:
     if analysis.partial:
         return EXIT_PARTIAL
     return EXIT_DUPLICATES if analysis.found else EXIT_NOTHING
+
+
+def _similar(args: argparse.Namespace, config: Config) -> int:
+    with Catalog(_catalog_path(args, config), readonly=True) as catalog:
+        analysis = catalog.analyze(args.paths or None)
+    min_size = config.min_size if args.min_size is None else args.min_size
+    analysis = analysis.with_min_size(min_size) if min_size else analysis
+    pairs = similar(analysis, min_similarity=args.min_similarity, min_size=min_size)
+    shown = pairs[: args.limit] if args.limit else pairs
+    if args.json:
+        _write_json(
+            similar_to_json(analysis, shown, min_similarity=args.min_similarity, total=len(pairs))
+        )
+    else:
+        _write(
+            format_similar(analysis, shown, min_similarity=args.min_similarity, total=len(pairs))
+        )
+    if analysis.partial:
+        return EXIT_PARTIAL
+    return EXIT_DUPLICATES if pairs else EXIT_NOTHING
+
+
+def _diff(args: argparse.Namespace, config: Config) -> int:
+    with Catalog(_catalog_path(args, config), readonly=True) as catalog:
+        analysis = catalog.analyze([args.dir_a, args.dir_b])
+    nodes = []
+    for path, root in zip((args.dir_a, args.dir_b), analysis.roots):
+        if root.status == "error":
+            raise CatalogError(f"{path} is not in the catalog (scan it first)")
+        if root.node is None:
+            raise _UsageError(f"{args.dir_a} and {args.dir_b} overlap: nothing to compare")
+        if analysis.tree.kind[root.node] != Kind.DIRECTORY:
+            raise _UsageError(f"{path} is not a directory")
+        nodes.append(root.node)
+    comparison = compare(analysis, nodes[0], nodes[1])
+    if args.json:
+        _write_json(comparison_to_json(comparison))
+    else:
+        _write(format_comparison(comparison))
+    if comparison.partial:
+        return EXIT_PARTIAL
+    return EXIT_DUPLICATES if comparison.differences else EXIT_NOTHING
 
 
 def _where(args: argparse.Namespace, config: Config) -> int:

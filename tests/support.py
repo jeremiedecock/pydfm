@@ -2,10 +2,8 @@
 
 The tests state their expectations through :class:`Result` (the groups that the analysis
 claims to be duplicates, as paths relative to a base directory, its errors, labels and
-sizes), never through the report text, so that they survive the changes of the analysis:
-only this module has to follow the library API. What the current version cannot express
-(containment, phase 4 of PLAN.md) is left ``None``, and the tests that need it are marked
-``xfail``.
+sizes, containment, similar directories), never through the report text, so that they
+survive the changes of the analysis: only this module has to follow the library API.
 
 The analysis runs like the ``pydfm`` command does: a scan into a catalog (in memory, one per
 base directory, kept from one call to the next), then the analysis of what the catalog loads.
@@ -33,6 +31,7 @@ import pytest
 
 import pydfm.core
 from pydfm.catalog import Catalog
+from pydfm.compare import similar
 from pydfm.core import Group
 from pydfm.report import format_text
 from pydfm.scan import Hooks, Kind
@@ -168,8 +167,8 @@ class Result:  # pylint: disable=too-many-instance-attributes
     file_groups: list[frozenset[str]]
     """Groups of files claimed to be duplicates, in report order."""
     likeness: dict[frozenset[str], float]
-    """Likeness (percent) of the pairs of directories reported as similar: none until
-    phase 4 (the likeness phase of 3.0 is removed)."""
+    """Similarity (percent) of the pairs of directories reported as similar (PLAN.md,
+    2.3.6)."""
     dir_identities: dict[str, int]
     """Identity (content class) of every directory found, before any grouping."""
     errors: list[str]
@@ -181,8 +180,12 @@ class Result:  # pylint: disable=too-many-instance-attributes
     ``inside-duplicate`` for the duplicates inside duplicated directories."""
     sizes: dict[frozenset[str], int] = field(default_factory=dict)
     """Size in bytes of the members of each claimed group."""
-    lost_contents: dict[str, int] | None = None
-    """Containment (PLAN.md, 2.3.5): not available before phase 4."""
+    lost_contents: dict[str, int] = field(default_factory=dict)
+    """For every directory, the number of contents all of whose copies it holds (PLAN.md,
+    2.3.5)."""
+    redundant: dict[str, frozenset[str]] = field(default_factory=dict)
+    """The directories reported as redundant, with their contents found nowhere else (none:
+    fully redundant)."""
     partial: bool = False
     """Whether the analysis says it is partial."""
 
@@ -247,11 +250,23 @@ def run_analysis(base: Path, roots: Sequence[str], *, cross_mounts: bool = False
         base=base,
         dir_groups=[members(group) for group in analysis.groups if group.kind == "directory"],
         file_groups=[members(group) for group in analysis.groups if group.kind == "file"],
-        likeness={},
+        likeness={
+            frozenset({rel(pair.a.path), rel(pair.b.path)}): pair.similarity * 100
+            for pair in similar(analysis)
+        },
         dir_identities={
             rel(path): analysis.content_class[index]
             for index, path in enumerate(tree.paths())
             if tree.kind[index] == Kind.DIRECTORY
+        },
+        lost_contents={
+            rel(path): analysis.containment.lost[index]
+            for index, path in enumerate(tree.paths())
+            if tree.kind[index] == Kind.DIRECTORY
+        },
+        redundant={
+            rel(item.path): frozenset(rel(unique.path) for unique in item.unique)
+            for item in analysis.redundant
         },
         errors=[f"{rel(issue.path)}: {issue.kind}: {issue.detail}" for issue in analysis.issues],
         report=format_text(analysis),

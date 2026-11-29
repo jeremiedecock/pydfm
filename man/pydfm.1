@@ -10,6 +10,13 @@ pydfm \- find duplicated files and directories
 .B pydfm report
 [\fB\-\-json\fR] [\fB\-\-min\-size\fR \fISIZE\fR] [\fIPATH\fR...]
 .br
+.B pydfm similar
+[\fB\-\-json\fR] [\fB\-\-min\-similarity\fR \fIPERCENT\fR] [\fB\-\-min\-size\fR \fISIZE\fR]
+[\fB\-\-limit\fR \fIN\fR] [\fIPATH\fR...]
+.br
+.B pydfm diff
+[\fB\-\-json\fR] \fIDIR_A\fR \fIDIR_B\fR
+.br
 .B pydfm where
 [\fB\-\-json\fR] \fIPATH\fR...
 .br
@@ -49,6 +56,29 @@ directories are counted as implied by them instead of being listed. Each root sh
 was scanned: the claims are exact as of the scans. Files never hashed although other files
 have their size (a preview, or a disk not mounted when compared) make the report partial:
 they are only shown as candidates (same sizes and names), never as duplicates.
+.PP
+After the duplicated directories, the report lists the directories whose contents all exist
+elsewhere without being exact copies (a subset of another directory, or files scattered in
+several places), then those whose contents almost all exist elsewhere (at least 95% of their
+bytes), with what is found nowhere else; each one with the directories holding its copies,
+and the bytes its deletion would free when some of its files have hard links elsewhere. Each
+directory is judged alone: deleting several of them can lose data, as their copies may be in
+each other.
+.PP
+.B pydfm similar
+lists the pairs of similar directories among the given \fIPATH\fR arguments (or in the whole
+catalog), by decreasing bytes in common: the contents of their regular files are compared,
+names and organization ignored, and the similarity is the bytes in common over the bytes of
+either directory. The pairs of exact copies (see \fBpydfm report\fR), of a directory and its
+own subdirectories, and the pairs inside a similar pair are left out. An incomplete directory
+is compared on its known part.
+.PP
+.B pydfm diff
+lists what differs between the contents of two directories of the catalog: the entries renamed
+or moved (\fBR\fR: the same contents at another path), modified (\fBM\fR: the same path,
+other contents), only in \fIDIR_A\fR (\fB\-\fR) or only in \fIDIR_B\fR (\fB+\fR): contents
+found nowhere in the other directory, and the entries whose contents are not known
+(\fB?\fR). It also gives the bytes in common and identical at the same paths.
 .PP
 .B pydfm where
 lists every copy, in the whole catalog, of the contents of each \fIPATH\fR (a file or a
@@ -111,12 +141,19 @@ bridge): one reader in disk order for \fBhdd\fR, several for \fBssd\fR and \fBnv
 (scan) the number of files read at the same time on each disk
 .TP
 \fB\-\-json\fR
-(report, where) print the result as JSON (paths as decoded by Python's \fBos.fsdecode\fR,
+(report, similar, diff, where) print the result as JSON (paths as decoded by Python's \fBos.fsdecode\fR,
 ASCII output)
 .TP
 \fB\-\-min\-size\fR \fISIZE\fR
-(report) leave out the groups of less than \fISIZE\fR per copy (e.g. \fB1MiB\fR, \fB500K\fR,
-\fB2GB\fR)
+(report) leave out the groups and directories of less than \fISIZE\fR per copy (e.g.
+\fB1MiB\fR, \fB500K\fR, \fB2GB\fR); (similar) the pairs of directories of less than
+\fISIZE\fR
+.TP
+\fB\-\-min\-similarity\fR \fIPERCENT\fR
+(similar) the bytes in common over the bytes of either directory, at least (default: 50%)
+.TP
+\fB\-\-limit\fR \fIN\fR
+(similar) show the first \fIN\fR pairs only (default: 50; 0: all)
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 display the help and exit
@@ -126,16 +163,18 @@ display the version and exit
 .SH EXIT STATUS
 .TP
 .B 0
-complete, and (report, where) nothing found
+complete, and (report, similar, diff, where) nothing found
 .TP
 .B 1
-complete, and duplicates (report) or copies (where) found
+complete, and duplicates (report), similar directories (similar), differences (diff) or copies
+(where) found
 .TP
 .B 2
 usage or internal error
 .TP
 .B 3
-partial: some entries could not be scanned or analyzed (see the errors)
+partial: some entries could not be scanned or analyzed (see the errors), or (diff) some
+contents are not known
 .TP
 .B 130
 interrupted (a scan resumes when run again)
@@ -150,11 +189,11 @@ the configuration (\fI~/.config/pydfm/\fR by default), all keys optional:
 \fBcatalog\fR = "\fIPATH\fR"; in \fB[scan]\fR, \fBexclude\fR = [\fIPATTERN\fR, ...],
 \fBcross_mounts\fR = \fBtrue\fR|\fBfalse\fR, \fBmode\fR = "\fIMODE\fR" and \fBinventory\fR =
 [\fIDIRECTORY\fR, ...] (the roots inside them are inventoried by default); in \fB[report]\fR,
-\fBmin_size\fR = "\fISIZE\fR".
+\fBmin_size\fR = "\fISIZE\fR" (also the default of \fBsimilar\fR).
 The options take precedence; \fB\-\-exclude\fR adds patterns.
 .SH BUGS
-This is a development version: similar directories are not reported yet, the number of
-readers per kind of disk is not calibrated yet, and a moved or renamed file is read again
+This is a development version: the number of readers per kind of disk is not calibrated yet,
+no action is proposed yet (deletion plans), and a moved or renamed file is read again
 (its change time changes; the files of a moved directory are not, on ext4, XFS and f2fs). See
 PLAN.md in the source tree for the roadmap.
 .PP

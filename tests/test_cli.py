@@ -31,7 +31,9 @@ def test_version(tmp_path: Path, home: Path) -> None:
     assert completed.stdout == f"pydfm {__version__}\n".encode()
 
 
-@pytest.mark.parametrize("command", [[], ["scan"], ["report"], ["where"], ["forget"]])
+@pytest.mark.parametrize(
+    "command", [[], ["scan"], ["report"], ["similar"], ["diff"], ["where"], ["forget"]]
+)
 def test_help(tmp_path: Path, home: Path, command: list[str]) -> None:
     completed = run_cli([*command, "--help"], cwd=tmp_path, home=home)
     assert completed.returncode == 0
@@ -53,6 +55,12 @@ def test_help(tmp_path: Path, home: Path, command: list[str]) -> None:
         (["scan", "--mode", "quick", "."], b"invalid choice: 'quick'"),
         (["scan", "--readers", "0", "."], b"must be at least 1"),
         (["scan", "--device-type", "usb", "."], b"invalid choice: 'usb'"),
+        (["similar", "--min-similarity", "0"], b"must be more than 0 and at most 100"),
+        (["similar", "--min-similarity", "half"], b"invalid percentage: 'half'"),
+        (["similar", "--limit", "-1"], b"must be 0 (all) or more"),
+        (["similar"], b"no catalog at "),
+        (["diff", "a"], b"the following arguments are required: DIR_B"),
+        (["diff", "a", "b"], b"no catalog at "),
     ],
     ids=[
         "no-command",
@@ -67,6 +75,12 @@ def test_help(tmp_path: Path, home: Path, command: list[str]) -> None:
         "bad-mode",
         "no-reader",
         "bad-device-type",
+        "zero-similarity",
+        "bad-similarity",
+        "bad-limit",
+        "similar-no-catalog",
+        "diff-one-directory",
+        "diff-no-catalog",
     ],
 )
 def test_usage_errors(tmp_path: Path, home: Path, args: list[str], message: bytes) -> None:
@@ -258,6 +272,97 @@ def test_where(tree: TreeBuilder, home: Path) -> None:
     assert unique.returncode == EXIT_NOTHING
     [location] = json.loads(unique.stdout)["locations"]
     assert (location["kind"], location["state"], location["copies"]) == ("directory", "ok", [])
+
+
+def test_similar(tree: TreeBuilder, home: Path) -> None:
+    files = {f"{number}.jpg": str(number) * 100 for number in range(4)}
+    base = tree(
+        {
+            "photos": {**files, "notes.txt": "notes\n"},
+            "backup": {
+                "2019": dict(list(files.items())[:2]),
+                "2020": dict(list(files.items())[2:]),
+            },
+            "other": {"a": "a" * 50, "b": "b" * 50},
+            "again": {"a": "a" * 50, "c": "c" * 60},
+        }
+    )
+    run_cli(["scan", "."], cwd=base, home=home)
+    completed = run_cli(["similar"], cwd=base, home=home)
+    assert completed.returncode == EXIT_DUPLICATES, completed.stderr
+    lines = completed.stdout.decode().split("\n")
+    assert lines[3:5] == [
+        "*** 1 PAIR OF SIMILAR DIRECTORIES (AT LEAST 50% ALIKE), BY BYTES IN COMMON ***",
+        "",
+    ]
+    assert lines[7:10] == [
+        "98% alike, 400 B in common (4 files):",
+        f"  {base}/backup: 400 B (4 files), 100% in the other",
+        f"  {base}/photos: 406 B (5 files), 98% in the other",
+    ]
+    data = json.loads(
+        run_cli(["similar", "--json", "--min-similarity", "30%"], cwd=base, home=home).stdout
+    )
+    assert [(pair["a"]["path"], pair["b"]["path"]) for pair in data["pairs"]] == [
+        (str(base / "backup"), str(base / "photos")),
+        (str(base / "again"), str(base / "other")),
+    ]
+    assert data["total"] == 2 and not data["partial"]
+    limited = run_cli(["similar", "--min-similarity", "30", "--limit", "1"], cwd=base, home=home)
+    assert b"*** 2 PAIRS OF SIMILAR" in limited.stdout
+    assert b"Only the first 1 are shown (--limit)." in limited.stdout
+    nothing = run_cli(["similar", "--min-size", "1KiB"], cwd=base, home=home)
+    assert nothing.returncode == EXIT_NOTHING
+    assert b"*** NO SIMILAR DIRECTORIES (AT LEAST 50% ALIKE) ***" in nothing.stdout
+
+
+def test_diff(tree: TreeBuilder, home: Path) -> None:
+    base = tree(
+        {
+            "a": {"same.txt": "same\n", "moved.txt": "moved\n", "only.txt": "only\n"},
+            "b": {"same.txt": "same\n", "sub": {"moved.txt": "moved\n"}},
+            "c": {"same.txt": "same\n", "moved.txt": "moved\n", "only.txt": "only\n"},
+        }
+    )
+    run_cli(["scan", "."], cwd=base, home=home)
+    completed = run_cli(["diff", "a", "b"], cwd=base, home=home)
+    assert completed.returncode == EXIT_DUPLICATES, completed.stderr
+    assert completed.stdout.decode().split("\n")[:7] == [
+        f"A: {base}/a: 16 B (3 files)",
+        f"B: {base}/b: 11 B (2 files)",
+        "In common: 11 B (2 files), 68% of A and 100% of B (68% alike); identical at the same "
+        "paths: 5 B (1 file).",
+        "",
+        "R  moved.txt -> sub/moved.txt (6 B)",
+        "-  only.txt (5 B)",
+        "",
+    ]
+    same = run_cli(["diff", "--json", "a", "c"], cwd=base, home=home)
+    assert same.returncode == EXIT_NOTHING
+    assert json.loads(same.stdout)["differences"] == []
+    overlap = run_cli(["diff", "a", "."], cwd=base, home=home)
+    assert overlap.returncode == EXIT_ERROR
+    assert b"overlap: nothing to compare" in overlap.stderr
+    missing = run_cli(["diff", "a", "/"], cwd=base, home=home)
+    assert missing.returncode == EXIT_ERROR
+    assert b"/ is not in the catalog (scan it first)" in missing.stderr
+    a_file = run_cli(["diff", "a/only.txt", "b"], cwd=base, home=home)
+    assert a_file.returncode == EXIT_ERROR
+    assert b"a/only.txt is not a directory" in a_file.stderr
+
+
+@skip_if_root
+def test_partial_diff(tree: TreeBuilder, home: Path) -> None:
+    base = tree({"a": {"x": "x\n", "locked": {"y": "y\n"}}, "b": {"x": "x\n"}})
+    (base / "a" / "locked").chmod(0)
+    try:
+        run_cli(["scan", "."], cwd=base, home=home)
+        completed = run_cli(["diff", "a", "b"], cwd=base, home=home)
+    finally:
+        (base / "a" / "locked").chmod(0o700)
+    assert completed.returncode == EXIT_PARTIAL, completed.stderr
+    assert b"?  locked (in A: " in completed.stdout
+    assert b"incomplete: only its known part is compared" in completed.stdout
 
 
 def test_forget(tree: TreeBuilder, home: Path) -> None:

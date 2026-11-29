@@ -11,12 +11,16 @@ decoded as Python does (:func:`os.fsdecode`): undecodable bytes are lone surroga
 """
 
 __all__ = [
+    "comparison_to_json",
+    "format_comparison",
     "format_locations",
     "format_scan",
+    "format_similar",
     "format_size",
     "format_text",
     "locations_to_json",
     "quote",
+    "similar_to_json",
     "to_json",
 ]
 
@@ -25,7 +29,8 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from pydfm import __version__
-from pydfm.core import Analysis, Group, Location
+from pydfm.compare import Comparison, DiffEntry, Difference, Side, Similar
+from pydfm.core import ALMOST_REDUNDANT, Analysis, Group, Location, Redundant
 from pydfm.scan import Issue, Kind, Root, Tree, files_to_hash
 
 if TYPE_CHECKING:
@@ -191,7 +196,9 @@ def _roots_lines(analysis: Analysis) -> list[str]:
 def format_text(analysis: Analysis) -> str:
     """Return the text report of ``analysis``."""
     lines = _roots_lines(analysis)
-    for empty_title, title, selected in _SECTIONS:
+    for position, (empty_title, title, selected) in enumerate(_SECTIONS):
+        if position == 1:  # After the duplicated directories.
+            lines += _redundant_lines(analysis.redundant)
         groups = [group for group in analysis.groups if selected(group)]
         if not groups:
             if empty_title:
@@ -216,6 +223,81 @@ def format_text(analysis: Analysis) -> str:
         ]
     lines += _issues_lines(analysis.issues)
     return "\n".join(lines) + "\n"
+
+
+UNIQUE_SHOWN = 10
+"""The number of contents found nowhere else listed for a directory in the text report."""
+
+
+def _percent(part: int, whole: int) -> str:
+    """``part / whole`` as a percentage rounded down (never 100% unless equal)."""
+    return f"{part * 100 // whole}%" if whole else "0%"
+
+
+def _redundant_lines(items: Sequence[Redundant]) -> list[str]:
+    lines = []
+    fully = [item for item in items if item.fully]
+    almost = [item for item in items if not item.fully]
+    if fully:
+        title = _count(len(fully), "DIRECTORY", "DIRECTORIES")
+        lines += [
+            "",
+            f"*** {title} WHOSE CONTENTS ALL EXIST ELSEWHERE (NOT EXACT COPIES) ***",
+            "",
+            "Each one is judged alone: deleting several of them can lose data, as their copies "
+            "may be in each other.",
+        ]
+    for item in fully:
+        files = _count(item.files, "file")
+        lines += ["", f"{quote(item.path)}: {format_size(item.size)} ({files}), all elsewhere:"]
+        lines += _witness_lines(item)
+    if almost:
+        title = _count(len(almost), "DIRECTORY", "DIRECTORIES")
+        share = int(ALMOST_REDUNDANT * 100)
+        lines += [
+            "",
+            f"*** {title} WHOSE CONTENTS ALMOST ALL EXIST ELSEWHERE (AT LEAST {share}% OF THEIR "
+            "BYTES) ***",
+        ]
+    for item in almost:
+        files = _count(item.files, "file")
+        unique = f"{_count(len(item.unique), 'content')} ({format_size(item.unique_bytes)})"
+        lines += [
+            "",
+            f"{quote(item.path)}: {format_size(item.size)} ({files}), {unique} found nowhere else:",
+        ]
+        for unique_item in item.unique[:UNIQUE_SHOWN]:
+            what = _KIND_NOTES.get(unique_item.kind, format_size(unique_item.size))
+            lines.append(f"  only here: {quote(unique_item.path)} ({what})")
+        if len(item.unique) > UNIQUE_SHOWN:
+            lines.append(f"  + {len(item.unique) - UNIQUE_SHOWN} more found nowhere else")
+        lines += _witness_lines(item)
+    return lines
+
+
+_KIND_NOTES = {
+    "directory": "empty directory",
+    "symlink": "symbolic link",
+    "special": "special file",
+}
+
+
+def _witness_lines(item: Redundant) -> list[str]:
+    lines = []
+    for witness in item.witnesses:
+        note = f" ({_NOT_MOUNTED})" if not witness.mounted else ""
+        share = _percent(witness.bytes, item.size)
+        lines.append(f"  copies in {quote(witness.path)}{note}: {share} of its bytes")
+    if item.other_witnesses:
+        lines.append(
+            f"  + copies in {_count(item.other_witnesses, 'more directory', 'more directories')}"
+        )
+    if item.freed < item.size:
+        lines.append(
+            f"  deleting it frees {format_size(item.freed)} only (some of its files have hard "
+            "links elsewhere)"
+        )
+    return lines
 
 
 def _hard_links_lines(analysis: Analysis) -> list[str]:
@@ -425,6 +507,26 @@ def to_json(analysis: Analysis) -> dict[str, Any]:
             }
             for group in analysis.groups
         ],
+        "redundant": [
+            {
+                "path": item.path,
+                "size": item.size,
+                "files": item.files,
+                "freed": item.freed,
+                "fully": item.fully,
+                "unique": [
+                    {"path": unique.path, "kind": unique.kind, "size": unique.size}
+                    for unique in item.unique
+                ],
+                "unique_bytes": item.unique_bytes,
+                "witnesses": [
+                    {"path": witness.path, "bytes": witness.bytes, "mounted": witness.mounted}
+                    for witness in item.witnesses
+                ],
+                "other_witnesses": item.other_witnesses,
+            }
+            for item in analysis.redundant
+        ],
         "hard_links": [
             {"kind": links.kind, "size": links.size, "paths": list(links.paths)}
             for links in analysis.hard_links
@@ -437,5 +539,183 @@ def to_json(analysis: Analysis) -> dict[str, Any]:
                 "error": issue.is_error,
             }
             for issue in analysis.issues
+        ],
+    }
+
+
+# SIMILAR DIRECTORIES AND DIFFERENCES ##########################################
+
+
+def _side_line(side: Side) -> str:
+    notes = []
+    if not side.complete:
+        notes.append("incomplete: only its known part is compared (see the errors)")
+    if not side.mounted:
+        notes.append(_NOT_MOUNTED)
+    files = _count(side.files, "file")
+    return f"{quote(side.path)}: {format_size(side.size)} ({files})" + "".join(
+        f", {note}" for note in notes
+    )
+
+
+def format_similar(
+    analysis: Analysis, pairs: Sequence[Similar], *, min_similarity: float, total: int
+) -> str:
+    """Return the similar directories of ``analysis`` as text (:func:`pydfm.compare.similar`):
+    ``pairs``, the first of ``total`` pairs found with at least ``min_similarity``."""
+    lines = _root_lines(analysis.roots)
+    threshold = round(min_similarity * 100)
+    if not pairs:
+        lines += ["", f"*** NO SIMILAR DIRECTORIES (AT LEAST {threshold}% ALIKE) ***"]
+    else:
+        title = _count(total, "PAIR", "PAIRS")
+        lines += [
+            "",
+            f"*** {title} OF SIMILAR DIRECTORIES (AT LEAST {threshold}% ALIKE), BY BYTES IN "
+            "COMMON ***",
+            "",
+            "Alike: the bytes of the files in common over the bytes of either directory (names "
+            "and organization ignored). See what differs with: pydfm diff DIR_A DIR_B.",
+        ]
+        if len(pairs) < total:
+            lines.append(f"Only the first {len(pairs)} are shown (--limit).")
+    for pair in pairs:
+        files = _count(pair.shared_files, "file")
+        alike = _percent(pair.shared, pair.a.size + pair.b.size - pair.shared)
+        lines += ["", f"{alike} alike, {format_size(pair.shared)} in common ({files}):"]
+        for side in (pair.a, pair.b):
+            lines.append(f"  {_side_line(side)}, {_percent(pair.shared, side.size)} in the other")
+    lines += _issues_lines(analysis.issues)
+    return "\n".join(lines) + "\n"
+
+
+def _side_json(side: Side) -> dict[str, Any]:
+    return {
+        "path": side.path,
+        "size": side.size,
+        "files": side.files,
+        "complete": side.complete,
+        "mounted": side.mounted,
+    }
+
+
+def similar_to_json(
+    analysis: Analysis, pairs: Sequence[Similar], *, min_similarity: float, total: int
+) -> dict[str, Any]:
+    """Return the similar directories as plain data for :func:`json.dumps`."""
+    return {
+        "pydfm": __version__,
+        "format": 1,
+        "partial": analysis.partial,
+        "min_similarity": min_similarity,
+        "min_size": analysis.min_size,
+        "total": total,
+        "pairs": [
+            {
+                "a": _side_json(pair.a),
+                "b": _side_json(pair.b),
+                "shared": pair.shared,
+                "shared_files": pair.shared_files,
+                "similarity": pair.similarity,
+                "containment": list(pair.containment),
+            }
+            for pair in pairs
+        ],
+        "issues": _issues_json(analysis.issues),
+    }
+
+
+def _issues_json(issues: Sequence[Issue]) -> list[dict[str, Any]]:
+    return [
+        {"path": issue.path, "kind": issue.kind, "detail": issue.detail, "error": issue.is_error}
+        for issue in issues
+    ]
+
+
+_DIFF_MARKS = {"renamed": "R", "modified": "M", "only-a": "-", "only-b": "+", "unknown": "?"}
+
+_DIFF_LEGEND = (
+    "R: the same contents at another path (renamed, moved or another copy), M: the same path "
+    "with other contents, -: only in A, +: only in B, ?: contents not known."
+)
+
+
+def _entry_text(entry: DiffEntry) -> str:
+    if entry.kind == "directory":
+        return f"{quote(entry.path)}/ (directory: {format_size(entry.size)}, {_count(entry.files, 'file')})"
+    what = _KIND_NOTES.get(entry.kind, entry.kind if entry.kind == "unknown" else "")
+    return f"{quote(entry.path)} ({what or format_size(entry.size)})"
+
+
+def _difference_line(difference: Difference) -> str:
+    mark = _DIFF_MARKS[difference.change]
+    first, second = difference.a, difference.b
+    if difference.change == "renamed" and first is not None and second is not None:
+        names = ", names inside differ" if difference.names_differ else ""
+        return f"{mark}  {quote(first.path)} -> {_entry_text(second)}{names}"
+    if difference.change == "modified" and first is not None and second is not None:
+        sizes = f"{format_size(first.size)} in A, {format_size(second.size)} in B"
+        return f"{mark}  {quote(first.path)} ({sizes})"
+    if difference.change == "unknown":
+        side, entry = ("A", first) if first is not None else ("B", second)
+        assert entry is not None
+        return f"{mark}  {quote(entry.path) or '.'} (in {side}: {difference.detail})"
+    entry = first or second
+    assert entry is not None
+    return f"{mark}  {_entry_text(entry)}"
+
+
+def format_comparison(comparison: Comparison) -> str:
+    """Return what differs between two directories as text (:func:`pydfm.compare.compare`)."""
+    shared = comparison.shared
+    lines = [f"A: {_side_line(comparison.a)}", f"B: {_side_line(comparison.b)}"]
+    in_a = _percent(shared, comparison.a.size)
+    in_b = _percent(shared, comparison.b.size)
+    alike = _percent(shared, comparison.a.size + comparison.b.size - shared)
+    identical = (
+        f"{format_size(comparison.identical)} ({_count(comparison.identical_files, 'file')})"
+    )
+    lines.append(
+        f"In common: {format_size(shared)} ({_count(comparison.shared_files, 'file')}), {in_a} "
+        f"of A and {in_b} of B ({alike} alike); identical at the same paths: {identical}."
+    )
+    if not comparison.differences:
+        lines += ["", "No difference: the same contents and names."]
+        return "\n".join(lines) + "\n"
+    lines.append("")
+    lines.extend(_difference_line(difference) for difference in comparison.differences)
+    lines += ["", _DIFF_LEGEND]
+    return "\n".join(lines) + "\n"
+
+
+def _diff_entry_json(entry: DiffEntry | None) -> dict[str, Any] | None:
+    if entry is None:
+        return None
+    return {"path": entry.path, "kind": entry.kind, "size": entry.size, "files": entry.files}
+
+
+def comparison_to_json(comparison: Comparison) -> dict[str, Any]:
+    """Return what differs between two directories as plain data for :func:`json.dumps`."""
+    return {
+        "pydfm": __version__,
+        "format": 1,
+        "a": _side_json(comparison.a),
+        "b": _side_json(comparison.b),
+        "shared": comparison.shared,
+        "shared_files": comparison.shared_files,
+        "similarity": comparison.similarity,
+        "containment": list(comparison.containment),
+        "identical": comparison.identical,
+        "identical_files": comparison.identical_files,
+        "partial": comparison.partial,
+        "differences": [
+            {
+                "change": difference.change,
+                "a": _diff_entry_json(difference.a),
+                "b": _diff_entry_json(difference.b),
+                "names_differ": difference.names_differ,
+                "detail": difference.detail,
+            }
+            for difference in comparison.differences
         ],
     }

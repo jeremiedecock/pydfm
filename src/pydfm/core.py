@@ -38,17 +38,30 @@ Each class with two distinct copies or more is reported once at each of its dist
 that the groups are the top-most ones, without hiding the duplicates that exist inside a
 duplicated directory or with a root (B1), and are collapsed (B3). Empty items (empty files,
 directories holding only empty items) and hard links are summarized instead.
+
+The *containment* (2.3.5) tells, for every directory, what deleting it would lose: the
+contents (classes of files, symbolic links, special files and empty directories) all of whose
+copies are inside it. The directories that would lose nothing, or almost nothing, without
+being exact copies of another directory, are reported with the places where their copies are
+(:class:`Redundant`).
 """
 
 __all__ = [
+    "ALMOST_REDUNDANT",
     "Analysis",
+    "ClassIndex",
     "Classes",
+    "Containment",
     "Copy",
     "Group",
     "HardLinks",
+    "KIND_NAMES",
     "Location",
     "Member",
+    "Redundant",
     "Stats",
+    "Unique",
+    "Witness",
     "analyze",
     "analyze_tree",
     "locate",
@@ -60,7 +73,7 @@ import os
 import struct
 from array import array
 from collections import defaultdict
-from collections.abc import Hashable, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 
 from pydfm.contents import read_contents
@@ -145,6 +158,71 @@ class Stats:  # pylint: disable=too-many-instance-attributes
     unverified_bytes: int = 0
 
 
+ALMOST_REDUNDANT = 0.95
+"""The share of its bytes that must exist elsewhere for a directory to be reported as almost
+redundant, with the list of its contents found nowhere else."""
+
+WITNESSES = 3
+"""The number of directories holding copies kept for each redundant directory."""
+
+
+@dataclass(frozen=True)
+class Witness:
+    """A directory holding copies of contents of a redundant directory."""
+
+    path: str
+    bytes: int
+    """The bytes of the redundant directory whose copies were found there (each byte is
+    credited to one place only)."""
+    mounted: bool = True
+    """Whether its root is at its path now (see :attr:`pydfm.scan.Root.mounted`)."""
+
+
+@dataclass(frozen=True)
+class Unique:
+    """A content of a directory found nowhere else (one entry per content)."""
+
+    path: str
+    kind: str
+    """``directory`` (an empty one), ``file``, ``symlink`` or ``special``."""
+    size: int
+
+
+@dataclass(frozen=True)
+class Redundant:  # pylint: disable=too-many-instance-attributes
+    """A directory whose contents all exist elsewhere, or almost all of them (2.3.5), without
+    being an exact copy of another directory (those are groups).
+
+    Each directory is judged alone: deleting several of them can lose data, as their copies
+    may be in each other (see :attr:`witnesses`).
+    """
+
+    path: str
+    size: int
+    """Bytes of its regular files."""
+    files: int
+    freed: int
+    """Bytes freed by deleting it: less than :attr:`size` when some of its files have hard
+    links elsewhere."""
+    unique: tuple[Unique, ...]
+    """Its contents found nowhere else (none when it is fully redundant), by decreasing size
+    then in scan order."""
+    witnesses: tuple[Witness, ...]
+    """The directories holding the most of its copies, by decreasing bytes."""
+    other_witnesses: int
+    """The number of further directories holding some of its copies."""
+
+    @property
+    def fully(self) -> bool:
+        """Whether all its contents exist elsewhere."""
+        return not self.unique
+
+    @property
+    def unique_bytes(self) -> int:
+        """Bytes of the contents found nowhere else (one copy each)."""
+        return sum(unique.size for unique in self.unique)
+
+
 @dataclass(frozen=True)
 class Analysis:  # pylint: disable=too-many-instance-attributes
     """Result of :func:`analyze` (plain data, absolute paths)."""
@@ -161,8 +239,16 @@ class Analysis:  # pylint: disable=too-many-instance-attributes
     """The scanned entries (low level)."""
     classes: "Classes"
     """The classes of every entry of ``tree`` (low level)."""
+    index: "ClassIndex"
+    """The entries of every class (low level)."""
+    containment: "Containment"
+    """What deleting each directory of ``tree`` would lose (low level)."""
+    redundant: tuple[Redundant, ...] = ()
+    """The top-most directories whose contents all exist elsewhere, then those whose contents
+    almost all exist elsewhere, each by decreasing bytes freed (exact copies are groups)."""
     min_size: int = 0
-    """The groups and hard links smaller than this are left out (:meth:`with_min_size`)."""
+    """The groups, hard links and redundant directories smaller than this are left out
+    (:meth:`with_min_size`)."""
 
     @property
     def content_class(self) -> "array[int]":
@@ -170,12 +256,13 @@ class Analysis:  # pylint: disable=too-many-instance-attributes
         return self.classes.content
 
     def with_min_size(self, min_size: int) -> "Analysis":
-        """The same analysis without the groups and hard links of less than ``min_size``
-        bytes (per copy)."""
+        """The same analysis without the groups, hard links and redundant directories of less
+        than ``min_size`` bytes (per copy)."""
         return dataclasses.replace(
             self,
             groups=tuple(group for group in self.groups if group.size >= min_size),
             hard_links=tuple(links for links in self.hard_links if links.size >= min_size),
+            redundant=tuple(item for item in self.redundant if item.size >= min_size),
             min_size=min_size,
         )
 
@@ -211,6 +298,8 @@ def analyze(  # pylint: disable=too-many-arguments
 def analyze_tree(tree: Tree) -> Analysis:
     """Analyze the entries of a scanned tree whose files have been read."""
     classes = Classes(tree)
+    index = ClassIndex(classes.content, classes.count)
+    containment = Containment(tree, classes, index)
     finder = _GroupFinder(tree, classes)
     groups = finder.groups()
     hashed = [index for index in tree.digest if tree.kind[index] == Kind.FILE]
@@ -243,6 +332,9 @@ def analyze_tree(tree: Tree) -> Analysis:
         hash_name=tree.hash_name,
         tree=tree,
         classes=classes,
+        index=index,
+        containment=containment,
+        redundant=tuple(_redundant(tree, classes, index, containment, finder.members)),
     )
 
 
@@ -534,6 +626,226 @@ class _GroupFinder:
         return [item[2] for item in found]
 
 
+# CONTAINMENT ##################################################################
+
+
+class ClassIndex:  # pylint: disable=too-few-public-methods
+    """The entries of every content class that has several, in preorder (low level).
+
+    The entries of the class ``c`` are ``order[start[c] : start[c] + count[c]]`` when
+    ``count[c] > 1``; the classes of one entry are not in ``order``.
+    """
+
+    def __init__(self, content: "array[int]", count: int) -> None:
+        self.count = _zeros("q", count)
+        counts = self.count
+        for class_id in content:
+            counts[class_id] += 1
+        entries = [index for index, class_id in enumerate(content) if counts[class_id] > 1]
+        entries.sort(key=content.__getitem__)  # A stable sort: each class stays in preorder.
+        self.order = array("q", entries)
+        self.start = _zeros("q", count)
+        self.several = array("q")
+        """The classes that have several entries, in the order of ``order``."""
+        start, several, previous = self.start, self.several, -1
+        for position, index in enumerate(entries):
+            if (class_id := content[index]) != previous:
+                start[class_id] = position
+                several.append(class_id)
+                previous = class_id
+
+    def first_in(self, class_id: int, first: int, end: int) -> int | None:
+        """The first entry of the class ``class_id`` in the range of entries ``first`` to
+        ``end`` (excluded), when the class has several entries."""
+        count = self.count[class_id]
+        if count < 2:
+            return None
+        start = self.start[class_id]
+        position = bisect.bisect_left(self.order, first, start, start + count)
+        if position < start + count and self.order[position] < end:
+            return self.order[position]
+        return None
+
+    def count_in(self, class_id: int, first: int, end: int) -> int:
+        """The number of entries of the class ``class_id`` in the range ``first`` to ``end``
+        (excluded), when the class has several entries (0 otherwise)."""
+        count = self.count[class_id]
+        if count < 2:
+            return 0
+        start = self.start[class_id]
+        order = self.order
+        return bisect.bisect_left(order, end, start, start + count) - bisect.bisect_left(
+            order, first, start, start + count
+        )
+
+    def outside(self, class_id: int, first: int, end: int) -> int | None:
+        """An entry of the class ``class_id`` outside the range ``first`` to ``end``
+        (excluded): the first one before it, else the first one after it."""
+        count = self.count[class_id]
+        if count < 2:
+            return None
+        start, order = self.start[class_id], self.order
+        if (entry := order[start]) < first:
+            return entry
+        if order[start + count - 1] < end:
+            return None
+        return order[bisect.bisect_left(order, end, start, start + count)]
+
+
+def _common_ancestor(tree: Tree, first: int, last: int) -> int:
+    """The lowest common ancestor of the entries ``first <= last`` (-1: different roots)."""
+    parent, end = tree.parent, tree.end
+    ancestor = first
+    while ancestor >= 0 and end[ancestor] <= last:
+        ancestor = parent[ancestor]
+    return ancestor
+
+
+class Containment:  # pylint: disable=too-few-public-methods
+    """What deleting each directory would lose (PLAN.md 2.3.5, low level).
+
+    The *contents* are the classes of the leaves: regular files (empty ones included),
+    symbolic links, special files and directories without entries; an entry that is not OK,
+    and a file never hashed (unverified), is a content of its own. For every directory,
+    ``lost`` counts the contents all of whose copies are in its subtree (``lost_bytes``: their
+    bytes, one copy each), and ``freed`` the bytes of the files all of whose hard links are in
+    its subtree. A hard link elsewhere keeps the data (it is a copy), but frees nothing.
+
+    Each content is counted at the lowest common ancestor of its copies (none when they are
+    under different roots), then the counts are summed up the tree.
+    """
+
+    def __init__(  # pylint: disable=too-many-locals,too-many-branches
+        self, tree: Tree, classes: Classes, index: ClassIndex
+    ) -> None:
+        # One loop over the entries, with local names: it runs for every entry of the tree.
+        length = len(tree)
+        self.lost = lost = _zeros("q", length)
+        self.lost_bytes = lost_bytes = _zeros("q", length)
+        self.freed = freed = _zeros("q", length)
+        parent, end, kind, status, size = tree.parent, tree.end, tree.kind, tree.status, tree.size
+        first_link, content, unverified = tree.first_link, classes.content, classes.unverified
+        count, start, order = index.count, index.start, index.order
+        directory, file, ok = int(Kind.DIRECTORY), int(Kind.FILE), int(Status.OK)
+        counted_at: dict[int, int] = {}
+        """Where the bytes of each file with several hard links are counted."""
+        directories = []
+        for entry in range(length):
+            entry_kind = kind[entry]
+            if entry_kind == directory:
+                directories.append(entry)
+                if status[entry] == ok and end[entry] > entry + 1:
+                    continue  # Not a leaf.
+            elif entry_kind == file:
+                # Any link keeps the data (even one that changed during the scan): the bytes
+                # are freed only where all the links are.
+                first = first_link[entry]
+                if first == entry:
+                    if status[entry] == ok and (at := parent[entry]) >= 0:
+                        freed[at] += size[entry]
+                elif status[first] == ok and (at := counted_at.get(first, parent[first])) >= 0:
+                    if (top := _common_ancestor(tree, at, entry)) != at:
+                        freed[at] -= size[first]
+                        if top >= 0:
+                            freed[top] += size[first]
+                        counted_at[first] = top
+            class_id = content[entry]
+            if count[class_id] > 1 and status[entry] == ok and not unverified[entry]:
+                if order[start[class_id]] != entry:
+                    continue  # Counted at its first copy.
+                at = _common_ancestor(tree, entry, order[start[class_id] + count[class_id] - 1])
+            else:
+                at = entry if entry_kind == directory else parent[entry]
+            if at >= 0:
+                lost[at] += 1
+                if entry_kind == file and status[entry] == ok:
+                    lost_bytes[at] += size[entry]
+        for entry in reversed(directories):
+            if (at := parent[entry]) >= 0:
+                lost[at] += lost[entry]
+                lost_bytes[at] += lost_bytes[entry]
+                freed[at] += freed[entry]
+
+
+def _redundant(
+    tree: Tree,
+    classes: Classes,
+    index: ClassIndex,
+    containment: Containment,
+    duplicated: Mapping[int, object],
+) -> list["Redundant"]:
+    """The top-most directories whose contents all exist elsewhere, or almost all, that are
+    not exact copies (``duplicated``: the classes with several distinct copies) and whose
+    deletion would free something; fully redundant ones first, then by decreasing bytes freed.
+    """
+    found = []
+    skip_to = 0
+    for entry in range(len(tree)):
+        if entry < skip_to or tree.kind[entry] != Kind.DIRECTORY:
+            continue
+        if (
+            tree.status[entry] != Status.OK
+            or classes.incomplete[entry]
+            or classes.unverified[entry]
+            or classes.empty[entry]
+        ):
+            continue
+        lost, size = containment.lost[entry], classes.bytes[entry]
+        if lost and size - containment.lost_bytes[entry] < ALMOST_REDUNDANT * size:
+            continue  # Not redundant enough: what is inside may be.
+        skip_to = tree.end[entry]  # What is inside is redundant too, or implied by a group.
+        if containment.freed[entry] == 0 or (not lost and classes.content[entry] in duplicated):
+            continue
+        item = _redundant_item(tree, classes, index, containment, entry)
+        found.append(((not item.fully, -item.freed, entry), item))
+    found.sort(key=lambda pair: pair[0])
+    return [item for _, item in found]
+
+
+def _redundant_item(  # pylint: disable=too-many-locals
+    tree: Tree, classes: Classes, index: ClassIndex, containment: Containment, top: int
+) -> "Redundant":
+    """The redundant directory ``top``: where its copies are, and what is found nowhere else."""
+    content, end = classes.content, tree.end
+    stop = end[top]
+    credit: dict[int, int] = defaultdict(int)
+    unique: list[tuple[int, int]] = []
+    seen: set[int] = set()
+    entry = top + 1
+    while entry < stop:
+        copy = index.outside(content[entry], top, stop)
+        if copy is not None:
+            if classes.bytes[entry]:
+                where = tree.parent[copy]
+                credit[copy if where < 0 else where] += classes.bytes[entry]
+            entry = end[entry]
+        elif tree.kind[entry] == Kind.DIRECTORY and end[entry] > entry + 1:
+            entry += 1
+        else:
+            if content[entry] not in seen:  # Its other copies, if any, are inside too.
+                seen.add(content[entry])
+                unique.append((-classes.bytes[entry], entry))
+            entry += 1
+    unique.sort()
+    unmounted = {root.node for root in tree.roots if root.mounted is False}
+    ranked = sorted(credit.items(), key=lambda item: (-item[1], item[0]))
+    return Redundant(
+        path=tree.path(top),
+        size=classes.bytes[top],
+        files=classes.files[top],
+        freed=containment.freed[top],
+        unique=tuple(
+            Unique(tree.path(entry), KIND_NAMES[Kind(tree.kind[entry])], -size)
+            for size, entry in unique
+        ),
+        witnesses=tuple(
+            Witness(tree.path(where), size, _root_of(tree, where) not in unmounted)
+            for where, size in ranked[:WITNESSES]
+        ),
+        other_witnesses=max(0, len(ranked) - WITNESSES),
+    )
+
+
 # COPIES OF ONE ENTRY ##########################################################
 
 
@@ -579,7 +891,7 @@ class Location:
         return self.state == "ok" and any(not copy.same_data for copy in self.copies)
 
 
-_KIND_NAMES = {
+KIND_NAMES = {
     Kind.UNKNOWN: "unknown",
     Kind.DIRECTORY: "directory",
     Kind.FILE: "file",
@@ -636,7 +948,7 @@ def locate(analysis: Analysis, index: int) -> Location:
         )
     return Location(
         path=tree.path(index),
-        kind=_KIND_NAMES[kind],
+        kind=KIND_NAMES[kind],
         state=state,
         size=classes.bytes[index],
         files=classes.files[index],

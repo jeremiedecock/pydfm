@@ -17,7 +17,7 @@ from unittest import mock
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from oracle import Forest, Node
+from oracle import Forest, Node, inside
 from support import (
     Entry,
     Fifo,
@@ -32,6 +32,7 @@ from support import (
 
 import pydfm.devices
 from pydfm.catalog import Catalog
+from pydfm.compare import compare
 from pydfm.core import Analysis, analyze
 
 # STRATEGIES ###################################################################
@@ -246,12 +247,143 @@ def test_claims_are_collapsed(scenario: Scenario) -> None:
             assert len(group) == collapsed, f"not collapsed: {sorted(group)}"
 
 
-@pytest.mark.xfail(reason="containment is phase 4 (PLAN.md 2.3.5)", strict=True)
 @given(scenarios(PLAIN_ROOTS))
 @example(INTERNAL_DUPLICATES)
 def test_containment_is_exact(scenario: Scenario) -> None:
     result, forest = analyze_both(scenario)
     assert result.lost_contents == forest.lost_contents()
+
+
+@given(scenarios(ANY_ROOTS, alias=True, overlap=True) | scenarios(ANY_ROOTS, overlap=True))
+@example(SYMLINK_IGNORED)
+@example(EMPTY_DIR_IS_EMPTY_FILE)
+def test_containment_is_exact_on_any_tree(scenario: Scenario) -> None:
+    result, forest = analyze_both(scenario)
+    assert result.lost_contents == forest.lost_contents()
+
+
+def has_exact_copy(forest: Forest, node: Node) -> bool:
+    """Whether another directory has the same contents as ``node`` (a group)."""
+    return any(
+        other.kind == "dir" and other.key == node.key and other.path != node.path
+        for other in forest.unique_nodes()
+    )
+
+
+def check_redundant(result: Result, forest: Forest) -> None:
+    """The redundant directories reported are exact (2.3.5), top-most, and none is missed."""
+    lost = forest.lost_contents()
+    reported = result.redundant
+    for path, unique in reported.items():
+        node = forest.nodes[path]
+        assert not node.incomplete and node.size > 0, path
+        assert not any(inside(path, other) for other in reported if other != path), path
+        assert len(unique) == lost[path], f"{path}: {sorted(unique)}"
+        unique_nodes = [forest.nodes[unique_path] for unique_path in unique]
+        assert len({unique_node.key for unique_node in unique_nodes}) == len(unique_nodes)
+        for unique_node in unique_nodes:
+            assert inside(unique_node.path, path) and unique_node in forest.leaves(path)
+            assert not forest.has_copy_outside(unique_node, path), unique_node.path
+        assert sum(unique_node.size for unique_node in unique_nodes) * 20 <= node.size
+        if not unique:
+            assert not has_exact_copy(forest, node), f"an exact copy: {path}"
+    for node in forest.unique_nodes():
+        if node.kind != "dir" or node.incomplete or not node.size or lost[node.path]:
+            continue
+        ancestors = [other for other in forest.unique_nodes() if inside(node.path, other.path)]
+        assert any(ancestor.path in reported for ancestor in ancestors) or any(
+            has_exact_copy(forest, ancestor) for ancestor in ancestors
+        ), f"redundant, not reported: {node.path}"
+
+
+@given(scenarios(PLAIN_ROOTS))
+@example(INTERNAL_DUPLICATES)
+@example(EXAMPLE2)
+def test_redundant_directories_are_exact(scenario: Scenario) -> None:
+    result, forest = analyze_both(scenario)
+    check_redundant(result, forest)
+
+
+@given(scenarios(ANY_ROOTS, overlap=True))
+def test_redundant_directories_are_exact_on_any_tree(scenario: Scenario) -> None:
+    result, forest = analyze_both(scenario)
+    check_redundant(result, forest)
+
+
+@given(scenarios(PLAIN_ROOTS, overlap=True))
+@example(EXAMPLE2)
+def test_similarity_is_exact(scenario: Scenario) -> None:
+    """The similar pairs are two distinct directories, neither inside the other, with other
+    contents, and their similarity is the brute-force one (2.3.6)."""
+    result, forest = analyze_both(scenario)
+    for pair, likeness in result.likeness.items():
+        path1, path2 = sorted(pair)
+        node1, node2 = forest.nodes[path1], forest.nodes[path2]
+        assert not inside(path1, path2) and not inside(path2, path1), pair
+        assert node1.key != node2.key, f"an exact copy: {pair}"
+        shared = forest.shared(path1, path2)
+        assert likeness == pytest.approx(shared * 100 / (node1.size + node2.size - shared))
+        assert likeness >= 50
+
+
+@given(scenarios(PLAIN_ROOTS) | scenarios(ANY_ROOTS))
+@example(EXAMPLE2)
+@example(Scenario(({"a": b"x"}, {"a": {"a": {"a": b"", "b": b"x"}}})))  # Found with 2,000.
+def test_differences_are_exact(  # pylint: disable=too-many-locals
+    scenario: Scenario,
+) -> None:
+    """What ``compare`` says of two roots is true, and every content of one that the other
+    lacks is shown."""
+    if len(scenario.roots) < 2:
+        scenario = Scenario((*scenario.roots, {}))
+    with materialized(scenario) as (base, roots):
+        analysis = analyze([base / root for root in roots[:2]])
+        forest = Forest(base, roots[:2])
+        nodes = [root.node for root in analysis.roots]
+        if None in nodes:
+            return  # An unreadable root.
+        assert nodes[0] is not None and nodes[1] is not None
+        comparison = compare(analysis, nodes[0], nodes[1])
+    sides = ("r0", "r1")
+    contents = [forest.file_contents(side) for side in sides]
+    assert comparison.shared == forest.shared(*sides)
+    shown: list[set[str]] = [set(), set()]
+    for difference in comparison.differences:
+        entries = (difference.a, difference.b)
+        paths = [
+            None if entry is None else os.path.join(side, entry.path)
+            for side, entry in zip(sides, entries)
+        ]
+        if difference.change == "renamed":
+            assert paths[0] is not None and paths[1] is not None
+            assert (
+                forest.nodes[os.path.normpath(paths[0])].key
+                == forest.nodes[os.path.normpath(paths[1])].key
+            )
+            continue
+        for number, path in enumerate(paths):
+            if path is None:
+                continue
+            path = os.path.normpath(path)
+            node = forest.nodes[path]
+            if difference.change == "unknown":
+                assert node.incomplete or node.kind != "dir"
+                continue
+            shown[number].add(path)
+            for content in forest.file_contents(path):
+                assert not contents[1 - number][content], f"in the other: {path}"
+            if node.kind == "file" and node.size:
+                assert not contents[1 - number][node.key[1]], f"in the other: {path}"  # type: ignore[index]
+    for number, side in enumerate(sides):
+        for node in forest.unique_nodes():
+            if (
+                node.kind == "file"
+                and node.size
+                and not node.incomplete
+                and inside(node.path, side)
+                and not contents[1 - number][node.key[1]]  # type: ignore[index]
+            ):
+                assert any(inside(node.path, path) for path in shown[number]), node.path
 
 
 @given(scenarios(FUNNEL_ROOTS, overlap=True))

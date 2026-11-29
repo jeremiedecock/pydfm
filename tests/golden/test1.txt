@@ -14,6 +14,21 @@ Read and hashed with SHA-256: 20 files (89 B).
   test1/f
   + 1 more copy inside the copies of duplicated parent directories
 
+*** 3 DIRECTORIES WHOSE CONTENTS ALL EXIST ELSEWHERE (NOT EXACT COPIES) ***
+
+Each one is judged alone: deleting several of them can lose data, as their copies may be in each other.
+
+test1/a: 26 B (6 files), all elsewhere:
+  copies in test1/c: 57% of its bytes
+  copies in test1: 42% of its bytes
+
+test1/c: 23 B (6 files), all elsewhere:
+  copies in test1/a: 65% of its bytes
+  copies in test1: 34% of its bytes
+
+test1/d: 15 B (3 files), all elsewhere:
+  copies in test1: 100% of its bytes
+
 *** 2 GROUPS OF DUPLICATED FILES, UP TO 38 B RECOVERABLE ***
 
 7 copies of 4 B, names differ:

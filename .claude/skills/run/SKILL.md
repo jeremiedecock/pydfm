@@ -37,14 +37,16 @@ just run scan "$tree"              # again: nothing is read ("not read again: N 
 just run report "$tree"            # the duplicates, from the catalog
 just run report --json "$tree" | jq .
 just run where "$tree/P1"          # every copy of P1
+just run similar "$tree"           # the pairs of similar directories
+just run diff "$tree/P1" "$tree/P2"  # what differs between two directories
 ```
 
-The exit status tells what was found: 0 nothing, 1 duplicates (or copies), 2 usage or
-internal error, 3 partial scan or analysis, 130 interrupted. Live progress appears on stderr
+The exit status tells what was found: 0 nothing, 1 duplicates (or similar pairs, differences,
+copies), 2 usage or internal error, 3 partial scan or analysis, 130 interrupted. Live progress appears on stderr
 only when it is a terminal. From Python, with `PYTHONPATH=src`: `pydfm.catalog.Catalog`
 (`Catalog(":memory:")` for experiments: `scan()`, `analyze()`, `locate()`), or
-`pydfm.core.analyze()` (in memory, no catalog), and `from pydfm.report import format_text,
-to_json`. Files just written are *racy* for 3 s (`RACY_MARGIN_NS`): a second scan right away
+`pydfm.core.analyze()` (in memory, no catalog), `pydfm.compare.similar()` and `compare()` on
+an analysis, and `from pydfm.report import format_text, to_json`. Files just written are *racy* for 3 s (`RACY_MARGIN_NS`): a second scan right away
 reads them again; pass `hooks=Hooks(clock=lambda: time.time_ns() + 3600 * 10**9)` to pretend
 that time has passed. Mount points below a root are not entered (`--cross-mounts` enters
 them): to test them without root, bind-mount in a user namespace as above, or pass fake mounts

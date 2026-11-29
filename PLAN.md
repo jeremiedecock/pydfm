@@ -202,6 +202,10 @@ file 24, combinations 129), 743 reported groups mixing different contents, 199 c
   immediate children only (a child directory counts as one opaque digest): two directories
   holding the same pictures organized in different subfolders are not even compared. It counts entries,
   not bytes (a shared 4 GB video weighs as much as a shared 1 KB text file).
+  **Fixed in phase 4:** `pydfm similar` compares the recursive contents of directories (multisets
+  of file contents, names and organization ignored), weighted by bytes, with candidates from an
+  inverted index and their pairs of ancestors (2.3.6), and `pydfm report` lists the directories
+  whose contents all exist elsewhere, however scattered (2.3.5).
 
 ### C. Robustness: crashes that lose the whole run
 
@@ -375,6 +379,9 @@ Numbers from the benchmarks are in section 2.9.
   significant digits (`33.333333333333336%`).
   *Phase 1:* the likeness list is removed; its test holds trivially until phase 4 brings similar
   directories back.
+  **Fixed in phase 4:** a threshold (`--min-similarity`, 50 % by default), a limit (`--limit`,
+  50), percentages rounded down to integers, no pair of a directory and its descendant, nor of
+  exact copies, nor inside a similar pair.
 - **F4 (P2) — Ambiguous output.** *[verified]* Paths are printed raw: a name containing a
   newline (`b/x\nc`) reads as two paths. No machine-readable output (JSON, CSV, NUL-separated).
   **Fixed in phase 1:** paths escaped in the text report (`\n`, `\xNN`...), `--json` (CSV and
@@ -399,6 +406,9 @@ Numbers from the benchmarks are in section 2.9.
 - **F9 (P2) — No explanation of the results.** *[code]* For two "duplicated" directories, the
   user cannot see what matched (content only? names? structure?), and for similar directories
   which files are common and which are specific to each side.
+  **Fixed in phase 4:** groups say whether the names differ (phase 1); `pydfm diff A B` lists
+  what was renamed or moved, modified, only in A or only in B, with the bytes in common and the
+  containment both ways; the redundant directories show where their copies are.
 
 ### G. CLI and GUI
 
@@ -1246,7 +1256,7 @@ priorities (integrity, then scale, then comfort).
 | **1. A correct read-only analyzer** (done) | I1–I5, I7, I9 (error recording and exit statuses); exact directory identities and maximal groups (2.3); the new report (sizes, ordering, kinds of match, errors, internal duplicates, empty items) and JSON output; the quadratic likeness phase and the never-hitting `dbm.dumb` cache are *removed* (replaced in phases 4 and 2); the Tk GUI removed (decision 11); code and docstrings in English. | A1–A8, A10, A11, B1–B3, C1–C5, C7, C8, D1, D3–D7 (by removal), E1 (by removal), E5, E7, E10, F1, F2, F4–F8, G3 (by removal), H4, H6 | All regression and oracle tests pass; never a duplicate claim on incomplete or aliased data. |
 | **2. Catalog and incremental scans** (done) | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
-| **4. Similarity and containment** | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
+| **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
 | **5. Web UI** | `pydfm serve` (2.7), and possibly the Textual TUI. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer. | A12 | The verifier proves the "never the last copy" invariant on every plan. |
 | **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
@@ -1522,6 +1532,108 @@ calibrated from its output.
   - Names stay one Python string per entry (about 60 bytes), and the walk keeps a dictionary
     of every file inode (hard links).
 
+**Status of phase 4 (done, 2026-11-29).** Exit criterion met (on synthetic trees, as for
+phase 3): the analysis of 10⁷ files with the containment takes 54 s (49 s before) and the
+similar directories 3.8 s more, with a peak RSS of 4.58 GiB (471 bytes per entry, 481 before);
+the containment property of the oracle holds (no `xfail` left).
+
+- *Code* (the defects fixed carry a note in section 1):
+  - `core.py`: `ClassIndex`, the entries of every class that has several, in preorder (one
+    array sorted by class, with offsets and counts; `first_in`, `count_in` and `outside` by
+    bisection); `Containment` (2.3.5): `lost`, `lost_bytes` and `freed` for every entry, each
+    content counted at the lowest common ancestor of its copies (a walk up from its first copy
+    until the subtree holds its last one), the bytes of each inode at the common ancestor of its
+    hard links, then summed up the directories, in one pass over the entries;
+    `Analysis.redundant`: the `Redundant` directories (top-most ones whose contents all exist
+    elsewhere, or at least 95 % of their bytes, `ALMOST_REDUNDANT`), with their `Witness`es (the
+    directories holding most of their copies, at most 3, `WITNESSES`) and their contents found
+    nowhere else (`Unique`), from a walk of their subtree that stops at every entry with a copy
+    outside; `with_min_size()` filters them too.
+  - `compare.py` (new): `similar()`, the pairs of similar directories (`Similar`, `Side`), and
+    `compare()`, the differences between two directories (`Comparison`, `Difference`,
+    `DiffEntry`).
+  - `report.py`: two sections after the duplicated directories (contents all elsewhere, almost
+    all elsewhere), `redundant` in the JSON of `report` (a new key of format 1);
+    `format_similar()`, `similar_to_json()`, `format_comparison()`, `comparison_to_json()`.
+  - `cli.py`: `pydfm similar [--json] [--min-similarity PERCENT] [--min-size SIZE] [--limit N]
+    [PATH...]` and `pydfm diff [--json] DIR_A DIR_B`; status 1 when pairs or differences are
+    found, 3 when the analysis is partial or some contents are unknown.
+- *Tests:* 255 tests, no `xfail` left, about 50 s. Oracle (each property also passed with 2,000
+  examples): the containment is exact on plain trees and on any tree (aliases, overlapping
+  roots, unreadable directories, symbolic links, special files); the redundant directories are
+  exact (their unique contents too), top-most, and none is missed; the similarity of every pair
+  reported is the brute-force one, and no pair is nested or of exact copies; the differences
+  between two roots are true, and every file of one whose contents the other lacks is shown
+  (the run with 2,000 examples found a directory shown as only in B although a file two levels
+  below it was renamed from A: fixed, kept as an explicit example). New `test_compare.py` (threshold, size, limit, exclusions, pairs inside copies or inside a
+  similar pair, a reorganized tree found by climbing, entries shared by many directories,
+  incomplete and unverified sides; identical, renamed, modified, only-a/-b, renamed directories
+  and names inside, extra copies, kinds and empty items, unknown contents, overlapping
+  directories, `similar` and `compare` agreeing); `test_analysis.py`: the containment (scattered
+  copies, exact copies, mutual witnesses, almost redundant, hard links, incomplete and
+  unverified directories, unmounted witnesses, JSON, `--min-size`); `test_regressions.py`: B4
+  (reorganized pictures, weighting by bytes), F3 (threshold, limit, rounding), F9 (`diff`);
+  `test_cli.py`: `similar`, `diff`, their usage errors; `test_scale.py`: near copies of
+  directories in the synthetic tree, 60 directories all similar to each other. The golden
+  reports of `test1` to `test3` gain the new section (checked by hand).
+- *Measured* (one thread, synthetic trees of `test_scale.py`): at 10⁶ entries, classes 2.1 s,
+  class index 0.13 s, containment 0.38 s, groups 0.33 s, redundant directories 0.05 s, similar
+  directories 0.3 s; at 10.3·10⁶ entries, analysis 54.3 s (5.3 µs per entry), reports 9.6 s,
+  similar directories 3.8 s (3,668 pairs), peak RSS 4.58 GiB.
+- *Choices made within the plan:*
+  - the contents of the containment are the classes of the leaves, as in the oracle (empty
+    files and directories, symbolic links and special files included); an entry that is not
+    OK, and a file never hashed, is a content of its own (never elsewhere); a hard link
+    elsewhere is a copy (the data survives) but frees nothing: `freed` is counted per inode
+    (at the common ancestor of all its links, even those that changed during the scan), and a
+    directory freeing nothing is not reported (hard-linked snapshots belong to the hard links
+    section);
+  - reported: the top-most directories (complete, verified, not empty items) all of whose
+    contents exist elsewhere and that are not exact copies (groups), then those whose contents
+    found nowhere else weigh at most 5 % of their bytes, these contents listed (one entry per
+    content; 10 in the text report, all in JSON); fully redundant first, then by decreasing
+    bytes freed. Witnesses: each byte is credited to the parent of one copy outside (the first
+    one before the directory in preorder, else the first one after it). A copy in a volatile
+    place (Trash, cache, snapshot) counts like any other until the rules of phase 6 (A12): the
+    witnesses show where the copies are, and the report warns that deleting several redundant
+    directories can lose data;
+  - similarity: byte-weighted Jaccard index over the multisets of the contents of the non-empty
+    regular files of the two subtrees, and containment both ways; files never hashed and entries
+    not OK never match; an incomplete directory is compared on its known part and flagged (a
+    similarity is never a deletion claim);
+  - candidates: an inverted index over the entries of each directory (files by content,
+    subdirectories by directory class; empty items, symbolic links and special files left
+    out), at most 64 directories per entry (`MAX_SHARING`), at most 2·10⁶ pairs
+    (`MAX_CANDIDATES`, the largest contents first); no minimum item size (the 64 KiB of 2.3.6
+    would leave source trees out, and the cap of 64 directories already bounds the pair
+    updates); a candidate is measured when its smaller side is at least `min_similarity` in the
+    other at the first level; then, from each pair measured, the pairs (parent, parent),
+    (parent, same) and (same, parent), as long as the sizes allow the threshold and the pair is
+    similar or closer; a measure costs the entries of the smaller side (counts in the larger one
+    by bisection in the class index);
+  - left out: exact copies, a directory and its descendant, a directory and a copy of one of its
+    own subdirectories (implied by a group), a pair whose classes were already shown (inside
+    copies of duplicated directories), a pair whose parents are similar, a pair under a
+    one-sided pair of ancestors at least as similar, and a pair with no more bytes in common
+    than a more similar pair of one of its subdirectories; sorted by bytes in common;
+  - `similar` is a subcommand of its own rather than a section of `report` (2.7): the threshold
+    and the cost are the user's choice; defaults 50 % and 50 pairs;
+  - `diff`: a walk by name; identical = the same layout (names included), collapsed; renamed =
+    the same contents (relation C) elsewhere in the other directory, not one to one (extra copies
+    are renamed too); modified = the same path, two leaves, neither content in the other
+    directory; only in A or B = contents found nowhere in the other one, collapsed into their
+    directory when nothing of it is there; empty items matched by path only; unknown = entries
+    not OK and files never hashed. Status 1 when something differs (like `diff(1)`), 3 when
+    something is unknown.
+- *Residual limits found:*
+  - Similar directories whose files are spread so that no pair of their subdirectories shares
+    most of its first-level entries are not found (the candidates); prefix filtering or MinHash
+    (2.3.6) if real trees need them.
+  - Redundancy is judged one directory at a time (the trap of 2.3.5): mutual witnesses are shown,
+    the planner of phase 6 will update the copies after each choice.
+  - The containment, the class index and the measures are Python loops (about 0.5 µs per
+    entry); `where` does not report the contents of a directory found nowhere else yet.
+
 ## 3. Prospective: Changes of Technical Stack
 
 Reference point: the *corrected* Python version of section 2 (I/O funnel, device-aware
@@ -1685,7 +1797,8 @@ the result in the `.deb` keeps the runtime Debian-only; to be confirmed when pha
    were written in a temporary directory.
 3. **Batch 3 onwards:** the phases of the roadmap (2.10), one phase per batch, each starting by
    its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2), phases 1, 2 and 3 on
-   2026-11-29 (status in 2.10; phase 3 still needs its measurements on the real disks).
+   2026-11-29, phase 4 on 2026-11-29 (status in 2.10; phase 3 still needs its measurements on
+   the real disks).
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 

@@ -5,8 +5,8 @@ hundredths of a second here) and far below what a quadratic one needs.
 
 ``test_analysis_at_scale`` analyzes a synthetic tree of ``PYDFM_SCALE_FILES`` files (10⁵ by
 default): ``PYDFM_SCALE_FILES=10000000 just test tests/test_scale.py -k at_scale -s`` is the
-10⁷-file test of PLAN.md (phase 3), about 90 s and 5 GiB of RAM here; it prints its
-times and memory.
+10⁷-file test of PLAN.md (phases 3 and 4), about 2 minutes and 5 GiB of RAM here; it
+prints its times and memory.
 """
 
 import contextlib
@@ -23,6 +23,7 @@ import pytest
 from conftest import TreeBuilder
 from support import run_analysis
 
+from pydfm.compare import similar
 from pydfm.contents import read_contents
 from pydfm.core import analyze_tree
 from pydfm.report import format_text, to_json
@@ -91,6 +92,15 @@ def test_many_directories_sharing_a_file(tree: TreeBuilder) -> None:
     assert len(result.file_groups) == 1
 
 
+def test_many_similar_directories(tree: TreeBuilder) -> None:
+    """60 directories sharing 100 files each: every pair similar, about 2·10⁵ pair updates."""
+    shared = {f"s{number}": f"shared {number}" * 10 for number in range(100)}
+    base = tree({f"d{i}": {**shared, "own": f"own {i}"} for i in range(60)})
+    with time_limit(10):
+        result = run_analysis(base, ["."])
+    assert len(result.likeness) == 60 * 59 // 2
+
+
 def _rss() -> int:
     with open("/proc/self/status", encoding="ascii") as status:
         for line in status:
@@ -101,13 +111,16 @@ def _rss() -> int:
 
 def realistic_tree(files: int, per_directory: int = 30) -> Tree:
     """``files`` files with names of real lengths in directories of ``per_directory``: about
-    10 % copies (some of whole directories); the files of a content met once have a unique
-    size (never read) or share their size with others (told apart by their partial digests,
-    some of them hashed in full), the copies are hashed."""
+    10 % copies (some of whole directories, some of directories with a tenth of their files
+    changed: similar directories); the files of a content met once have a unique size (never
+    read) or share their size with others (told apart by their partial digests, some of them
+    hashed in full), the copies are hashed."""
     rnd = random.Random(1)
     contents: list[int] = []
     for number in range(files - files % per_directory):
         if (number // per_directory) % 50 == 49:  # A copy of the previous directory.
+            contents.append(contents[number - per_directory])
+        elif (number // per_directory) % 50 == 24 and number % 10:  # A near copy.
             contents.append(contents[number - per_directory])
         elif rnd.random() < 0.08 and number:  # A scattered copy.
             contents.append(contents[rnd.randrange(number)])
@@ -137,7 +150,7 @@ def realistic_tree(files: int, per_directory: int = 30) -> Tree:
     return tree
 
 
-def test_analysis_at_scale() -> None:
+def test_analysis_at_scale() -> None:  # pylint: disable=too-many-locals
     """The analysis of ``PYDFM_SCALE_FILES`` files: linear, and a bounded memory per entry."""
     files = int(os.environ.get("PYDFM_SCALE_FILES", N))
     before = _rss()
@@ -145,7 +158,7 @@ def test_analysis_at_scale() -> None:
     tree = realistic_tree(files)
     built = time.perf_counter()
     tree_bytes = (_rss() - before) / len(tree)
-    with time_limit(30 * len(tree) / 1e6 + 5):  # 30 µs per entry: about 10 times the need.
+    with time_limit(40 * len(tree) / 1e6 + 5):  # 40 µs per entry: about 10 times the need.
         read_contents(tree, mounts=[])  # Everything is known: the funnel reads nothing.
         funnel = time.perf_counter()
         analysis = analyze_tree(tree)
@@ -153,17 +166,24 @@ def test_analysis_at_scale() -> None:
         text = format_text(analysis)
         to_json(analysis)
         reported = time.perf_counter()
+        pairs = similar(analysis)
+        compared = time.perf_counter()
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
     entries = len(tree)
     print(
         f"\n{entries:,} entries: tree {built - start:.1f} s ({tree_bytes:.0f} B/entry), funnel "
         f"{funnel - built:.1f} s, analysis {analyzed - funnel:.1f} s "
         f"({(analyzed - funnel) / entries * 1e6:.2f} µs/entry), reports {reported - analyzed:.1f} s,"
-        f" peak RSS {peak / 2**30:.2f} GiB ({(peak - before) / entries:.0f} B/entry), "
-        f"{len(analysis.groups):,} groups"
+        f" similar {compared - reported:.1f} s, peak RSS {peak / 2**30:.2f} GiB "
+        f"({(peak - before) / entries:.0f} B/entry), {len(analysis.groups):,} groups, "
+        f"{len(analysis.redundant):,} redundant directories, {len(pairs):,} similar pairs"
     )
     assert tree.read_files == 0
     assert analysis.stats.unverified_files == 0 and not analysis.partial
     assert any(group.kind == "directory" for group in analysis.groups)
     assert text.count("\n") > len(analysis.groups)
+    assert analysis.redundant and pairs
+    for pair in pairs:  # The near copies (by bytes: the files changed are large).
+        first, second = (int(side.path[-7:]) for side in (pair.a, pair.b))
+        assert (first + 1, second % 50) == (second, 24) and pair.similarity >= 0.5
     assert (peak - before) / entries < 1200, "bytes of RAM per entry"

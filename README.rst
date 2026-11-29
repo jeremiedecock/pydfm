@@ -54,6 +54,8 @@ Usage
 
     pydfm scan [--exclude PATTERN]... [--cross-mounts] [--mode MODE] [--rehash] ROOT...
     pydfm report [--json] [--min-size SIZE] [PATH...]
+    pydfm similar [--json] [--min-similarity PERCENT] [--min-size SIZE] [--limit N] [PATH...]
+    pydfm diff [--json] DIR_A DIR_B
     pydfm where [--json] PATH...
     pydfm forget ROOT...
 
@@ -81,11 +83,25 @@ directories, or directories inside them), or among everything the catalog knows:
   outside them, then of the duplicates inside duplicated directories, each group with its size,
   its number of copies, whether the names differ, and sorted by recoverable bytes
   (``--min-size`` leaves the small groups out);
+- after the duplicated directories, the directories whose contents all exist elsewhere without
+  being exact copies (a subset of another directory, files scattered in several places), then
+  those whose contents almost all exist elsewhere (at least 95 % of their bytes) with the list
+  of what is found nowhere else, each with the directories holding its copies. Each one is
+  judged alone: deleting several of them can lose data, as their copies may be in each other;
 - the hard links and hard-linked copies of directories (the same data: nothing to recover);
 - the number of empty files and directories (never reported as duplicates);
 - the errors (unreadable, vanished, or changed during the scan: the analysis is then partial),
   the mount points not entered (``scan --cross-mounts`` enters them) and the entries excluded
   (``scan --exclude``).
+
+``pydfm similar`` lists the pairs of similar directories, by decreasing bytes in common: the
+contents of their files are compared, names and organization ignored (two folders holding the
+same pictures sorted differently are alike), weighted by size, and the pairs inside a similar
+pair, of exact copies, or of a directory and its own subdirectory are left out
+(``--min-similarity``, 50 % by default; ``--limit``, 50 pairs by default). ``pydfm diff DIR_A
+DIR_B`` lists what differs between two directories: what was renamed or moved (the same
+contents at another path), modified (the same path, other contents), and what is only in one
+of them (contents found nowhere in the other).
 
 ``pydfm where PATH...`` lists every copy of the contents of each file or directory ("is this
 also on my backup disk?"); ``pydfm forget ROOT...`` removes roots from the catalog.
@@ -93,8 +109,8 @@ also on my backup disk?"); ``pydfm forget ROOT...`` removes roots from the catal
 Each root of a report shows when it was scanned, and whether its disk is still mounted there:
 the claims are exact as of the scans. ``--json``
 prints the same data as JSON. The exit status is 0 when the run is complete and found nothing,
-1 when duplicates (or copies) were found, 2 on usage or internal errors, 3 when the scan or the
-analysis is partial. Defaults can be set in ``~/.config/pydfm/config.toml``::
+1 when duplicates (or similar directories, differences, copies) were found, 2 on usage or
+internal errors, 3 when the scan or the analysis is partial. Defaults can be set in ``~/.config/pydfm/config.toml``::
 
     catalog = "~/pydfm/catalog.sqlite"
 
@@ -142,6 +158,16 @@ only a special file of the same type). The report says whether the names differ 
   them: each group shows one copy per distinct *position* (a root, or one per kind of parent
   directory) and counts the copies implied by duplicated parents, so that every duplicate is
   either shown or implied by a shown group, and no group is entirely implied by another one.
+- **What deleting a directory would lose.** Every content (a file, a symbolic link, a special
+  file, an empty directory) is counted at the lowest common ancestor of its copies: a directory
+  holds every copy of a content exactly when it holds that ancestor, so that one pass gives,
+  for every directory, the contents found nowhere else. A hard link elsewhere keeps the data
+  but frees nothing: what deleting a directory frees is counted per inode.
+- **Similar directories without comparing every pair.** An index of the entries of each
+  directory gives the candidate pairs (an entry held by more than 64 directories, such as an
+  icon, gives none); each candidate is measured exactly on the recursive contents of the two
+  directories, then its pairs of parent directories as long as they stay similar or get closer,
+  so that the same files organized differently are found.
 
 
 Development

@@ -9,6 +9,13 @@ Read and hashed with SHA-256: 8 files (16 B).
   test3/b1
   test3/b2
 
+*** 1 DIRECTORY WHOSE CONTENTS ALL EXIST ELSEWHERE (NOT EXACT COPIES) ***
+
+Each one is judged alone: deleting several of them can lose data, as their copies may be in each other.
+
+test3/a: 4 B (2 files), all elsewhere:
+  copies in test3/b1: 100% of its bytes
+
 *** 1 GROUP OF DUPLICATED FILES, UP TO 6 B RECOVERABLE ***
 
 4 copies of 2 B, names differ:

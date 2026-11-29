@@ -79,6 +79,20 @@ Phase 3 (scale and speed):
   scale test; ``benchmarks/calibrate.py``; catalog schema version 2 (version 1 is upgraded by
   the first scan).
 
+Phase 4 (similarity and containment):
+
+- The report lists the directories whose contents all exist elsewhere without being exact
+  copies, then those whose contents almost all exist elsewhere (at least 95 % of their bytes)
+  with what is found nowhere else, each with the directories holding its copies and the bytes
+  its deletion would free (``redundant`` in the JSON report).
+- ``pydfm similar [PATH...]``: the pairs of similar directories, by bytes in common (contents
+  of the files, names and organization ignored), with ``--min-similarity``, ``--min-size``,
+  ``--limit`` and ``--json``.
+- ``pydfm diff DIR_A DIR_B``: what was renamed or moved, modified, or is only in one of two
+  directories, with ``--json``.
+- Library API: ``pydfm.compare`` (``similar()``, ``compare()``), ``Analysis.redundant`` and
+  ``Analysis.containment`` in ``pydfm.core``.
+
 0.1 (2010-02-16)
 ----------------
 

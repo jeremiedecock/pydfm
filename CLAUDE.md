@@ -32,9 +32,9 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 
 - Author: Jérémie Decock. Started in December 2010 as `clonefinder`, renamed `pydfm` in 2015,
   dormant from 2017 (version `3.0.dev3`) to 2026, now being revived as version `4.0`
-  (`4.0.dev0`; phases 0 to 3 of `PLAN.md` done: safety net and modernization, a correct
-  read-only analyzer, the catalog and incremental scans, then scale and speed, whose
-  measurements on the developer's real disks remain to be made). Published on PyPI as `pydfm`,
+  (`4.0.dev0`; phases 0 to 4 of `PLAN.md` done: safety net and modernization, a correct
+  read-only analyzer, the catalog and incremental scans, scale and speed (whose measurements on
+  the developer's real disks remain to be made), then similarity and containment). Published on PyPI as `pydfm`,
   source on GitHub
   (`jeremiedecock/pydfm`, branch `master`). MIT license.
 - Pure Python ≥ 3.13, standard library only at runtime.
@@ -48,12 +48,13 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 | `src/pydfm/scan.py` | The facts: `scan()` walks the trees into a `Tree` (parallel arrays, one entry per path in preorder; digests in `Digests` buffers), `read_digests()` and `read_partial()` read a file (I5 protocol); roots, aliases, mount points (`/proc/self/mountinfo`), statuses and `Issue`s. |
 | `src/pydfm/contents.py` | Which files are read, and how: `read_contents()` (the I/O funnel: size groups, heads and tails, full hashes; the modes `preview`, `analysis`, `inventory`; the *externals*, files of other snapshots compared too), reader processes per physical device, FIEMAP order on hard disks. |
 | `src/pydfm/devices.py` | The storage of a file system (`device_of()`: hdd, ssd, nvme or unknown, from mountinfo and sysfs), the `PROFILES` (readers, whole-read limit) and `ReadPolicy` (overrides). |
-| `src/pydfm/core.py` | The analysis: `analyze_tree()` returns an `Analysis` (plain data): exact classes, groups at their distinct positions, hard links, empty items, statistics; `analyze()` scans and reads in memory first (no catalog); `locate()` lists every copy of one entry. |
+| `src/pydfm/core.py` | The analysis: `analyze_tree()` returns an `Analysis` (plain data): exact classes, groups at their distinct positions, hard links, empty items, statistics, the containment (`Containment`, and the `Redundant` directories whose contents all, or almost all, exist elsewhere), the entries of every class (`ClassIndex`); `analyze()` scans and reads in memory first (no catalog); `locate()` lists every copy of one entry. |
+| `src/pydfm/compare.py` | `similar()`: the pairs of similar directories (byte-weighted Jaccard of their recursive contents; candidates from an inverted index, then their pairs of ancestors); `compare()`: what differs between two directories (renamed, modified, only in one, unknown). |
 | `src/pydfm/catalog.py` | The catalog (SQLite, schema version 2): `Catalog.scan()` (walk, reuse the valid digests, find the externals, read what the funnel needs with checkpoints, store the snapshots), `analyze()` and `locate()` (load snapshots into a `Tree`), `forget()`. |
 | `src/pydfm/volumes.py` | Volume identification: `identify_volume()` (file-system UUID by `FS_IOC_GETFSUUID` or udev, path inside the file system, whether inode numbers are stable). |
 | `src/pydfm/config.py` | The TOML configuration file (`$XDG_CONFIG_HOME/pydfm/config.toml`) and `parse_size()`. |
-| `src/pydfm/report.py` | `format_text()` (paths escaped by `quote()`) and `to_json()` of an `Analysis`; `format_scan()`; `format_locations()` and `locations_to_json()` (where). |
-| `src/pydfm/cli.py` | The `pydfm` command: subcommands `scan`, `report`, `where`, `forget` (argparse, `main(argv) -> int`, console entry point, exit statuses, progress on stderr). `python3 -m pydfm` runs it too (`__main__.py`). |
+| `src/pydfm/report.py` | `format_text()` (paths escaped by `quote()`) and `to_json()` of an `Analysis`; `format_scan()`; `format_similar()` and `similar_to_json()`; `format_comparison()` and `comparison_to_json()` (diff); `format_locations()` and `locations_to_json()` (where). |
+| `src/pydfm/cli.py` | The `pydfm` command: subcommands `scan`, `report`, `similar`, `diff`, `where`, `forget` (argparse, `main(argv) -> int`, console entry point, exit statuses, progress on stderr). `python3 -m pydfm` runs it too (`__main__.py`). |
 | `src/pydfm/__init__.py` | `__version__`, the single source of the version (read by `pyproject.toml` and `docs/conf.py`). |
 | `benchmarks/calibrate.py` | Measurements to run on the host, on each real disk: cold reads by size class and number of readers, and `pydfm scan` times (to calibrate `PROFILES`). |
 | `tests/` | The test suite (see below); `tests/data/` holds the hand-made trees `test1` … `test6` and the files of the hash tests. |
@@ -115,6 +116,18 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
    counting the others as `implied_copies`. Empty items (only empty files and directories) are
    never groups, only counted; symbolic links and special files only count within their
    directories.
+4. The containment (`Containment`, PLAN.md 2.3.5): the *contents* are the classes of the leaves
+   (files, empty ones included, symbolic links, special files, empty directories; an entry not
+   OK or a file never hashed is a content of its own); each is counted at the lowest common
+   ancestor of its copies (found with `ClassIndex`: the entries of each class in preorder), and
+   the bytes of each inode at the common ancestor of its hard links, then summed up: for every
+   directory, `lost` (contents with every copy inside), `lost_bytes`, `freed`. A hard link
+   elsewhere is a copy but frees nothing. `Analysis.redundant`: the top-most directories,
+   complete, verified and not empty items, whose contents all exist elsewhere without being
+   exact copies (those are groups), or all but at most 5 % of their bytes (their contents found
+   nowhere else listed), and whose deletion frees something, with up to 3 witnesses (where the
+   copies are, each byte credited once). Each directory is judged alone: deleting several can
+   lose data.
 
 The catalog (`catalog.py`, schema in `_SCHEMA`, `PRAGMA user_version` 2, migrated from 1 by
 the first scan) adds, around steps 1 and 2: the volume of every device met (`volumes.py`: key `uuid:UUID`, paths inside the file
@@ -136,7 +149,22 @@ met twice (same volume and inode) is an alias, a file inode met twice with other
 duplicate of itself. Paths asked are found by volume (`_find`), else by the paths stored;
 each root loaded says whether its volume is at its path now (`Root.mounted`).
 
-`format_text()` prints the roots (with their scan times) and counts, the duplicated directories, the duplicated files,
+`similar()` (`compare.py`, PLAN.md 2.3.6): the similarity of two directories is the bytes in
+common (the multisets of the contents of their non-empty files, names and organization
+ignored; files never hashed and entries not OK never match; an incomplete directory compared on
+its known part) over the bytes of either; candidates come from an inverted index of the entries
+of each directory (files by content, subdirectories by class, held by at most `MAX_SHARING`
+directories), are measured when their smaller side is mostly in the other at the first level,
+then their pairs of ancestors (both parents, or one) as long as they can reach the threshold and
+stay similar or get closer. Left out: exact copies, nested pairs, a directory with a copy of its
+own subdirectory, pairs already shown inside copies, pairs under a similar pair of parents or a
+one-sided pair at least as similar, pairs with no more in common than a closer pair below them.
+`compare()` walks two directories by name (identical = same layout, collapsed), then matches
+what differs by contents: renamed (the same contents elsewhere in the other one), modified (same
+path, both contents absent from the other), only-a/only-b (collapsed into directories), unknown.
+
+`format_text()` prints the roots (with their scan times) and counts, the duplicated directories,
+the directories whose contents all (then almost all) exist elsewhere, the duplicated files,
 the duplicates inside duplicated directories, each by decreasing recoverable bytes (`size ×
 (members − 1)`), then the hard links, the empty items, the errors (partial analysis), the
 mount points not entered and the entries excluded. Every path is escaped by `quote()` (backslashes, control and
@@ -145,14 +173,16 @@ invisible characters, undecodable bytes as `\xNN`). The order is deterministic.
 
 **CLI.** `pydfm scan [--exclude PATTERN]... [--cross-mounts] [--mode MODE] [--rehash]
 [--device-type hdd|ssd|nvme] [--readers N] ROOT...`,
-`pydfm report [--json] [--min-size SIZE] [PATH...]`, `pydfm where [--json] PATH...`,
+`pydfm report [--json] [--min-size SIZE] [PATH...]`,
+`pydfm similar [--json] [--min-similarity PERCENT] [--min-size SIZE] [--limit N] [PATH...]`,
+`pydfm diff [--json] DIR_A DIR_B`, `pydfm where [--json] PATH...`,
 `pydfm forget ROOT...`, each with `--catalog PATH` and `--config PATH`. Exit status: 0 complete
-(nothing found), 1 duplicates or copies found, 2 usage or internal error (a top-level handler
-prints the traceback), 3 partial (some issue other than a mount point not entered or an
-excluded entry, e.g. unverified files; for `where`, also never-hashed files of the same
-sizes), 130 on Ctrl-C. Live progress on stderr only when it is a terminal. Only
-`scan` and `forget` write, and only to the catalog; `report` and `where` open it with
-`PRAGMA query_only`.
+(nothing found), 1 duplicates, similar pairs, differences or copies found, 2 usage or internal
+error (a top-level handler prints the traceback), 3 partial (some issue other than a mount point
+not entered or an excluded entry, e.g. unverified files; for `where`, also never-hashed files of
+the same sizes; for `diff`, contents not known), 130 on Ctrl-C. Live progress on stderr only
+when it is a terminal. Only `scan` and `forget` write, and only to the catalog; `report`,
+`similar`, `diff` and `where` open it with `PRAGMA query_only`.
 
 ## Running and Testing
 
@@ -179,9 +209,10 @@ sizes), 130 on Ctrl-C. Live progress on stderr only when it is a terminal. Only
 |---|---|
 | `support.py` | Tree builder (`make_tree`: files, dirs, `Symlink`, `HardLink`, `Fifo`, `Socket`, `Unreadable`), `run_analysis()` returning a `Result` (claimed groups as relative paths, errors, labels, sizes...: it scans into an in-memory catalog per base directory, with a clock `SETTLED_NS` ahead so that files are never racy, then analyzes what the catalog loads), injection points (`before_stat`, `before_read`, `record_content_reads`: they set the `Hooks` of the analysis), `run_cli()` (always with a scratch `HOME`) and `scan_and_report()`. |
 | `test_regressions.py` | One test per verified defect of `PLAN.md` (A1 … F7), asserting the *correct* behavior; the defects not fixed yet would be marked `xfail(strict=True)` with the defect id (none left since phase 2). |
-| `oracle.py`, `test_oracle.py` | A brute-force oracle (content classes, collapsed positions of 2.3.4, containment of 2.3.5) and Hypothesis properties against it (all hold but containment, phase 4: `xfail` with an explicit `@example`); the analysis loaded from a catalog equals the analysis of the scan in memory. |
+| `oracle.py`, `test_oracle.py` | A brute-force oracle (content classes, collapsed positions of 2.3.4, containment of 2.3.5, contents shared by two directories) and Hypothesis properties against it (claims, completeness, collapsing, containment, redundant directories, similarity, differences: all hold); the analysis loaded from a catalog equals the analysis of the scan in memory. |
 | `test_golden.py`, `golden/` | Golden text reports of `tests/data/test1` … `test6` (paths relative to `tests/data`). |
 | `test_scale.py` | Synthetic scale tests under time limits (marker `scale`); `test_analysis_at_scale` takes `PYDFM_SCALE_FILES` files (10⁵ by default; 10⁷: about 90 s and 5 GiB). |
+| `test_compare.py` | Similar directories (threshold, exclusions, climbing, pairs shown once) and the differences between two directories (each kind of change), with their reports. |
 | `test_contents.py` | The funnel (`small_blocks` fixture: heads and tails of 4 bytes), the modes, the externals, unplugged volumes, the migration of version 1, reader processes (`processes` fixture), devices on a fake sysfs. |
 | `test_catalog.py` | The catalog with the real clock or `settled()`: digests reused or not (racy rule, A9, moved files by key type), interrupted and crashed scans resuming, snapshots replaced or spliced, moves between scans, volumes mounted elsewhere or unplugged, excludes, `locate()`, versions. |
 | `test_scan.py`, `test_analysis.py`, `test_config.py`, `test_cli.py` | The scan and the reads (I5, mounts, roots, excludes), the analysis and its reports, the configuration file, the command line. |
@@ -223,4 +254,9 @@ Details in `PLAN.md` (the defects left, and the residual limits in the status of
 - **Unverified candidates** only among never-hashed files (a preview, a volume not mounted
   when compared): a hashed file of the same size is not shown with them (`where` counts
   them).
-- **No similar directories nor containment** yet (phase 4), no actions (phase 6).
+- **Similar directories are found from candidates**: two directories whose files are spread
+  so that no pair of their subdirectories shares most of its first-level entries are missed;
+  entries held by more than 64 directories give no candidate.
+- **Redundant directories are judged one at a time**: deleting several of them can lose data
+  (see their witnesses); a copy in the Trash, a cache or a snapshot counts like any other (A12,
+  phase 6). No actions yet (phase 6).

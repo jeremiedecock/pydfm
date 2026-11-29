@@ -2,14 +2,15 @@
 
 It reads a forest with ``lstat`` (roots are followed, nothing below them) and computes the
 structural truth of PLAN.md, section 2.3: the content class of every entry under the relation
-C (same contents, names ignored, 2.3.1), the collapsed size of each class (2.3.4) and what
-deleting a directory would lose (2.3.5). It holds every content in memory and compares whole
-trees: only for test trees of a few dozen entries.
+C (same contents, names ignored, 2.3.1), the collapsed size of each class (2.3.4), what
+deleting a directory would lose (2.3.5) and the contents shared by two directories (2.3.6).
+It holds every content in memory and compares whole trees: only for test trees of a few dozen
+entries.
 """
 
 import os
 import stat
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -154,3 +155,44 @@ class Forest:
                     if all(path == node.path or path.startswith(prefix) for path in paths)
                 )
         return lost
+
+    def leaves(self, path: str) -> list[Node]:
+        """The leaf entries at or below ``path`` (see :meth:`lost_contents`)."""
+        return [
+            node
+            for node in self.unique_nodes()
+            if inside(node.path, path) and (node.kind in LEAF_KINDS or not node.children)
+        ]
+
+    def has_copy_outside(self, node: Node, path: str) -> bool:
+        """Whether an entry with the contents of ``node`` exists outside ``path``."""
+        return any(
+            other.key == node.key and not inside(other.path, path) for other in self.unique_nodes()
+        )
+
+    def file_contents(self, path: str) -> Counter[bytes]:
+        """The multiset of the contents of the non-empty regular files below ``path``."""
+        contents: Counter[bytes] = Counter()
+        for node in self.unique_nodes():
+            if (
+                node.kind == "file"
+                and not node.incomplete
+                and node.size
+                and inside(node.path, path)
+            ):
+                content = node.key[1]
+                assert isinstance(content, bytes)
+                contents[content] += 1
+        return contents
+
+    def shared(self, path1: str, path2: str) -> int:
+        """The bytes in common between two directories (multisets of file contents)."""
+        contents1, contents2 = self.file_contents(path1), self.file_contents(path2)
+        return sum(
+            min(count, contents2[content]) * len(content) for content, count in contents1.items()
+        )
+
+
+def inside(path: str, directory: str) -> bool:
+    """Whether ``path`` is ``directory`` or below it."""
+    return path == directory or path.startswith(directory + os.sep)
