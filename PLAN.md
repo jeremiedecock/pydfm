@@ -8,7 +8,7 @@ the development machine and a survey of the state of the art.
 **Contents.** 0. Context and goals · 1. Defects of the current version (A–T) · 2. Improvements
 with the current stack: 2.1 integrity, 2.2 tests and engineering base, 2.3 detection
 algorithm, 2.4 performance (storage types, parallelism, RAM), 2.5 SQLite catalog, 2.6
-incremental rescans, 2.7 CLI, reports and web UI, 2.8 dependencies and Debian, 2.9 benchmarks,
+incremental rescans, 2.7 CLI, reports, TUI and web UI, 2.8 dependencies and Debian, 2.9 benchmarks,
 2.10 roadmap · 3. Prospective: changes of technical stack · 4. Decisions · 5. Next
 batches · Appendix: reproduction campaign.
 
@@ -1083,13 +1083,14 @@ Fixes D1–D7 for good (the old cache is simply removed in phase 1, see 2.10), C
   `lstat` helps: gnulib's `fts` does it for large directories on ext3/ext4 after measuring
   hours for 2·10⁶ entries unsorted).
 
-### 2.7 User Experience: CLI, Reports and Web UI (P2)
+### 2.7 User Experience: CLI, Reports, TUI and Web UI (P2)
 
 Fixes F1–F9, G1 and the output part of C5.
 
 - **CLI with subcommands** over the catalog: `pydfm scan ROOT...`, `pydfm report`,
   `pydfm similar`, `pydfm diff DIR_A DIR_B`, `pydfm where PATH` (every copy of a file or of a
-  directory's contents), `pydfm verify`, later `pydfm plan` / `pydfm apply`, and `pydfm serve`.
+  directory's contents), `pydfm verify`, later `pydfm plan` / `pydfm apply`, `pydfm tui` and
+  `pydfm serve`.
   Options: exclusion globs, minimum size, one-file-system (default), device profile and number
   of jobs (auto-detected, overridable), hash algorithm, paranoid mode. Output formats: text
   (control characters escaped), JSON, CSV, NUL-separated path lists.
@@ -1100,8 +1101,38 @@ Fixes F1–F9, G1 and the output part of C5.
   duplicated subtrees, duplicates inside duplicated subtrees (B1), hard links and aliases,
   empty files and directories (summary only), errors and unanalyzed paths. Live progress
   (files, bytes, rate, ETA per phase) on stderr.
-- **Web UI (`pydfm serve`).** A local FastAPI + uvicorn server and a single-page application
-  (ECharts for the charts):
+- **TUI (`pydfm tui`, phase 5a): the first interactive front-end.** A Textual application
+  (`python3-textual` 2.1.2, packaged in Debian 13: no npm, no build step, no network surface),
+  usable in any terminal, over SSH, and on the host directly against the developer's real
+  catalog. Read-only like `report`: it opens the catalog with `PRAGMA query_only`, loads one
+  `Analysis` (in a worker, with progress), and every view then works on it by entry index
+  (`core.locate()`, `similar()` and `compare()` already do):
+  1. overview: the roots (volume, mounted or not, scan time, mode, partial or not), the totals
+     (bytes scanned, recoverable, freed by the redundant directories), the issues;
+  2. tree browser, in the manner of `ncdu`: the children of a directory with their size, the
+     share of their bytes whose contents exist elsewhere (from `Containment`), the bytes their
+     deletion would free, a mark when they belong to a group, sortable, computed lazily for
+     the directories opened;
+  3. duplicate groups, by the sections of `report` (directories, files, duplicates inside
+     duplicated directories, unverified candidates), filtered by minimum size, kind and path
+     prefix; a group shows its members, their positions and implied copies, and jumps to the
+     tree;
+  4. redundant directories, with their witnesses and their contents found nowhere else;
+  5. "where else is this?" for the selected entry;
+  6. similar directories (threshold and limit set in the UI, computed on demand), and the
+     differences between two directories (a pair, or two directories marked in the tree).
+
+  Every path is shown escaped by `quote()` and as plain text, never as Rich/Textual markup (a
+  name containing `[...]` must not be interpreted: a path shown wrong becomes an integrity
+  risk once actions exist). The views stay thin: their data comes from a UI-neutral
+  *browsing layer* of the library (plain data, paged and sorted queries, no Textual import),
+  which the web UI then serves as JSON (the top-K children plus "other" of the treemap is the
+  tree browser's query). No widget holds every row of a large list (10⁶ groups): queries are
+  paged. No action before phase 6: no deletion, and no list of paths to delete (F4).
+- **Web UI (`pydfm serve`, phase 5b).** Built after the TUI, on its browsing layer (the
+  endpoints return that layer's data as JSON); what it adds is mostly visual: the overview
+  charts and the similarity graph. A local FastAPI + uvicorn server and a single-page
+  application (ECharts for the charts):
   1. volume overview: treemap / sunburst / icicle colored by redundancy (share of bytes that
      exist elsewhere), with level-of-detail (ECharts `visibleMin`, `leafDepth`) and lazy
      drill-down (an endpoint returns the top-K children of a node plus an "other" aggregate:
@@ -1126,9 +1157,10 @@ Fixes F1–F9, G1 and the output part of C5.
   Debian-only (point to confirm in section 4). FastAPI is the stack of this repository's pyscaff
   templates, but those templates generate multi-user, deployable apps (JWT auth, Alembic,
   PostgreSQL); a local single-user tool needs none of that: reuse their conventions, not the
-  templates. NiceGUI and Streamlit are not packaged in Debian 13 (decision 8). A Textual TUI
-  (`python3-textual`, packaged) is a good complement for review over SSH, not the main
-  interface.
+  templates. NiceGUI and Streamlit are not packaged in Debian 13 (decision 8). The Textual TUI
+  (`python3-textual`, packaged) comes first (phase 5a, decision 9 as revised): it needs neither
+  npm nor the security of a local server, works over SSH, and settles the browsing layer that
+  the web UI then serves.
 
 ### 2.8 Dependencies and Debian 13 Packaging (P2)
 
@@ -1257,7 +1289,8 @@ priorities (integrity, then scale, then comfort).
 | **2. Catalog and incremental scans** (done) | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
-| **5. Web UI** | `pydfm serve` (2.7), and possibly the Textual TUI. | | Usable on the developer's largest catalog. |
+| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Steps and open questions after the status of phase 4. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every interaction answered in under 0.1 s once the analysis is loaded. |
+| **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer. | A12 | The verifier proves the "never the last copy" invariant on every plan. |
 | **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
 
@@ -1634,6 +1667,58 @@ the containment property of the oracle holds (no `xfail` left).
   - The containment, the class index and the measures are Python loops (about 0.5 µs per
     entry); `where` does not report the contents of a directory found nowhere else yet.
 
+**Phase 5a: the TUI (not started; to be specified first).** What it shows is in 2.7; how it is
+built, in steps that each fit one session and end with all checks passing (`just lint`,
+`just mypy`, `just test`, `just deb`), this plan updated:
+
+- *Prerequisite (the developer, on the host: no root in the container):* add `python3-textual`
+  to both devcontainer images (`apps/pydfm/.devcontainer/Containerfile` and the meta repo's
+  `.devcontainer/Containerfile`, which already announce it for phase 5) and rebuild them.
+  Textual's `App.run_test()` and its `Pilot` drive the app headless; a plain test can run
+  them with `asyncio.run()`, so `python3-pytest-asyncio` (0.25.1) is needed only if the
+  specification prefers it. `pytest-textual-snapshot` is not packaged in Debian 13.
+- *5a.0 Specification (a session of its own, no code):* settle the open questions below and
+  write the specification here, in place of this paragraph: screens and navigation between
+  them, key bindings, the queries of the browsing layer with their signatures, the CLI
+  options, the tests. Textual 2.1.2 is frozen for the whole Debian 13 cycle and older than the
+  online documentation: check its API in the installed sources
+  (`/usr/lib/python3/dist-packages/textual/`).
+- *5a.1 Browsing layer* (a new module of the library, without any UI dependency): the
+  per-directory figures computed once over the whole tree (arrays, as `Containment`); the
+  children of a directory (sorted by size, bytes elsewhere, bytes freed or name; paged; with an
+  "other" aggregate), the groups of a section (filtered, paged), the members of a group, the
+  redundant directories, the entry of a path, on top of the existing `core.locate()`,
+  `similar()` and `compare()`. Tests: properties against the oracle where it applies (the
+  children's figures add up to their parent's, a page sequence lists every child once), and the
+  time of each query and the memory added at 10⁷ entries (`test_scale.py`).
+- *5a.2 Skeleton:* `pydfm tui [--catalog PATH] [--config PATH] [--min-size SIZE] [PATH...]`
+  (the selection of `report`); Textual imported only by this subcommand (the library and the
+  other subcommands keep working without it; when it is missing, a clear message and status
+  2); the analysis loaded in a worker with progress, the overview, quitting (Ctrl-C included).
+- *5a.3 Tree browser and "where else is this?".*
+- *5a.4 Duplicate groups and redundant directories,* and the jumps between views.
+- *5a.5 Similar directories and differences.*
+- *5a.6 Finish:* Debian packaging (`python3-textual` as a `Recommends:`, or a separate binary
+  package, decision 11; the TUI tests run during the build), man page, README and
+  `CLAUDE.md`; measurements of the exit criterion on the 10⁷-file synthetic tree, then on the
+  developer's largest catalog (on the host).
+
+*Open questions for 5a.0 (proposed answers in parentheses):*
+- Load time: the analysis of a large catalog takes about a minute (54 s and 4.6 GiB at 10⁷
+  synthetic entries, plus 9.6 s for the reports). Acceptable behind a progress bar, or should
+  the analysis results be cached (in the catalog or a derived file, invalidated by any scan)?
+  A cache is a new integrity surface, stale results (no cache in 5a: measure first).
+- Writing from the TUI: launching a rescan of a root (with progress, and the checkpoints of
+  `scan` on Ctrl-C), or `forget`. They write only the catalog, but the analysis must then be
+  reloaded (not in 5a: the TUI stays `query_only`, scans stay in the CLI; a later step if the
+  use calls for it).
+- Selection: the paths given on the command line only, or changing it from the UI (with a
+  reload).
+- Interactions outside pydfm, harmless for the data and useful for review: copying a path
+  (OSC 52), opening a directory in the file manager (`xdg-open`) (both, as explicit keys).
+- Display: binary units as in the reports, redundancy shown by figures and not only by
+  colors, a minimum terminal size (80 × 24).
+
 ## 3. Prospective: Changes of Technical Stack
 
 Reference point: the *corrected* Python version of section 2 (I/O funnel, device-aware
@@ -1753,7 +1838,9 @@ per-file overhead of the interpreter becomes visible.
    Python library.** Adopted: a `pydfm` library (scan, catalog, analysis, plans, without any UI
    dependency) with a documented API returning plain data, and thin front-ends on top (CLI,
    TUI, web server). Yes, it eases a partial move to Rust: the engine can be replaced behind
-   the same API and the same catalog schema (3.3).
+   the same API and the same catalog schema (3.3). **Revised on 2026-11-29:** the TUI is no
+   longer optional: a fully functional read-only TUI comes first (phase 5a), then the web UI
+   (phase 5b), both on the same browsing layer of the library.
 10. **Python 3.13**, Debian 13's interpreter (`requires-python >= 3.13`). The first answer was
     3.14; revised with decision 8. What 3.14 would have brought is mostly the officially
     supported free-threaded build (threads running Python code in parallel), worth a few
@@ -1779,9 +1866,10 @@ per-file overhead of the interpreter becomes visible.
     hash for identity; byte-by-byte comparison before any action whatever the algorithm. To
     check in batch 2: SHA-256 at the cold NVMe ceiling (deduced from MD5, not measured).
 
-**Still open:** the web UI (phase 5) is to be written in Svelte (decision 9), whose build tools
+**Still open:** the web UI (phase 5b) is to be written in Svelte (decision 9), whose build tools
 come from npm, not Debian: building the static files at development time and shipping only
-the result in the `.deb` keeps the runtime Debian-only; to be confirmed when phase 5 starts.
+the result in the `.deb` keeps the runtime Debian-only; to be confirmed when phase 5b starts.
+The TUI (phase 5a) has its own open questions, listed after the status of phase 4 in 2.10.
 
 ## 5. Proposed Next Batches
 
@@ -1798,7 +1886,8 @@ the result in the `.deb` keeps the runtime Debian-only; to be confirmed when pha
 3. **Batch 3 onwards:** the phases of the roadmap (2.10), one phase per batch, each starting by
    its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2), phases 1, 2 and 3 on
    2026-11-29, phase 4 on 2026-11-29 (status in 2.10; phase 3 still needs its measurements on
-   the real disks).
+   the real disks). Next: phase 5a (the TUI), starting with its specification (step 5a.0) in
+   a session of its own, then one session per step (2.10, after the status of phase 4).
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 
