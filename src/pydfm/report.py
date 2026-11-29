@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydfm import __version__
 from pydfm.core import Analysis, Group, Location
-from pydfm.scan import Issue, Kind, Root, Tree
+from pydfm.scan import Issue, Kind, Root, Tree, files_to_hash
 
 if TYPE_CHECKING:
     from pydfm.catalog import ScanResult
@@ -36,18 +36,24 @@ _ESCAPES = {"\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 _SECTIONS: list[tuple[str, str, Callable[[Group], bool]]] = [
     (
         "DUPLICATED DIRECTORIES",
-        "OF DUPLICATED DIRECTORIES",
-        lambda group: group.kind == "directory" and not group.inside_duplicate,
+        "OF DUPLICATED DIRECTORIES, UP TO {} RECOVERABLE",
+        lambda group: group.verified and group.kind == "directory" and not group.inside_duplicate,
     ),
     (
         "DUPLICATED FILES",
-        "OF DUPLICATED FILES",
-        lambda group: group.kind == "file" and not group.inside_duplicate,
+        "OF DUPLICATED FILES, UP TO {} RECOVERABLE",
+        lambda group: group.verified and group.kind == "file" and not group.inside_duplicate,
     ),
     (
         "",
-        "OF DUPLICATES INSIDE DUPLICATED DIRECTORIES",
-        lambda group: group.inside_duplicate,
+        "OF DUPLICATES INSIDE DUPLICATED DIRECTORIES, UP TO {} RECOVERABLE",
+        lambda group: group.verified and group.inside_duplicate,
+    ),
+    (
+        "",
+        "OF CANDIDATES, NOT VERIFIED (SAME SIZES AND NAMES, NEVER HASHED: SEE THE ERRORS), UP"
+        " TO {} RECOVERABLE IF THEY ARE COPIES",
+        lambda group: not group.verified,
     ),
 ]
 
@@ -116,23 +122,31 @@ def _time(ns: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ns / 1e9))
 
 
+_MODE_NOTES = {"preview": "preview: contents not read", "inventory": "inventory"}
+
+
 def _root_lines(roots: Sequence[Root]) -> list[str]:
     lines = ["Roots:"]
     for root in roots:
         line = f"  {quote(root.real_path)}"
+        notes = []
         if root.status == "same-directory":
             line += f": the same directory as {quote(root.other or '')}, scanned once"
         elif root.status == "inside":
             line += f": inside {quote(root.other or '')}, scanned once"
         elif root.status == "error":
             line += ": not scanned (see the errors)"
-        elif root.scanned_ns is not None:
-            line += f" (scanned {_time(root.scanned_ns)}"
+        else:
+            if root.scanned_ns is not None:
+                notes.append(f"scanned {_time(root.scanned_ns)}")
             if root.updated_ns is not None:
-                line += f", partly rescanned {_time(root.updated_ns)}"
+                notes.append(f"partly rescanned {_time(root.updated_ns)}")
+            if root.mode in _MODE_NOTES:
+                notes.append(_MODE_NOTES[root.mode])
             if root.mounted is False:
-                line += f", {_NOT_MOUNTED}"
-            line += ")"
+                notes.append(_NOT_MOUNTED)
+        if notes:
+            line += f" ({', '.join(notes)})"
         lines.append(line)
     return lines
 
@@ -163,6 +177,12 @@ def _roots_lines(analysis: Analysis) -> list[str]:
     )
     read = f"{_count(stats.read_files, 'file')} ({format_size(stats.read_bytes)})"
     lines.append(f"Read and hashed with {_hash_title(analysis.hash_name)}: {read}.")
+    if stats.unique_files:
+        unique = f"{_count(stats.unique_files, 'file')} ({format_size(stats.unique_bytes)})"
+        lines.append(f"Unique by their size (or their head and tail), not hashed: {unique}.")
+    if stats.unverified_files:
+        files = f"{_count(stats.unverified_files, 'file')} ({format_size(stats.unverified_bytes)})"
+        lines.append(f"Never hashed, of a size that other files have (unverified): {files}.")
     if analysis.min_size:
         lines.append(f"Groups of less than {format_size(analysis.min_size)} per copy not shown.")
     return lines
@@ -178,8 +198,8 @@ def format_text(analysis: Analysis) -> str:
                 lines += ["", f"*** NO {empty_title} ***"]
             continue
         recoverable = format_size(sum(group.recoverable for group in groups))
-        header = f"*** {_count(len(groups), 'GROUP', 'GROUPS')} {title}"
-        lines += ["", f"{header}, UP TO {recoverable} RECOVERABLE ***"]
+        header = f"*** {_count(len(groups), 'GROUP', 'GROUPS')} {title.format(recoverable)}"
+        lines += ["", f"{header} ***"]
         for group in groups:
             lines += ["", *_group_lines(group)]
     lines += _hard_links_lines(analysis)
@@ -253,14 +273,39 @@ def format_scan(result: "ScanResult") -> str:
         f"Read and hashed with {_hash_title(tree.hash_name)}: {read}; unchanged since a "
         f"previous scan, not read again: {reused} ({format_size(result.reused_bytes)})."
     )
+    if tree.partial_files:
+        partial = f"{_count(tree.partial_files, 'file')} ({format_size(tree.partial_bytes)})"
+        lines.append(f"Heads and tails read, to compare files of the same size: {partial}.")
+    for reason, (count, size) in _not_read(tree).items():
+        lines.append(f"Not read, {reason}: {_count(count, 'file')} ({format_size(size)}).")
+    if result.other_files:
+        others = _count(result.other_files, "file")
+        lines.append(f"Read in other snapshots of the catalog, to compare them: {others}.")
     lines += _issues_lines(tree.issues, "SCAN")
     return "\n".join(lines) + "\n"
+
+
+def _not_read(tree: Tree) -> dict[str, tuple[int, int]]:
+    """The files of a scan that have no digest at all, by reason."""
+    preview = bytearray(len(tree))
+    for root in tree.roots:
+        if root.node is not None and root.mode == "preview":
+            preview[root.node : tree.end[root.node]] = b"\1" * (tree.end[root.node] - root.node)
+    counts: dict[str, tuple[int, int]] = {}
+    for index in files_to_hash(tree):
+        if index not in tree.digest and index not in tree.partial:
+            reason = "preview" if preview[index] else "no other file of the same size"
+            files, size = counts.get(reason, (0, 0))
+            counts[reason] = (files + 1, size + tree.size[index])
+    return dict(sorted(counts.items()))
 
 
 _LOCATION_STATES = {
     "incomplete": "contents not fully known (see the errors of pydfm report): no copy can be "
     "claimed",
     "empty": "only empty files and directories: never compared",
+    "unverified": "some files never hashed (see the errors of pydfm report): only candidates with "
+    "the same sizes and names",
     "not-compared": "symbolic links and special files are only compared within their directory",
 }
 
@@ -286,6 +331,12 @@ def format_locations(locations: Sequence[Location]) -> str:
             notes += ["names differ"] if copy.names_differ else []
             notes += [_NOT_MOUNTED] if not copy.mounted else []
             lines.append(f"  {quote(copy.path)}" + (f" ({', '.join(notes)})" if notes else ""))
+        if location.unverified:
+            files = _count(location.unverified, "file")
+            lines.append(
+                f"  + {files} elsewhere of the same size, never hashed (see the errors of pydfm "
+                "report): more copies are possible"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -302,6 +353,7 @@ def locations_to_json(locations: Sequence[Location]) -> dict[str, Any]:
                 "size": location.size,
                 "files": location.files,
                 "found": location.found,
+                "unverified": location.unverified,
                 "copies": [
                     {
                         "path": copy.path,
@@ -336,6 +388,7 @@ def to_json(analysis: Analysis) -> dict[str, Any]:
                 "scanned_ns": root.scanned_ns,
                 "updated_ns": root.updated_ns,
                 "mounted": root.mounted,
+                "mode": root.mode,
             }
             for root in analysis.roots
         ],
@@ -349,6 +402,10 @@ def to_json(analysis: Analysis) -> dict[str, Any]:
             "read_bytes": stats.read_bytes,
             "empty_files": stats.empty_files,
             "empty_directories": stats.empty_directories,
+            "unique_files": stats.unique_files,
+            "unique_bytes": stats.unique_bytes,
+            "unverified_files": stats.unverified_files,
+            "unverified_bytes": stats.unverified_bytes,
         },
         "groups": [
             {
@@ -360,6 +417,7 @@ def to_json(analysis: Analysis) -> dict[str, Any]:
                 "recoverable": group.recoverable,
                 "names_differ": group.names_differ,
                 "inside_duplicate": group.inside_duplicate,
+                "verified": group.verified,
                 "members": [
                     {"path": member.path, "same_data": list(member.same_data)}
                     for member in group.members

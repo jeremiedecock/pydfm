@@ -3,7 +3,8 @@
 
 """The ``pydfm`` command: scan directory trees into a catalog, then find their duplicates.
 
-Subcommands: ``scan`` (walk trees into the catalog, reading only the new and changed files),
+Subcommands: ``scan`` (walk trees into the catalog, reading only the new and changed files
+that may have a copy),
 ``report`` (the duplicates among what the catalog knows), ``where`` (every copy of some
 files or directories) and ``forget`` (remove roots from the catalog).
 """
@@ -31,6 +32,8 @@ from typing import Any, TextIO
 from pydfm import __version__
 from pydfm.catalog import Catalog, CatalogError
 from pydfm.config import Config, ConfigError, load_config, parse_size
+from pydfm.contents import MODES
+from pydfm.devices import ReadPolicy
 from pydfm.report import (
     format_locations,
     format_scan,
@@ -81,8 +84,9 @@ class _ProgressLine:
         if progress.phase == "scan":
             text = f"Scanning: {progress.entries:,} entries"
         else:
+            step = "small files, heads and tails" if progress.step == 1 else "candidates in full"
             text = (
-                f"Reading: {progress.files_done:,}/{progress.files_total:,} files, "
+                f"Reading ({step}): {progress.files_done:,}/{progress.files_total:,} files, "
                 f"{format_size(progress.bytes_done)}/{format_size(progress.bytes_total)}"
             )
             elapsed = now - self.phase_start
@@ -100,6 +104,16 @@ class _ProgressLine:
         if self.shown:
             self.stream.write("\r\x1b[K")
             self.stream.flush()
+
+
+def _positive(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from error
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1: {text}")
+    return value
 
 
 def _size(text: str) -> int:
@@ -136,8 +150,9 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="scan directory trees into the catalog",
         description="Scan directory trees into the catalog: only the files that are new or "
-        "changed since a previous scan are read. An interrupted scan resumes when run again. "
-        "The trees are only read.",
+        "changed since a previous scan, and that may have a copy (another file has the same "
+        "size), are read; by their head and tail first when large. An interrupted scan resumes "
+        "when run again. The trees are only read.",
         epilog=EPILOG,
     )
     scan.add_argument(
@@ -155,7 +170,24 @@ def build_parser() -> argparse.ArgumentParser:
         "matches PATTERN (shell wildcards); their directories are never duplicates (repeatable)",
     )
     scan.add_argument(
-        "--rehash", action="store_true", help="read every file again (ignore the digests known)"
+        "--mode",
+        choices=MODES,
+        help="what to read: nothing (preview: duplicates only suspected, by size and name), "
+        "the files that may have a copy (analysis), or every file (inventory, for a disk to "
+        "compare later once unplugged); default: inventory for the roots of the inventory "
+        "directories of the configuration and on removable disks, analysis otherwise",
+    )
+    scan.add_argument(
+        "--rehash", action="store_true", help="read again what is needed (ignore the digests known)"
+    )
+    scan.add_argument(
+        "--device-type",
+        choices=("hdd", "ssd", "nvme"),
+        help="the kind of disk holding the roots, when not detected (e.g. behind a USB "
+        "bridge): one reader in disk order for hdd, several for ssd and nvme",
+    )
+    scan.add_argument(
+        "--readers", type=_positive, metavar="N", help="files read at the same time on each disk"
     )
     scan.add_argument("roots", nargs="+", metavar="ROOT", help="a directory to scan")
     scan.set_defaults(run=_scan)
@@ -227,6 +259,9 @@ def _scan(args: argparse.Namespace, config: Config) -> int:
                 cross_mounts=cross_mounts,
                 exclude=[*config.exclude, *args.exclude],
                 rehash=args.rehash,
+                mode=args.mode or config.mode,
+                inventory=config.inventory,
+                policy=ReadPolicy(device_type=args.device_type, readers=args.readers),
                 hooks=Hooks(progress=progress),
             )
         finally:
@@ -257,9 +292,14 @@ def _where(args: argparse.Namespace, config: Config) -> int:
         _write_json(locations_to_json(locations))
     else:
         _write(format_locations(locations))
-    if any(location.state == "incomplete" for location in locations):
+    if any(location.found for location in locations):
+        return EXIT_DUPLICATES
+    if any(
+        location.state in ("incomplete", "unverified") or location.unverified
+        for location in locations
+    ):
         return EXIT_PARTIAL
-    return EXIT_DUPLICATES if any(location.found for location in locations) else EXIT_NOTHING
+    return EXIT_NOTHING
 
 
 def _forget(args: argparse.Namespace, config: Config) -> int:

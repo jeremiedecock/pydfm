@@ -20,7 +20,11 @@ directory level, hence no new collision risk):
   (same size and SHA-256 digest), two symbolic links with the same target, two special files
   of the same type, and two directories whose entries match one to one with equal kinds and
   classes, recursively, names ignored. Every kind has its own keys, so that an empty
-  directory never equals an empty file, nor a directory a file holding a digest;
+  directory never equals an empty file, nor a directory a file holding a digest. A file
+  without a digest (the I/O funnel, :mod:`pydfm.contents`) is unique when no other file has
+  its size, or its size and partial digest (head and tail); otherwise it is *unverified*:
+  its class is that of the files of the same size (and partial digest) *and name*, a
+  candidate that is never claimed a duplicate, and so is every directory holding one;
 - the *layout* class (relation N): the same with the names of the entries;
 - the *physical* class: the same with the inodes of the non-empty files, so that hard-linked
   copies (``cp -al``) are the same data, not duplicates.
@@ -50,14 +54,18 @@ __all__ = [
     "locate",
 ]
 
+import bisect
 import dataclasses
 import os
+import struct
 from array import array
 from collections import defaultdict
 from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
 
-from pydfm.scan import NO_HOOKS, Hooks, Issue, Kind, Root, Status, Tree, read_contents, scan
+from pydfm.contents import read_contents
+from pydfm.devices import DEFAULT_POLICY, ReadPolicy
+from pydfm.scan import NO_HOOKS, Hooks, Issue, Kind, Root, Status, Tree, files_to_hash, scan
 
 
 @dataclass(frozen=True)
@@ -71,7 +79,7 @@ class Member:
 
 
 @dataclass(frozen=True)
-class Group:
+class Group:  # pylint: disable=too-many-instance-attributes
     """A group of duplicated files or directories (same contents)."""
 
     kind: str
@@ -89,6 +97,9 @@ class Group:
     recursively, for directories; their own names for files."""
     inside_duplicate: bool
     """Whether every member is inside a duplicated directory (internal duplicates, B1)."""
+    verified: bool = True
+    """``False`` for candidates: some files were never hashed (preview, or a volume not
+    mounted when compared), the members only have the same sizes and names."""
 
     @property
     def recoverable(self) -> int:
@@ -118,11 +129,20 @@ class Stats:  # pylint: disable=too-many-instance-attributes
     bytes: int
     """Bytes of the regular files (hard links counted once per path)."""
     read_files: int
+    """Files (inodes) whose content was hashed in full."""
     read_bytes: int
     empty_files: int
     """Empty files outside the empty directories."""
     empty_directories: int
     """Top-most directories holding only empty items (or nothing)."""
+    unique_files: int = 0
+    """Files (inodes) not hashed in full, as no other file has their size, or their size and
+    partial digest: unique without being read (or only their head and tail)."""
+    unique_bytes: int = 0
+    unverified_files: int = 0
+    """Files (inodes) never hashed although other files have the same size (and partial
+    digest): their duplicates are only candidates (:attr:`Group.verified`)."""
+    unverified_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -132,8 +152,8 @@ class Analysis:  # pylint: disable=too-many-instance-attributes
     roots: tuple[Root, ...]
     stats: Stats
     groups: tuple[Group, ...]
-    """The duplicated directories, the duplicated files, then the duplicates inside
-    duplicated directories, each by decreasing recoverable bytes."""
+    """The duplicated directories, the duplicated files, the duplicates inside duplicated
+    directories, then the unverified candidates, each by decreasing recoverable bytes."""
     hard_links: tuple[HardLinks, ...]
     issues: tuple[Issue, ...]
     hash_name: str
@@ -166,20 +186,25 @@ class Analysis:  # pylint: disable=too-many-instance-attributes
 
     @property
     def found(self) -> bool:
-        """Whether duplicates were found."""
-        return bool(self.groups)
+        """Whether duplicates were found (verified ones)."""
+        return any(group.verified for group in self.groups)
 
 
-def analyze(
-    roots: Sequence[str | os.PathLike[str]], *, cross_mounts: bool = False, hooks: Hooks = NO_HOOKS
+def analyze(  # pylint: disable=too-many-arguments
+    roots: Sequence[str | os.PathLike[str]],
+    *,
+    cross_mounts: bool = False,
+    mode: str = "analysis",
+    policy: ReadPolicy = DEFAULT_POLICY,
+    hooks: Hooks = NO_HOOKS,
 ) -> Analysis:
     """Find the duplicated files and directories of the trees rooted at ``roots``.
 
-    The trees are only read. Mount points below the roots are entered only if
-    ``cross_mounts`` is true.
+    The trees are only read: what the classes need (``mode``: see :mod:`pydfm.contents`).
+    Mount points below the roots are entered only if ``cross_mounts`` is true.
     """
     tree = scan(roots, cross_mounts=cross_mounts, hooks=hooks)
-    read_contents(tree, hooks)
+    read_contents(tree, mode=mode, policy=policy, hooks=hooks)
     return analyze_tree(tree)
 
 
@@ -188,27 +213,56 @@ def analyze_tree(tree: Tree) -> Analysis:
     classes = Classes(tree)
     finder = _GroupFinder(tree, classes)
     groups = finder.groups()
+    hashed = [index for index in tree.digest if tree.kind[index] == Kind.FILE]
+    unique = [
+        index
+        for index in files_to_hash(tree)
+        if index not in tree.digest and index not in classes.unresolved
+    ]
     stats = Stats(
         directories=tree.kind.count(Kind.DIRECTORY),
         files=tree.kind.count(Kind.FILE),
         symlinks=tree.kind.count(Kind.SYMLINK),
         special_files=tree.kind.count(Kind.SPECIAL),
         bytes=sum(tree.size),
-        read_files=tree.read_files,
-        read_bytes=tree.read_bytes,
+        read_files=len(hashed),
+        read_bytes=sum(tree.size[index] for index in hashed),
         empty_files=classes.top_empty.count(Kind.FILE),
         empty_directories=classes.top_empty.count(Kind.DIRECTORY),
+        unique_files=len(unique),
+        unique_bytes=sum(tree.size[index] for index in unique),
+        unverified_files=len(classes.unresolved),
+        unverified_bytes=sum(tree.size[index] for index in classes.unresolved),
     )
     return Analysis(
         roots=tuple(tree.roots),
         stats=stats,
         groups=tuple(groups),
         hard_links=tuple(finder.hard_links()),
-        issues=tuple(tree.issues),
+        issues=(*tree.issues, *_unverified_issues(tree, classes)),
         hash_name=tree.hash_name,
         tree=tree,
         classes=classes,
     )
+
+
+def _unverified_issues(tree: Tree, classes: "Classes") -> list[Issue]:
+    """One issue per root holding unverified files."""
+    tops = [index for index in range(len(tree)) if tree.parent[index] < 0]
+    counts: dict[int, int] = defaultdict(int)
+    for index in classes.unresolved:  # The roots are disjoint ranges of entries.
+        counts[tops[bisect.bisect_right(tops, index) - 1]] += 1
+    issues = []
+    for top, count in sorted(counts.items()):
+        files = "1 file" if count == 1 else f"{count:,} files"
+        detail = (
+            f"{files} never hashed although other files have the same size (a preview, or a "
+            "volume not mounted when compared): their copies, and the uniqueness of the files "
+            "of their sizes, are not established (scan again in analysis mode with every "
+            "volume mounted)"
+        )
+        issues.append(Issue(tree.path(top), "not-hashed", detail))
+    return issues
 
 
 def _zeros(typecode: str, length: int) -> "array[int]":
@@ -230,6 +284,10 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
         self.incomplete = bytearray(length)
         self.top_empty = bytearray(length)
         """The kind of the top-most empty entries, 0 elsewhere."""
+        self.unverified = bytearray(length)
+        """Unverified files, and the directories holding one (their classes are candidates)."""
+        self.unresolved = _unresolved(tree)
+        """The files (first links) without a digest that may have a copy."""
         self._table: dict[Hashable, int] = {}
         for index in range(length - 1, -1, -1):  # Children before their parent.
             self._classify(tree, index)
@@ -237,6 +295,12 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
             parent = tree.parent[index]
             if self.empty[index] and (parent < 0 or not self.empty[parent]):
                 self.top_empty[index] = tree.kind[index]
+        self.count = len(self._table)
+        """The number of classes (they are numbered from 0)."""
+        del self._table
+
+    # The keys are bytes (or tuples of references to the names of the tree): no Python object
+    # per child. Each kind has its own first byte, so that keys of different kinds never meet.
 
     def _intern(self, key: Hashable) -> int:
         """The class of ``key``: equal keys, equal classes."""
@@ -256,36 +320,50 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
             size = tree.size[index]
             self.files[index] = 1
             self.bytes[index] = size
+            first = tree.first_link[index]
             if size == 0:
                 self.empty[index] = 1
-                self._set(index, self._intern(("file", 0)))
-            elif (digest := tree.digest.get(tree.first_link[index])) is None:
-                self._set_incomplete(index)  # Not read.
-            else:
-                self._set(index, self._intern(("file", size, digest)))
-                self.physical[index] = -1 - tree.first_link[index]  # Negative: one per inode.
+                self._set(index, self._intern(b"f"))
+                return
+            if (digest := tree.digest.get(first)) is not None:
+                self._set(index, self._intern(b"f" + size.to_bytes(8) + digest))
+            elif first in self.unresolved:
+                self.unverified[index] = 1
+                partial = tree.partial.get(first)
+                known = b"\0" if partial is None else b"\1" + partial
+                key = b"u" + size.to_bytes(8) + known + os.fsencode(tree.name[index])
+                self._set(index, self._intern(key))
+            else:  # Unique by its size, or by its size and partial digest.
+                self._set(index, self._intern(b"i" + first.to_bytes(8)))
+            self.physical[index] = -1 - first  # Negative: one per inode.
         elif kind == Kind.SYMLINK:
-            self._set(index, self._intern(("symlink", tree.target[index])))
+            self._set(index, self._intern(b"l" + tree.target[index]))
         else:
-            self._set(index, self._intern(("special", *tree.special[index])))
+            self._set(index, self._intern(b"s" + struct.pack(">IQ", *tree.special[index])))
 
     def _classify_directory(self, tree: Tree, index: int) -> None:
         children = list(tree.children(index))
         if any(self.incomplete[child] for child in children):
             self._set_incomplete(index)
             return
+        content, layout, physical = self.content, self.layout, self.physical
         self.content[index] = self._intern(
-            ("dir", tuple(sorted(self.content[child] for child in children)))
+            b"d" + array("q", sorted(content[child] for child in children)).tobytes()
         )
+        children.sort(key=tree.name.__getitem__)  # The names of a directory are distinct.
         self.layout[index] = self._intern(
-            ("layout", tuple(sorted((tree.name[child], self.layout[child]) for child in children)))
+            (
+                tuple(tree.name[child] for child in children),
+                array("q", [layout[child] for child in children]).tobytes(),
+            )
         )
         self.physical[index] = self._intern(
-            ("physical", tuple(sorted(self.physical[child] for child in children)))
+            b"p" + array("q", sorted(physical[child] for child in children)).tobytes()
         )
         self.bytes[index] = sum(self.bytes[child] for child in children)
         self.files[index] = sum(self.files[child] for child in children)
         self.empty[index] = all(self.empty[child] for child in children)
+        self.unverified[index] = any(self.unverified[child] for child in children)
 
     def _set(self, index: int, class_id: int) -> None:
         self.content[index] = self.layout[index] = self.physical[index] = class_id
@@ -295,6 +373,32 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
         self._set(index, self._unique())
 
 
+def _unresolved(tree: Tree) -> set[int]:
+    """The files (first links) without a digest whose uniqueness is not established: another
+    file has the same size, and their partial digests do not tell them apart (one of them is
+    missing, or they are equal)."""
+    files = files_to_hash(tree)
+    sizes = {tree.size[index] for index in files if index not in tree.digest}
+    by_size: dict[int, list[int]] = defaultdict(list)
+    for index in files:
+        if tree.size[index] in sizes:
+            by_size[tree.size[index]].append(index)
+    unresolved = set()
+    for members in by_size.values():
+        if len(members) < 2:
+            continue
+        partials: dict[bytes | None, int] = defaultdict(int)
+        for index in members:
+            partials[tree.partial.get(index)] += 1
+        for index in members:
+            partial = tree.partial.get(index)
+            if index not in tree.digest and (
+                partial is None or partials[partial] > 1 or partials[None] > 0
+            ):
+                unresolved.add(index)
+    return unresolved
+
+
 class _GroupFinder:
     """The groups of duplicates and of hard links of a classified tree."""
 
@@ -302,22 +406,37 @@ class _GroupFinder:
         self.tree = tree
         self.classes = classes
         self.members: dict[int, list[int]] = defaultdict(list)
-        """The distinct copies (one entry per physical class) of every content class."""
+        """The distinct copies (one entry per physical class) of the content classes that
+        have several."""
         self.same_data: dict[int, list[int]] = defaultdict(list)
         """The other entries of the same physical class, by first entry."""
-        first_of: dict[int, int] = {}
+        # Arrays rather than dictionaries (memory): the first entry of every physical class
+        # (by inode for the files, by class for the directories), the copies of every class.
+        first_of_inode = array("q", [-1]) * len(tree)
+        first_of_class = array("q", [-1]) * classes.count
+        copies = array("q", [0]) * classes.count
+        distinct = bytearray(len(tree))
         for index in range(len(tree)):
             if classes.incomplete[index] or classes.empty[index]:
                 continue
             kind = tree.kind[index]
             if kind == Kind.FILE or (kind == Kind.DIRECTORY and classes.bytes[index] > 0):
-                first = first_of.setdefault(classes.physical[index], index)
-                if first != index:
-                    self.same_data[first].append(index)
+                physical = classes.physical[index]
+                firsts, key = (
+                    (first_of_inode, -1 - physical) if physical < 0 else (first_of_class, physical)
+                )
+                if firsts[key] >= 0:
+                    self.same_data[firsts[key]].append(index)
                     continue
+                firsts[key] = index
             elif kind != Kind.DIRECTORY:
                 continue  # Symbolic links and special files only matter in their directory.
-            self.members[classes.content[index]].append(index)
+            distinct[index] = 1
+            copies[classes.content[index]] += 1
+        del first_of_inode, first_of_class
+        for index in range(len(tree)):
+            if distinct[index] and copies[classes.content[index]] > 1:
+                self.members[classes.content[index]].append(index)
 
     def positions(self, members: list[int]) -> list[int]:
         """One member per distinct position (PLAN.md 2.3.4).
@@ -348,7 +467,7 @@ class _GroupFinder:
         duplicated_dirs = {
             class_id
             for class_id, members in shown.items()
-            if tree.kind[members[0]] == Kind.DIRECTORY
+            if tree.kind[members[0]] == Kind.DIRECTORY and not classes.unverified[members[0]]
         }
         # Whether a proper ancestor of the entry is a duplicated directory, and the names
         # (files) or layouts (directories) of the entries of each class shown.
@@ -368,7 +487,7 @@ class _GroupFinder:
             group = self._group(
                 positions, len(self.members[class_id]), len(names[class_id]) > 1, inside
             )
-            section = (group.inside_duplicate, group.kind != "directory")
+            section = (not group.verified, group.inside_duplicate, group.kind != "directory")
             found.append(((*section, -group.recoverable, positions[0]), group))
         found.sort(key=lambda item: item[0])
         return [group for _, group in found]
@@ -388,6 +507,7 @@ class _GroupFinder:
             implied_copies=copies - len(positions),
             names_differ=names_differ,
             inside_duplicate=all(inside[member] for member in positions),
+            verified=not self.classes.unverified[first],
         )
 
     def hard_links(self) -> list[HardLinks]:
@@ -440,17 +560,23 @@ class Location:
     """``directory``, ``file``, ``symlink``, ``special`` or ``unknown``."""
     state: str
     """``ok`` (contents known), ``incomplete`` (not fully known: no copy can be claimed),
-    ``empty`` (only empty files and directories: never compared) or ``not-compared``
-    (symbolic links and special files only count within their directories)."""
+    ``unverified`` (some files never hashed: the copies are candidates with the same sizes
+    and names), ``empty`` (only empty files and directories: never compared) or
+    ``not-compared`` (symbolic links and special files only count within their
+    directories)."""
     size: int
     files: int
     copies: tuple[Copy, ...]
-    """The other entries with the same contents, in scan order (``ok`` only)."""
+    """The other entries with the same contents, in scan order (``ok``), or the candidates
+    (``unverified``)."""
+    unverified: int = 0
+    """Files elsewhere never hashed although they have the size of one of its files (a
+    preview, a volume not mounted when compared): the copies listed may not be all."""
 
     @property
     def found(self) -> bool:
         """Whether an independent copy exists (not only the same data under another path)."""
-        return any(not copy.same_data for copy in self.copies)
+        return self.state == "ok" and any(not copy.same_data for copy in self.copies)
 
 
 _KIND_NAMES = {
@@ -480,7 +606,7 @@ def locate(analysis: Analysis, index: int) -> Location:
     elif classes.empty[index]:
         state = "empty"
     else:
-        state = "ok"
+        state = "unverified" if classes.unverified[index] else "ok"
         # Without bytes, the physical class of a directory says nothing (see _GroupFinder).
         shares_data = kind == Kind.FILE or classes.bytes[index] > 0
         names = tree.name if kind == Kind.FILE else classes.layout
@@ -495,6 +621,19 @@ def locate(analysis: Analysis, index: int) -> Location:
             for other in range(len(tree))
             if classes.content[other] == classes.content[index] and other != index
         )
+    unverified = 0
+    if classes.unresolved and state in ("ok", "unverified"):
+        end = tree.end[index]
+        sizes = {
+            tree.size[entry]
+            for entry in range(index, end)
+            if tree.kind[entry] == Kind.FILE and tree.size[entry] > 0
+        }
+        unverified = sum(
+            1
+            for entry in classes.unresolved
+            if tree.size[entry] in sizes and not index <= entry < end
+        )
     return Location(
         path=tree.path(index),
         kind=_KIND_NAMES[kind],
@@ -502,4 +641,5 @@ def locate(analysis: Analysis, index: int) -> Location:
         size=classes.bytes[index],
         files=classes.files[index],
         copies=copies,
+        unverified=unverified,
     )

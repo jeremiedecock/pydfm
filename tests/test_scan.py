@@ -9,6 +9,7 @@ import pytest
 from conftest import TreeBuilder
 from support import DATA_DIR, Fifo, Symlink
 
+from pydfm.contents import read_contents
 from pydfm.core import analyze_tree
 from pydfm.scan import (
     ContentError,
@@ -20,7 +21,6 @@ from pydfm.scan import (
     Status,
     parse_mountinfo,
     possible_aliases,
-    read_contents,
     read_digest,
     scan,
 )
@@ -103,7 +103,7 @@ def test_hard_links_are_read_once(tree: TreeBuilder) -> None:
     os.link(base / "a", base / "c")
     reads: list[str] = []
     scanned = scan([base])
-    read_contents(scanned, Hooks(before_open=reads.append))
+    read_contents(scanned, mode="inventory", hooks=Hooks(before_open=reads.append))
     assert sorted(os.path.basename(path) for path in reads) == ["a", "b"]
     assert scanned.read_files == 2
     assert scanned.read_bytes == 9

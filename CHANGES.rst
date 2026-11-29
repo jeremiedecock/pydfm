@@ -64,6 +64,21 @@ Phase 2 (catalog and incremental scans):
 - Library API: ``pydfm.catalog.Catalog`` (``scan()``, ``analyze()``, ``locate()``,
   ``forget()``), ``pydfm.core.locate()``, ``pydfm.config``, ``pydfm.volumes``.
 
+Phase 3 (scale and speed):
+
+- The I/O funnel: files of a unique size are not read, large ones are compared by their head
+  and tail first, only the candidates are hashed in full; among every snapshot of the
+  catalog (the files of other trees are read when needed, if mounted).
+- Scan modes (``--mode``): ``preview`` (nothing read, candidates only), ``analysis``,
+  ``inventory`` (everything, by default on removable disks and in the configured
+  ``inventory`` directories); unverified candidates in the report.
+- Reads by several processes per disk (one in disk order on hard disks), kind of disk
+  detected from sysfs (``--device-type``, ``--readers``), ``posix_fadvise`` so that a scan
+  does not flush the page cache.
+- Less memory (about 480 bytes per entry at the peak of an analysis); a synthetic 10⁷-file
+  scale test; ``benchmarks/calibrate.py``; catalog schema version 2 (version 1 is upgraded by
+  the first scan).
+
 0.1 (2010-02-16)
 ----------------
 

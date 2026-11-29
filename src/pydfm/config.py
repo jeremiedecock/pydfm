@@ -9,6 +9,8 @@
     [scan]
     exclude = [".cache", "*.tmp", "~/.local/share/Trash"]
     cross_mounts = false
+    mode = "analysis"                    # preview, analysis or inventory
+    inventory = ["/media/backup"]        # roots at or inside these: inventory by default
 
     [report]
     min_size = "1 MiB"
@@ -24,6 +26,8 @@ import tomllib
 from dataclasses import dataclass
 from typing import Any
 
+from pydfm.contents import MODES
+
 
 class ConfigError(Exception):
     """The configuration file cannot be used."""
@@ -38,6 +42,12 @@ class Config:
     exclude: tuple[str, ...] = ()
     cross_mounts: bool = False
     min_size: int = 0
+    mode: str | None = None
+    """What a scan reads (``preview``, ``analysis`` or ``inventory``), ``None`` for the
+    default (``inventory`` for the roots inside :attr:`inventory` and on removable disks,
+    ``analysis`` otherwise)."""
+    inventory: tuple[str, ...] = ()
+    """Directories whose roots are inventoried by default (backups, disks to unplug)."""
 
 
 _UNITS = {
@@ -116,17 +126,27 @@ def _parse(data: dict[str, Any]) -> Config:
     catalog = data.get("catalog")
     if catalog is not None and not isinstance(catalog, str):
         raise TypeError("catalog must be a string")
-    scan = _table(data, "scan", {"exclude", "cross_mounts"})
-    exclude = scan.get("exclude", [])
-    if not isinstance(exclude, list) or not all(isinstance(item, str) for item in exclude):
-        raise TypeError("[scan] exclude must be a list of strings")
+    scan = _table(data, "scan", {"exclude", "cross_mounts", "mode", "inventory"})
+    exclude = _strings(scan, "exclude")
     cross_mounts = scan.get("cross_mounts", False)
     if not isinstance(cross_mounts, bool):
         raise TypeError("[scan] cross_mounts must be true or false")
+    mode = scan.get("mode")
+    if mode is not None and mode not in MODES:
+        raise ValueError(f"[scan] mode must be one of {', '.join(MODES)}")
     report = _table(data, "report", {"min_size"})
     return Config(
         catalog=None if catalog is None else os.path.expanduser(catalog),
-        exclude=tuple(exclude),
+        exclude=exclude,
         cross_mounts=cross_mounts,
         min_size=parse_size(report.get("min_size", 0)),
+        mode=mode,
+        inventory=tuple(os.path.expanduser(path) for path in _strings(scan, "inventory")),
     )
+
+
+def _strings(table: dict[str, Any], key: str) -> tuple[str, ...]:
+    value = table.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise TypeError(f"[scan] {key} must be a list of strings")
+    return tuple(value)

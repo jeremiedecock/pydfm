@@ -12,6 +12,7 @@ import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from hypothesis import example, given
@@ -29,8 +30,9 @@ from support import (
     run_analysis,
 )
 
+import pydfm.devices
 from pydfm.catalog import Catalog
-from pydfm.core import analyze
+from pydfm.core import Analysis, analyze
 
 # STRATEGIES ###################################################################
 
@@ -57,6 +59,29 @@ ANY_ENTRIES = st.recursive(
     max_leaves=10,
 )
 ANY_ROOTS = st.dictionaries(NAMES, ANY_ENTRIES, min_size=1, max_size=4)
+
+# Contents of the same size that differ by their head, their middle or their tail: with heads
+# and tails of 2 bytes (small_blocks()), the funnel must read the right ones in full.
+FUNNEL_CONTENTS = st.sampled_from(
+    [b"", b"x", b"y", b"abcdefgh", b"abcdXfgh", b"abcdefgZ", b"Zbcdefgh", b"abcdef"]
+)
+FUNNEL_ENTRIES = st.recursive(FUNNEL_CONTENTS, lambda inner: directories(inner, 1), max_leaves=10)
+FUNNEL_ROOTS = st.dictionaries(NAMES, FUNNEL_ENTRIES, min_size=1, max_size=4)
+
+
+@contextlib.contextmanager
+def small_blocks() -> Iterator[None]:
+    """Heads and tails of 2 bytes, and no file larger than that read whole at once."""
+    profiles = {
+        kind: pydfm.devices.Profile(profile.readers, 0)
+        for kind, profile in pydfm.devices.PROFILES.items()
+    }
+    with (
+        mock.patch("pydfm.scan.PARTIAL_BLOCK", 2),
+        mock.patch("pydfm.contents.PARTIAL_BLOCK", 2),
+        mock.patch.dict(pydfm.devices.PROFILES, profiles),
+    ):
+        yield
 
 
 @dataclass(frozen=True)
@@ -227,6 +252,46 @@ def test_claims_are_collapsed(scenario: Scenario) -> None:
 def test_containment_is_exact(scenario: Scenario) -> None:
     result, forest = analyze_both(scenario)
     assert result.lost_contents == forest.lost_contents()
+
+
+@given(scenarios(FUNNEL_ROOTS, overlap=True))
+def test_funnel_claims_are_sound_and_complete(scenario: Scenario) -> None:
+    """With partial reads: files of the same size, head and tail are told apart (soundness),
+    and no duplicate is missed (completeness)."""
+    with small_blocks():
+        result, forest = analyze_both(scenario)
+    check_claims_are_sound(result, forest)
+    for kind, members in reportable_classes(forest):
+        paths = {member.path for member in members}
+        groups = result.dir_groups if kind == "dir" else result.file_groups
+        assert any(group <= paths for group in groups), f"hidden: {sorted(paths)}"
+    assert not result.partial
+
+
+def assert_same_analysis(actual: Analysis, expected: Analysis) -> None:
+    """The same groups, hard links, counts, issues and roots."""
+    assert actual.groups == expected.groups
+    assert actual.hard_links == expected.hard_links
+    assert actual.stats == expected.stats
+    assert sorted(actual.issues, key=repr) == sorted(expected.issues, key=repr)
+    fields = ("path", "real_path", "status", "other")
+    assert [tuple(getattr(root, name) for name in fields) for root in actual.roots] == [
+        tuple(getattr(root, name) for name in fields) for root in expected.roots
+    ]
+
+
+@given(scenarios(FUNNEL_ROOTS) | scenarios(ANY_ROOTS))
+def test_roots_scanned_one_by_one_are_compared_as_if_together(scenario: Scenario) -> None:
+    """Each scan reads what the files of the other snapshots need (2.3.2): scanning the roots
+    one at a time gives the analysis of a scan of all of them."""
+    with small_blocks(), materialized(scenario) as (base, roots):
+        paths = [str(base / root) for root in roots]
+        expected = analyze(paths)
+        with Catalog(":memory:") as catalog:
+            for path in paths:
+                catalog.scan([path])
+            actual = catalog.analyze(paths)
+    assert_same_analysis(actual, expected)
 
 
 @given(scenarios(ANY_ROOTS, alias=True, overlap=True) | scenarios(ANY_ROOTS, overlap=True))

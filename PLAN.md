@@ -308,15 +308,22 @@ Numbers from the benchmarks are in section 2.9.
   whose size is unique cannot have a duplicate. On an HDD, reading 8 TB takes 11 hours at the
   very best (200 MB/s sequential), much more with millions of small files (seeks): about 35 h
   for 10⁷ files (model of 2.4.1).
+  **Fixed in phase 3:** the I/O funnel (2.3.2) among all the snapshots of the catalog, and the
+  three modes of decision 5; measured on a media-like tree, 17 % of the bytes read.
 - **E3 (P1) — Single-threaded, no I/O strategy.** *[code, measured]* One file at a time, read
   then hashed serially: on this NVMe, cold, one thread reads 1.4 GB/s but reads + MD5 only
   0.56 GB/s, while 8 threads reach the device ceiling (3.7–4.4 GB/s); with ~200 KiB files, 16–32
   concurrent reads are needed (19–20k files/s, against about 580 files/s for one thread hashing
   MD5, a figure to recheck: see the caveat in 2.9).
   An HDD needs the opposite: one reader and reads ordered by physical position.
+  **Fixed in phase 3:** device kinds from sysfs, reader *processes* per physical device (threads
+  turned out slower than one with small files), one reader in FIEMAP order on a hard disk;
+  not measured on the real disks yet (`benchmarks/calibrate.py`).
 - **E4 (P3) — 4 KiB read chunks.** *[measured]* `DEFAULT_CHUNK_SIZE = 2**12`; measured impact
   only 3–5 % for MD5 (the hash algorithm is the cap, not the chunk size), but 1 MiB reads or
   `hashlib.file_digest` are free to adopt.
+  **Fixed in phases 1 and 3:** 1 MiB reads (phase 1); `posix_fadvise` `SEQUENTIAL` for whole
+  reads, `RANDOM` for heads and tails, `DONTNEED` after every read (phase 3).
 - **E5 (P2) — Two full tree walks and redundant system calls.** *[measured]* `number_of_files`
   walks the whole tree once only to print a count (cheap when cached, a full extra traversal
   when cold), then `walk()` runs `islink`, `getmtime`, `getsize` and `isfile` per file: 6.35 µs
@@ -328,6 +335,9 @@ Numbers from the benchmarks are in section 2.9.
   `file_dir_dict` in the likeness phase), digests as 32-character `str`, and the report is
   built as one big string: 350–500 bytes per file with real path lengths, i.e. 3–5 GB for 10⁷
   files. That still fits in 32 GB; E1's pair dictionary is what explodes.
+  **Fixed in phases 1 and 3:** parallel arrays and no path stored (phase 1); digests in one
+  buffer, interning keys as bytes, arrays in the group finder (phase 3): 481 bytes per entry at
+  the peak of the analysis of 10⁷ synthetic files (4.7 GiB).
 - **E7 (P2) — Hard links are hashed once per link.** *[code]* No `(st_dev, st_ino)` memo.
   **Fixed in phase 1:** one read per inode.
 - **E8 (P2) — No exclusion or filtering options.** *[code]* No minimum size, no exclusion
@@ -1235,7 +1245,7 @@ priorities (integrity, then scale, then comfort).
 | **0. Safety net** (done) | Regression tests for every scenario of the appendix (`xfail` first), oracle and property-based tests, golden reports; modernization and standalone project (2.2: `pyproject.toml`, `src/` layout, `pydfm` entry point, one library API, type hints, `black`, `isort`, `mypy`, `pylint`, `justfile`, own `.devcontainer/`, `CLAUDE.md`/`AGENTS.md`, `.claude/skills/`, CI in `debian:trixie`, `.deb` packaging); removal of the obsolete Debian packaging and of `misc/tools/check`, metadata cleanup, `TODO.md` merged into this plan. | T1–T4, G2, G4, H1, H2, H5, H7, H9 | Every verified defect is an automated test. |
 | **1. A correct read-only analyzer** (done) | I1–I5, I7, I9 (error recording and exit statuses); exact directory identities and maximal groups (2.3); the new report (sizes, ordering, kinds of match, errors, internal duplicates, empty items) and JSON output; the quadratic likeness phase and the never-hitting `dbm.dumb` cache are *removed* (replaced in phases 4 and 2); the Tk GUI removed (decision 11); code and docstrings in English. | A1–A8, A10, A11, B1–B3, C1–C5, C7, C8, D1, D3–D7 (by removal), E1 (by removal), E5, E7, E10, F1, F2, F4–F8, G3 (by removal), H4, H6 | All regression and oracle tests pass; never a duplicate claim on incomplete or aliased data. |
 | **2. Catalog and incremental scans** (done) | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
-| **3. Scale and speed** | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
+| **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
 | **5. Web UI** | `pydfm serve` (2.7), and possibly the Textual TUI. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer. | A12 | The verifier proves the "never the last copy" invariant on every plan. |
@@ -1383,6 +1393,134 @@ interrupted scan (Ctrl-C) and a crashed one (killed process) resume from their l
   - A file deleted since its scan stays in its snapshot and can be shown as a copy: each root
     shows its scan time, and actions will re-check everything (I8, phase 6).
   - No random re-verification sample at each scan (2.6) and no `--paranoid` yet.
+
+**Status of phase 3 (done, 2026-11-29, except the measurements on the real disks).** Exit
+criterion met on this machine only: the funnel reads 17 % of the bytes of a media-like tree,
+small files are read at about 15,000 per second cold (four times one reader), the analysis of
+10⁷ files takes 49 s and 4.7 GiB; the targets of 2.4 on the developer's disks (HDD, SATA SSD,
+NVMe without overlayfs) remain to be measured on the host with `benchmarks/calibrate.py
+--scan` (no such disk is visible from the devcontainer), and `pydfm.devices.PROFILES`
+calibrated from its output.
+
+- *Code* (the defects fixed carry a note in section 1):
+  - `contents.py`, the I/O funnel (2.3.2): size groups among the files of the scan *and* of
+    the other snapshots of the catalog (the *externals*: read too when their root is mounted
+    at its path and their `lstat` matches their snapshot, their digests then stored in their
+    snapshots as well); step 1 reads whole and hashes in full the files of a shared size of
+    at most `max(8 KiB, whole_max of their device)`, the larger ones by their head and tail
+    (2 × 4 KiB); step 2 hashes in full the files whose size and partial digest match another
+    one (and every file of a size where a digest has no partial digest: catalogs of version 1);
+    the three modes of decision 5 per root: `preview` (nothing read), `analysis` (the funnel),
+    `inventory` (every file), by default `inventory` for the roots inside a directory of
+    `[scan] inventory` and on removable disks; a splice keeps the weakest mode of the root.
+    Reads in reader *processes* (`forkserver`), by batches of at most 64 files or 16 MiB, at
+    most `readers` batches in flight per physical device; a hard disk is read one file at a
+    time in FIEMAP order (the inode number when unmapped); fewer than 2,000 files and 256 MiB
+    are read in the calling process. The hooks (`before_open`, the clock) run in the calling
+    process before a file is handed to a reader, so that the time of a read (racy rule) is
+    taken before it.
+  - `devices.py`: the kind of storage of a file system from its mount (`/proc/self/mountinfo`
+    device number, or the block device mounted for btrfs), `/sys/dev/block`, the `slaves/` of
+    LVM, dm-crypt and md, `queue/rotational` and the `nvme` names; the slowest disk sets the
+    pace; profiles (readers, whole-read limit): hdd 1 / 2 MiB, ssd 8 / 256 KiB, nvme 16 /
+    1 MiB, unknown (overlayfs, network, FUSE) 8 / 256 KiB; the removable flag; `ReadPolicy`
+    (`--device-type`, `--readers`).
+  - `scan.py`: `read_digests()` (the partial digest computed on the way, `posix_fadvise`
+    `SEQUENTIAL` then `DONTNEED`, a stop flag), `read_partial()` (`pread` of the head and the
+    tail, `RANDOM`, the I5 checks), `Digests` (32 or 16 bytes and one flag per entry in one
+    buffer instead of a dictionary), `Tree.partial`, `Root.mode`.
+  - `core.py`: a file without digest is unique when no other file has its size, or its size
+    and partial digest; otherwise it is *unverified*: its class is keyed by its size, partial
+    digest and name (a candidate), never a duplicate, and so is every directory holding one;
+    groups say whether they are `verified`; the unverified files of each root give one
+    `not-hashed` issue (a partial analysis); `where` counts the never-hashed files of the sizes
+    of the entry (`Location.unverified`, exit 3 when no copy is found). Interning keys are
+    bytes (layout: the names in order and the classes), the group finder uses arrays.
+  - `catalog.py`: schema version 2 (`node.partial`, `content.partial` and `partial_algo`,
+    `content.digest` nullable, `root.mode`), migrated from version 1 by the first scan (its
+    roots become inventories); digests looked up by a join with a temporary table; the path of
+    each directory in its file system computed once; the externals found by a join with the
+    sizes of the scan, leaving out what the scan replaces.
+  - CLI and configuration: `scan --mode`, `--device-type`, `--readers`; `[scan] mode` and
+    `inventory`; the report counts the files unique without being hashed and the unverified
+    ones, and lists the candidates in a section of their own; the scan summary counts the
+    heads and tails read, the files not read (unique size, preview) and the files of other
+    snapshots read; the progress shows the step.
+  - `benchmarks/calibrate.py`: cold reads of a sample of a directory by size class with 1–32
+    reader processes, whole and head + tail, and with `--scan` the times of `pydfm scan`
+    (both modes), of an unchanged rescan and of a report, into a temporary catalog.
+- *Tests:* 204 tests and 1 `xfail` (containment), about 30–40 s. New `test_contents.py`: the
+  funnel (files of a unique size never read, heads and tails of 4 bytes, partial digests
+  reused), unresolved files unverified and never unique, preview giving candidates then
+  upgraded to an analysis, an analysis upgraded to an inventory, inventory directories and
+  the mode of a splice, the files of another snapshot read to be compared, an unplugged
+  analyzed volume (unverified, `where` counts them) against an unplugged inventoried one
+  (exact), the migration of a catalog of version 1, an interruption while reading in
+  processes, every device kind giving the same analysis, FIEMAP, failures on every hard
+  link, device kinds on a fake sysfs (LVM over two disks, dm-crypt over LVM, partitions,
+  removable), the read policy. Two new oracle properties: with heads and tails of 2 bytes and
+  contents that differ only by their head, middle or tail, the claims are sound and complete;
+  roots scanned one by one into a catalog give the analysis of a scan of all of them (the
+  externals); both also passed with 3,000 examples. `test_scale.py::test_analysis_at_scale`
+  (10⁵ files by default, `PYDFM_SCALE_FILES=10000000`). `test_cli.py`: a preview then an
+  analysis through the command line, the usage errors of the new options; `test_config.py`:
+  `mode` and `inventory`. Tests that assumed every file to be read now give their files a
+  size twin, or use the inventory mode. The `.deb` builds and its tests pass (with `-d` here:
+  this devcontainer lacks `build-essential` and `python3-all`).
+- *Measured* (this machine; the devcontainer sees the NVMe through dm-crypt, LVM, ext4 and
+  overlayfs, i.e. a device of kind `unknown`, 8 readers; cold = pages dropped by
+  `posix_fadvise`, metadata cache warm):
+  - funnel, media-like tree (2,000 files of 50 KB–8 MB, 2.7 GiB, 10 % copies, 10 % other
+    files of an existing size): the analysis reads 442 files in full (459 MiB, 17 % of the
+    bytes, as the model of 2.3.2 predicts) and 428 heads and tails (3.3 MiB), skips 1,355
+    files of a unique size, and finds the same 158 groups as an inventory; cold 1.1 s
+    against 1.4 s (both dominated by fixed costs at this size);
+  - small files, 10⁵ files of 0.1–2 KB (all sizes shared: everything is read): first scan
+    8.1 s cold (reads 6.5 s, about 15,000 files/s), 33.6 s with one reader (4,000 files/s);
+    unchanged rescan 2.0 s (walk 0.46 s, digest lookups 0.79 s, snapshot rewritten 0.46 s,
+    funnel 0.22 s), report 1.0 s, peak RSS 93–102 MiB, catalog 30 MB (path-keyed here);
+  - **threads do not scale with small files**: warm, 20,800 files/s with one thread, 5,300
+    with 2, 4,200 with 8 (the work per file is Python code under the GIL; a shorter switch
+    interval does not help), and cold no better than one; processes do (8: 22,500 files/s
+    cold for files under 2 KiB). Hence processes for every read, against 2.4.2;
+  - `calibrate.py` on the media tree (processes 1 / 4 / 16): files of 1–16 MiB 954 / 2,617 /
+    3,229 MB/s whole, heads and tails 7,900 / 15,200 / 11,600 files/s; under 64 KiB 3,900 /
+    8,600 / 6,500 files/s;
+  - memory: tree 239 bytes per entry with digests (Digests: 322 before), analysis peak
+    481 bytes per entry (747 before the compact keys); 10⁷ synthetic files (10.3·10⁶ entries,
+    every kind of hash state): tree 13 s, funnel bookkeeping with nothing to read 14 s,
+    analysis 49 s (4.7 µs per entry), text and JSON reports 10 s, peak RSS 4.7 GiB.
+- *Choices made within the plan:*
+  - partial digest: SHA-256 of the head and tail truncated to 128 bits, not xxh3 (the
+    standard library only, and the cost per file is the system calls, not the hash); stored
+    with its parameters (`partial_name()`); it only splits groups, never merges them;
+  - the funnel works among *all* the snapshots of the catalog ("among the volumes known to the
+    catalog", decision 5): a scan reads the files of other roots whose size is that of a file
+    scanned, and stores their digests in their snapshots, so that scanning trees one after
+    the other gives what scanning them together would;
+  - candidates (unverified groups) only among files never hashed, keyed by size, partial
+    digest and name: a hashed file of the size of a never-hashed one is not a candidate, but
+    its uniqueness is not claimed either (`where`, the `not-hashed` issue);
+  - processes rather than threads for every read (measured above), `forkserver` (the default
+    of Python 3.14, safe with threads), reads in the calling process for small workloads and
+    on hard disks (one reader in disk order);
+  - the device profiles come from 2.4.1 and 2.9, not from the developer's disks;
+  - `--rehash` reads again what the funnel needs, everything only with `--mode inventory`;
+  - `DONTNEED` after every read (2.4.1), even of files that were in the page cache before;
+  - "declared removable or backup" (decision 5) is the `[scan] inventory` list and the
+    kernel's removable flag.
+- *Residual limits found:*
+  - **Not measured on the real disks** (see the exit criterion); the cold metadata walk on a
+    hard disk (inode-ordered `lstat`, 2.4.3) is not implemented.
+  - The metadata walk is one process (about 5 µs per entry here, 50 s per 10⁷), and an
+    unchanged rescan costs about 20 µs per file (digest lookups 8 µs on a path-keyed volume,
+    snapshot rewritten whole 4.6 µs, funnel bookkeeping 1.4–2 µs): about 3.5 minutes per 10⁷
+    files; rewriting only what changed would save about a quarter.
+  - Finding the externals scans the whole `node` table (no index on the size): seconds at 10⁷
+    rows, even to rescan a small directory.
+  - A large file whose head and tail match is read twice (partial, then whole).
+  - Names stay one Python string per entry (about 60 bytes), and the walk keeps a dictionary
+    of every file inode (hard links).
 
 ## 3. Prospective: Changes of Technical Stack
 
@@ -1546,8 +1684,8 @@ the result in the `.deb` keeps the runtime Debian-only; to be confirmed when pha
    this analysis on the way (reproduction harness, random oracle, prototype, benchmarks): they
    were written in a temporary directory.
 3. **Batch 3 onwards:** the phases of the roadmap (2.10), one phase per batch, each starting by
-   its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2), phases 1 and 2 on
-   2026-11-29 (status in 2.10).
+   its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2), phases 1, 2 and 3 on
+   2026-11-29 (status in 2.10; phase 3 still needs its measurements on the real disks).
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 

@@ -240,7 +240,8 @@ def test_example2_groups_are_collapsed(tree: TreeBuilder) -> None:
 
 @skip_if_root
 def test_unreadable_file(tree: TreeBuilder, home: Path) -> None:
-    base = tree({"P1": COMMON, "P2": {**COMMON, "locked.txt": "locked\n"}})
+    # Of the size of a file of COMMON: it needs to be read.
+    base = tree({"P1": COMMON, "P2": {**COMMON, "locked.txt": "locked content\n"}})
     (base / "P2" / "locked.txt").chmod(0)
     result = run_analysis(base, ["."])
     assert any("locked.txt" in error for error in result.errors)
@@ -262,7 +263,8 @@ def test_file_moved_before_stat(tree: TreeBuilder, monkeypatch: pytest.MonkeyPat
 
 
 def test_file_moved_before_read(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
-    base = tree({"P1": {"empty": b""}, "P2": {"moving.txt": "moving\n"}})
+    # The size of moving.txt is shared with twin.txt: it needs to be read.
+    base = tree({"P1": {"empty": b"", "twin.txt": "twins!\n"}, "P2": {"moving.txt": "moving\n"}})
     moving = base / "P2" / "moving.txt"
 
     def move(path: str) -> None:

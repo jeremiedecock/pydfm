@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2010-2026 Jérémie Decock
+# pylint: disable=too-many-lines
 
 """Scan directory trees into a table of entries (the facts), then hash the regular files.
 
@@ -12,10 +13,11 @@ directory inode, or inside another root) is scanned once. Mount points below a r
 recorded and not entered, unless asked (they come from ``/proc/self/mountinfo``, not from
 ``st_dev`` changes, which every btrfs subvolume has).
 
-:func:`read_contents` then hashes the content of every non-empty regular file, once per
-inode, following PLAN.md I5: ``lstat`` (during the scan), ``open(O_NOFOLLOW | O_NONBLOCK |
-O_NOATIME)``, ``fstat`` (same inode, size and times as the ``lstat``), read and hash,
-``fstat`` again. Any difference marks the entry "changed".
+:func:`read_digests` and :func:`read_partial` read the content of a regular file (whole, or
+its head and tail), following PLAN.md I5: ``lstat`` (during the scan), ``open(O_NOFOLLOW |
+O_NONBLOCK | O_NOATIME)``, ``fstat`` (same inode, size and times as the ``lstat``), read and
+hash, ``fstat`` again. Any difference raises :class:`ContentError` ("changed"). Which files
+are read, and how, is decided by :mod:`pydfm.contents`.
 
 Errors are recorded as :class:`Issue` objects and in the status of the entries, never fatal.
 An entry whose status is not :attr:`Status.OK` makes every directory holding it incomplete:
@@ -26,7 +28,9 @@ writes to the scanned trees: files and directories are opened with ``O_NOATIME``
 
 __all__ = [
     "HASH_NAME",
+    "PARTIAL_BLOCK",
     "ContentError",
+    "Digests",
     "Excludes",
     "FileState",
     "Hooks",
@@ -34,16 +38,21 @@ __all__ = [
     "Kind",
     "Mount",
     "Progress",
+    "ReadCancelled",
     "Root",
+    "Stop",
     "Status",
     "Tree",
     "files_to_hash",
     "normalize_pattern",
     "parse_mountinfo",
     "possible_aliases",
-    "read_contents",
+    "partial_input",
+    "partial_name",
     "read_digest",
+    "read_digests",
     "read_mounts",
+    "read_partial",
     "scan",
 ]
 
@@ -59,13 +68,43 @@ from array import array
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 HASH_NAME = "sha256"
 """The content hash (PLAN.md I4, decision 13)."""
 
+DIGEST_SIZE = hashlib.new(HASH_NAME).digest_size
+
 CHUNK_SIZE = 1 << 20
 """Size of the reads when hashing a file (1 MiB)."""
+
+PARTIAL_BLOCK = 4096
+"""Bytes of the head and of the tail of a file compared before reading it whole (PLAN.md
+2.3.2): a file of at most twice this size is its own head and tail. Part of the catalog
+schema (see :data:`pydfm.catalog.SCHEMA_VERSION`)."""
+
+PARTIAL_DIGEST_SIZE = 16
+"""Bytes kept of the partial digest: it only splits groups (different partial digests imply
+different contents), never merges them, so that a collision only costs a read."""
+
+
+def partial_name() -> str:
+    """What identifies the partial digests (stored with them: other parameters, other
+    digests)."""
+    return f"{HASH_NAME}/head+tail/{PARTIAL_BLOCK}/{PARTIAL_DIGEST_SIZE * 8}"
+
+
+def partial_input(content: bytes) -> bytes:
+    """What the partial digest of ``content`` hashes: its first and last
+    :data:`PARTIAL_BLOCK` bytes (all of it when not larger than two blocks)."""
+    if len(content) <= 2 * PARTIAL_BLOCK:
+        return content
+    return content[:PARTIAL_BLOCK] + content[-PARTIAL_BLOCK:]
+
+
+def _partial_digest(data: bytes) -> bytes:
+    return hashlib.new(HASH_NAME, data).digest()[:PARTIAL_DIGEST_SIZE]
+
 
 # File systems that can be mounted twice with different device numbers (network and FUSE
 # file systems): there, (st_dev, st_ino) cannot tell that two mounts alias each other.
@@ -158,6 +197,9 @@ class Root:  # pylint: disable=too-many-instance-attributes
     """For a root loaded from a catalog: whether its volume is at its path now (not when the
     disk is unplugged, or another file system is mounted there: its paths are then those of
     its scan)."""
+    mode: str | None = None
+    """What was read of its files (``preview``, ``analysis`` or ``inventory``, see
+    :mod:`pydfm.contents`), when scanned into a catalog."""
 
 
 @dataclass(frozen=True)
@@ -170,6 +212,9 @@ class Progress:
     files_total: int = 0
     bytes_done: int = 0
     bytes_total: int = 0
+    step: int = 1
+    """Reads: 1 (small files whole, heads and tails of the others), 2 (the files whose head
+    and tail match another one, in full)."""
 
 
 @dataclass(frozen=True)
@@ -190,6 +235,59 @@ NO_HOOKS = Hooks()
 
 def _new_array(typecode: str) -> "array[int]":
     return array(typecode)
+
+
+class Digests:
+    """Digests of one size by entry: a mapping without a Python object per digest (32 or 16
+    bytes each, in one buffer, and a byte telling whether it is known)."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+        self._data = bytearray()
+        self._known = bytearray()
+        self._count = 0
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __contains__(self, index: object) -> bool:
+        return isinstance(index, int) and 0 <= index < len(self._known) and bool(self._known[index])
+
+    def __iter__(self) -> Iterator[int]:
+        """The entries whose digest is known, in order."""
+        known, index = self._known, -1
+        while (index := known.find(1, index + 1)) >= 0:
+            yield index
+
+    def __getitem__(self, index: int) -> bytes:
+        if index not in self:
+            raise KeyError(index)
+        return bytes(self._data[index * self.size : (index + 1) * self.size])
+
+    def __setitem__(self, index: int, digest: bytes) -> None:
+        if len(digest) != self.size or index < 0:
+            raise ValueError(f"a digest of {self.size} bytes is expected for entry {index}")
+        if index >= len(self._known):  # Grows geometrically.
+            more = max(index + 1, 2 * len(self._known), 1024) - len(self._known)
+            self._known.extend(bytes(more))
+            self._data.extend(bytes(more * self.size))
+        if not self._known[index]:
+            self._known[index] = 1
+            self._count += 1
+        self._data[index * self.size : (index + 1) * self.size] = digest
+
+    def get(self, index: int, default: bytes | None = None) -> bytes | None:
+        """The digest of entry ``index``, or ``default``."""
+        return self[index] if index in self else default
+
+    def setdefault(self, index: int, digest: bytes) -> bytes:
+        """The digest of entry ``index``, set to ``digest`` if unknown."""
+        if index not in self:
+            self[index] = digest
+        return self[index]
+
+    def __repr__(self) -> str:
+        return f"Digests({self.size}, {len(self)} known)"
 
 
 @dataclass
@@ -218,13 +316,20 @@ class Tree:  # pylint: disable=too-many-instance-attributes
     """Target of each symbolic link."""
     special: dict[int, tuple[int, int]] = field(default_factory=dict)
     """File type and ``st_rdev`` of each special file."""
-    digest: dict[int, bytes] = field(default_factory=dict)
+    digest: Digests = field(default_factory=lambda: Digests(DIGEST_SIZE))
     """Content digest of the regular files, by first entry of their inode."""
+    partial: Digests = field(default_factory=lambda: Digests(PARTIAL_DIGEST_SIZE))
+    """Partial digest (head and tail, :func:`partial_input`) of the regular files, by first
+    entry of their inode."""
     roots: list[Root] = field(default_factory=list)
     issues: list[Issue] = field(default_factory=list)
     read_files: int = 0
-    """Number of files (inodes) read, or hashed for a tree loaded from a catalog."""
+    """Number of files (inodes) read in full (by :func:`pydfm.contents.read_contents`), or
+    hashed for a tree loaded from a catalog."""
     read_bytes: int = 0
+    partial_files: int = 0
+    """Number of files (inodes) whose head and tail were read (some of them in full too)."""
+    partial_bytes: int = 0
     hash_name: str = HASH_NAME
     devices: dict[int, int] = field(default_factory=dict)
     """The first directory entered on each device (``st_dev``)."""
@@ -787,39 +892,122 @@ class ContentError(Exception):
         self.detail = detail
 
 
-def read_digest(path: str, expected: FileState) -> bytes:
-    """Return the digest (:data:`HASH_NAME`) of the content of the regular file at ``path``.
+class ReadCancelled(Exception):
+    """A read stopped before its end because it was asked to (an interrupted scan)."""
 
-    ``expected`` is the state of the file when it was stat'ed: the file must still be a
-    regular file in that state when opened, and stay in it while it is read (PLAN.md I5).
-    Raise :class:`ContentError` otherwise, or when it cannot be read.
-    """
+
+def _advise(fd: int, advice: int) -> None:
+    try:
+        os.posix_fadvise(fd, 0, 0, advice)
+    except OSError:  # Not supported by the file system: only an optimization.
+        pass
+
+
+def _open_file(path: str, expected: FileState) -> int:
+    """Open the regular file at ``path``, which must still be in the state ``expected``."""
     try:
         fd = _open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as error:
         raise ContentError(_status_of(error), _detail(error)) from error
+    try:
+        before = os.fstat(fd)
+    except OSError as error:
+        os.close(fd)
+        raise ContentError(_status_of(error), _detail(error)) from error
+    if not stat.S_ISREG(before.st_mode) or FileState.of(before) != expected:
+        os.close(fd)
+        raise ContentError(Status.CHANGED, "changed between its listing and its reading")
+    return fd
+
+
+class Stop(Protocol):  # pylint: disable=too-few-public-methods
+    """What tells a read to stop (a :class:`threading.Event`, or a multiprocessing one)."""
+
+    def is_set(self) -> bool:
+        """Whether to stop."""
+
+
+def read_digests(  # pylint: disable=too-many-locals
+    path: str, expected: FileState, stop: Stop | None = None, block: int | None = None
+) -> tuple[bytes, bytes]:
+    """Return the digest (:data:`HASH_NAME`) and the partial digest of the content of the
+    regular file at ``path``, read whole.
+
+    ``expected`` is the state of the file when it was stat'ed: the file must still be a
+    regular file in that state when opened, and stay in it while it is read (PLAN.md I5).
+    Raise :class:`ContentError` otherwise, or when it cannot be read; :class:`ReadCancelled`
+    if ``stop`` is set meanwhile. The pages read are dropped from the page cache afterwards,
+    so that streaming a volume does not evict the cached metadata (2.4.4). ``block`` is the
+    size of the head and of the tail (:data:`PARTIAL_BLOCK` by default).
+    """
+    fd = _open_file(path, expected)
     with io.FileIO(fd, "r", closefd=True) as file:
         try:
-            before = os.fstat(fd)
-            if not stat.S_ISREG(before.st_mode) or FileState.of(before) != expected:
-                raise ContentError(Status.CHANGED, "changed between its listing and its reading")
+            _advise(fd, os.POSIX_FADV_SEQUENTIAL)
             hasher = hashlib.new(HASH_NAME)
             buffer = bytearray(CHUNK_SIZE)
             view = memoryview(buffer)
-            total = 0
+            block = PARTIAL_BLOCK if block is None else block
+            total, head, tail = 0, b"", b""
             while count := file.readinto(buffer):
-                hasher.update(view[:count])
+                chunk = view[:count]
+                hasher.update(chunk)
+                if total < block:
+                    head += chunk[: block - total]
+                tail = (
+                    chunk[count - block :].tobytes() if count >= block else (tail + chunk)[-block:]
+                )
                 total += count
+                if stop is not None and stop.is_set():
+                    raise ReadCancelled(path)
             if total != expected.size or FileState.of(os.fstat(fd)) != expected:
                 raise ContentError(Status.CHANGED, "changed while it was read")
         except OSError as error:
             raise ContentError(_status_of(error), _detail(error)) from error
-    return hasher.digest()
+        finally:
+            _advise(fd, os.POSIX_FADV_DONTNEED)
+    if total <= block:
+        data = head
+    elif total <= 2 * block:
+        data = head + tail[-(total - block) :]
+    else:
+        data = head + tail
+    return hasher.digest(), _partial_digest(data)
+
+
+def read_digest(path: str, expected: FileState) -> bytes:
+    """The digest of the regular file at ``path``, read whole (see :func:`read_digests`)."""
+    return read_digests(path, expected)[0]
+
+
+def read_partial(path: str, expected: FileState, block: int | None = None) -> bytes:
+    """Return the partial digest of the regular file at ``path``: its head and tail only
+    (:func:`partial_input`), with the checks of :func:`read_digests`."""
+    fd = _open_file(path, expected)
+    try:
+        _advise(fd, os.POSIX_FADV_RANDOM)  # No readahead: it would read 3 times as much.
+        size, block = expected.size, PARTIAL_BLOCK if block is None else block
+        head = os.pread(fd, min(size, block), 0)
+        tail = (
+            os.pread(fd, min(size - block, block), max(block, size - block))
+            if size > block
+            else b""
+        )
+        if len(head) + len(tail) != min(size, 2 * block):
+            raise ContentError(Status.CHANGED, "changed while it was read")
+        if FileState.of(os.fstat(fd)) != expected:
+            raise ContentError(Status.CHANGED, "changed while it was read")
+    except OSError as error:
+        raise ContentError(_status_of(error), _detail(error)) from error
+    finally:
+        _advise(fd, os.POSIX_FADV_DONTNEED)
+        os.close(fd)
+    return _partial_digest(head + tail)
 
 
 def files_to_hash(tree: Tree) -> list[int]:
-    """The entries whose content needs a digest: the non-empty regular files that are OK, one
-    per inode (the first link)."""
+    """The entries whose content needs a class: the non-empty regular files that are OK,
+    one per inode (the first link)."""
     return [
         index
         for index in range(len(tree))
@@ -828,53 +1016,3 @@ def files_to_hash(tree: Tree) -> list[int]:
         and tree.first_link[index] == index
         and tree.size[index] > 0
     ]
-
-
-def read_contents(
-    tree: Tree,
-    hooks: Hooks = NO_HOOKS,
-    on_digest: Callable[[int, bytes, int], None] | None = None,
-) -> None:
-    """Hash every non-empty regular file of ``tree`` that is OK, once per inode.
-
-    The files whose digest is already known (``tree.digest``) are not read. ``on_digest`` is
-    called with the entry, the digest and the time (:attr:`Hooks.clock`) just before the file
-    was opened, after each successful read.
-    """
-    todo = [index for index in files_to_hash(tree) if index not in tree.digest]
-    bytes_total = sum(tree.size[index] for index in todo)
-    failed: dict[int, ContentError] = {}
-    for count, index in enumerate(todo):
-        if hooks.progress is not None:
-            hooks.progress(
-                Progress("read", len(tree), count, len(todo), tree.read_bytes, bytes_total)
-            )
-        path = tree.path(index)
-        if hooks.before_open is not None:
-            hooks.before_open(path)
-        state = FileState(
-            tree.dev[index],
-            tree.ino[index],
-            tree.size[index],
-            tree.mtime_ns[index],
-            tree.ctime_ns[index],
-        )
-        started_ns = hooks.clock()
-        try:
-            digest = tree.digest[index] = read_digest(path, state)
-        except ContentError as error:
-            failed[index] = error
-            continue
-        tree.read_files += 1
-        tree.read_bytes += tree.size[index]
-        if on_digest is not None:
-            on_digest(index, digest, started_ns)
-    if hooks.progress is not None:
-        hooks.progress(
-            Progress("read", len(tree), len(todo), len(todo), tree.read_bytes, bytes_total)
-        )
-    if failed:  # Hard links share the status of their inode.
-        for index in range(len(tree)):
-            failure = failed.get(tree.first_link[index]) if tree.kind[index] == Kind.FILE else None
-            if failure is not None:
-                tree.set_status(index, failure.status, failure.detail)

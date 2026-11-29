@@ -42,7 +42,8 @@ def test_full_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(
         'catalog = "~/catalog.sqlite"\n'
-        '[scan]\nexclude = [".git", "*.tmp"]\ncross_mounts = true\n'
+        '[scan]\nexclude = [".git", "*.tmp"]\ncross_mounts = true\nmode = "preview"\n'
+        'inventory = ["~/backup", "/media/disk"]\n'
         '[report]\nmin_size = "1 MiB"\n'
     )
     assert load_config(str(path)) == Config(
@@ -50,6 +51,8 @@ def test_full_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         exclude=(".git", "*.tmp"),
         cross_mounts=True,
         min_size=1 << 20,
+        mode="preview",
+        inventory=("/home/u/backup", "/media/disk"),
     )
 
 
@@ -61,6 +64,8 @@ def test_full_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         ("[scan]\nexcludes = []", r"unknown key in \[scan\]: excludes"),
         ("[scan]\nexclude = '*.tmp'", "exclude must be a list of strings"),
         ("[scan]\ncross_mounts = 'yes'", "cross_mounts must be true or false"),
+        ("[scan]\nmode = 'quick'", "mode must be one of preview, analysis, inventory"),
+        ("[scan]\ninventory = '/media'", "inventory must be a list of strings"),
         ("[report]\nmin_size = 'lots'", "invalid size"),
         ("scan = 1", r"\[scan\] must be a table"),
         ("[scan", "cannot read the configuration file"),

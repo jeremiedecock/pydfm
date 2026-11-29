@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2010-2026 Jérémie Decock
+# pylint: disable=too-many-lines
 
 """The catalog: a SQLite database remembering the scans (PLAN.md, 2.5, 2.6 and I6).
 
@@ -20,14 +21,21 @@ It holds:
   the root with the names joined by NUL bytes, so that the order of the keys is the preorder
   of the tree and a subtree is a range of keys. A scan replaces the snapshots of the roots it
   covers, and the part of a larger root that it scans again;
-- the *contents* hashed (``content``): the digest of every file read, with the facts it was
-  read with, keyed by inode where inode numbers are stable (the files of a moved directory
-  are not read again) and by path elsewhere. A digest is reused only when the inode, size,
-  ``mtime_ns`` and ``ctime_ns`` are unchanged (``ctime`` cannot be set from user space) and
-  the file was not *racy*: its times were older than the moment it was read by more than
-  :data:`RACY_MARGIN_NS`, since a change within the same clock tick keeps the times (Linux
-  6.12 timestamps are coarse). The digests are committed at least every
-  :data:`CHECKPOINT_SECONDS` while files are read, so that an interrupted scan resumes.
+- the *contents* hashed (``content``): the digest and the partial digest (head and tail) of
+  every file read, with the facts it was read with, keyed by inode where inode numbers are
+  stable (the files of a moved directory are not read again) and by path elsewhere. A digest
+  is reused only when the inode, size, ``mtime_ns`` and ``ctime_ns`` are unchanged (``ctime``
+  cannot be set from user space) and the file was not *racy*: its times were older than the
+  moment it was read by more than :data:`RACY_MARGIN_NS`, since a change within the same
+  clock tick keeps the times (Linux 6.12 timestamps are coarse). The digests are committed at
+  least every :data:`CHECKPOINT_SECONDS` while files are read, so that an interrupted scan
+  resumes.
+
+A scan reads what the I/O funnel needs (:mod:`pydfm.contents`, decision 5): in ``analysis``
+mode, the files whose size is shared with another file of the scan *or of the other
+snapshots* (read too when their volume is mounted: their digests are added to their
+snapshots), in ``inventory`` mode every file, in ``preview`` mode none. Each snapshot records
+the mode it was scanned with, and every file its hash state (no digest, partial, full).
 
 The analysis (:meth:`Catalog.analyze`) loads snapshots into a :class:`~pydfm.scan.Tree` and
 runs :func:`~pydfm.core.analyze_tree` on it: the analyzed trees are not touched. The claims
@@ -40,6 +48,7 @@ never duplicates of themselves.
 __all__ = ["CHECKPOINT_SECONDS", "RACY_MARGIN_NS", "Catalog", "CatalogError", "ScanResult"]
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -50,7 +59,9 @@ from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 
 from pydfm import __version__
+from pydfm.contents import MODES, Externals, read_contents
 from pydfm.core import Analysis, Location, analyze_tree, locate
+from pydfm.devices import DEFAULT_POLICY, Device, ReadPolicy, device_of
 from pydfm.scan import (
     HASH_NAME,
     NO_HOOKS,
@@ -63,7 +74,9 @@ from pydfm.scan import (
     Status,
     Tree,
     files_to_hash,
-    read_contents,
+    mount_of,
+    normalize_pattern,
+    partial_name,
     read_mounts,
     scan,
 )
@@ -76,7 +89,10 @@ than a clock tick of Linux, and than the 2-second times of FAT."""
 CHECKPOINT_SECONDS = 2.0
 """The digests computed are committed at least this often during a scan."""
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+"""Version 2 fixes the parameters of the partial digests of the snapshots (``node.partial``
+has no tag, unlike ``content.partial_algo``): changing :func:`~pydfm.scan.partial_name` needs a
+new version that clears them, or files would be told apart by digests of other bytes."""
 APPLICATION_ID = 0x7079_6466  # "pydf"
 
 _SCHEMA = """
@@ -114,6 +130,7 @@ CREATE TABLE root (
     scanned_ns INTEGER NOT NULL,
     updated_ns INTEGER,
     issues TEXT NOT NULL,
+    mode TEXT NOT NULL,
     UNIQUE (volume_id, fs_path)
 ) STRICT;
 CREATE TABLE node (
@@ -129,6 +146,7 @@ CREATE TABLE node (
     extra BLOB,
     digest BLOB,
     detail TEXT,
+    partial BLOB,
     PRIMARY KEY (root_id, key)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE content (
@@ -138,14 +156,33 @@ CREATE TABLE content (
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
     ctime_ns INTEGER NOT NULL,
-    algo TEXT NOT NULL,
-    digest BLOB NOT NULL,
+    algo TEXT,
+    digest BLOB,
     hashed_ns INTEGER NOT NULL,
+    partial_algo TEXT,
+    partial BLOB,
     PRIMARY KEY (volume_id, ident)
 ) STRICT, WITHOUT ROWID;
 """
 
-_NODE_COLUMNS = "key, kind, status, volume_id, ino, size, mtime_ns, ctime_ns, extra, digest, detail"
+_CONTENT_V2 = _SCHEMA[_SCHEMA.index("CREATE TABLE content") :].replace(
+    "content (", "content_v2 (", 1
+)
+
+_MIGRATION_FROM_1 = f"""
+ALTER TABLE root ADD COLUMN mode TEXT NOT NULL DEFAULT 'inventory';
+ALTER TABLE node ADD COLUMN partial BLOB;
+{_CONTENT_V2};
+INSERT INTO content_v2 (volume_id, ident, ino, size, mtime_ns, ctime_ns, algo, digest, hashed_ns)
+    SELECT volume_id, ident, ino, size, mtime_ns, ctime_ns, algo, digest, hashed_ns FROM content;
+DROP TABLE content;
+ALTER TABLE content_v2 RENAME TO content;
+"""
+"""Version 1 (phase 2) hashed every file: its roots are inventories."""
+
+_NODE_COLUMNS = (
+    "key, kind, status, volume_id, ino, size, mtime_ns, ctime_ns, extra, digest, detail, partial"
+)
 
 
 class CatalogError(Exception):
@@ -203,6 +240,7 @@ class _RootRow:  # pylint: disable=too-many-instance-attributes
     scanned_ns: int
     updated_ns: int | None
     issues: tuple[Issue, ...]
+    mode: str = "inventory"
 
     @property
     def display(self) -> str:
@@ -224,6 +262,8 @@ class ScanResult:
     """Files (inodes) whose digest came from the catalog, without being read."""
     reused_bytes: int
     catalog: str
+    other_files: int = 0
+    """Files of other snapshots read to be compared with the files scanned."""
 
     @property
     def partial(self) -> bool:
@@ -231,26 +271,18 @@ class ScanResult:
         return any(issue.is_error for issue in self.tree.issues)
 
 
-def _ident(tree: Tree, index: int, volume: _Volume) -> bytes:
-    """The key of the content of the file ``index`` in its volume: its inode where inode
-    numbers are stable, a digest of its path elsewhere (128 bits: a collision would also need
-    the same inode, size and times to be harmful)."""
-    if volume.info.stable_inodes:
-        return b"i" + tree.ino[index].to_bytes(8, "big")
-    path = os.fsencode(volume.info.fs_path(tree.path(index)))
-    return b"p" + hashlib.sha256(path).digest()[:16]
-
-
-def _still_valid(row: tuple[int, int, int, int, str, int], tree: Tree, index: int) -> bool:
-    """Whether a digest computed with the facts of ``row`` is valid for the file ``index``:
-    same inode, size and times (I6), same hash, and not racy."""
-    ino, size, mtime_ns, ctime_ns, algo, hashed_ns = row
+def _still_valid(row: tuple[int, int, int, int, int], tree: Tree, index: int) -> bool:
+    """Whether digests computed with the facts of ``row`` are valid for the file ``index``:
+    same inode, size and times (I6), and not racy."""
+    ino, size, mtime_ns, ctime_ns, hashed_ns = row
     facts = (tree.ino[index], tree.size[index], tree.mtime_ns[index], tree.ctime_ns[index])
-    return (
-        (_unsigned(ino), size, mtime_ns, ctime_ns) == facts
-        and algo == HASH_NAME
-        and max(mtime_ns, ctime_ns) < hashed_ns - RACY_MARGIN_NS
-    )
+    return (_unsigned(ino), size, mtime_ns, ctime_ns) == facts and max(
+        mtime_ns, ctime_ns
+    ) < hashed_ns - RACY_MARGIN_NS
+
+
+def _mode_order(mode: str) -> int:
+    return MODES.index(mode) if mode in MODES else 0
 
 
 # CATALOG ######################################################################
@@ -314,12 +346,24 @@ class Catalog:
                     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         elif application_id != APPLICATION_ID:
             raise CatalogError(f"{self.path} is not a pydfm catalog")
+        elif version == 1 and not self.readonly:
+            self._migrate_from_1()
         elif version != SCHEMA_VERSION:
+            upgrade = " (a scan upgrades it)" if version < SCHEMA_VERSION else ""
             raise CatalogError(
                 f"the catalog {self.path} has version {version}, this pydfm reads version "
-                f"{SCHEMA_VERSION}"
+                f"{SCHEMA_VERSION}{upgrade}"
             )
         db.execute("PRAGMA synchronous = NORMAL")
+
+    def _migrate_from_1(self) -> None:
+        db = self._db
+        with self._transaction():
+            if db.execute("PRAGMA user_version").fetchone()[0] == 1:  # Not done meanwhile.
+                for statement in _MIGRATION_FROM_1.split(";"):
+                    if statement.strip():
+                        db.execute(statement)
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self) -> None:
         """Close the database."""
@@ -358,19 +402,35 @@ class Catalog:
         cross_mounts: bool = False,
         exclude: Sequence[str] = (),
         rehash: bool = False,
+        mode: str | None = None,
+        inventory: Sequence[str] = (),
+        policy: ReadPolicy = DEFAULT_POLICY,
         hooks: Hooks = NO_HOOKS,
     ) -> ScanResult:
         """Scan the trees at ``roots`` into the catalog (they are only read).
 
-        Only the files that are new, changed, or racy are read, unless ``rehash``. The
-        entries matching the ``exclude`` patterns (:class:`~pydfm.scan.Excludes`) are not
-        scanned. On an interruption (``KeyboardInterrupt``), the digests computed so far stay
-        in the catalog and the snapshots are left as they were.
+        ``mode`` (:data:`~pydfm.contents.MODES`) says what is read; by default ``inventory``
+        for the roots at or inside a directory of ``inventory`` and on removable disks,
+        ``analysis`` otherwise. Only the files that are new, changed, or racy are read,
+        unless ``rehash``. The entries matching the ``exclude`` patterns
+        (:class:`~pydfm.scan.Excludes`) are not scanned. ``policy`` overrides what is found
+        of the devices. On an interruption (``KeyboardInterrupt``), the digests computed so
+        far stay in the catalog and the snapshots are left as they were.
         """
         if self.readonly:
             raise CatalogError("the catalog is open read-only")
+        if mode is not None and mode not in MODES:
+            raise ValueError(f"unknown mode: {mode!r}")
         given = [os.fspath(root) for root in roots]
-        options = {"cross_mounts": cross_mounts, "exclude": list(exclude), "rehash": rehash}
+        options = {
+            "cross_mounts": cross_mounts,
+            "exclude": list(exclude),
+            "rehash": rehash,
+            "mode": mode,
+            "inventory": list(inventory),
+            "device_type": policy.device_type,
+            "readers": policy.readers,
+        }
         started = hooks.clock()
         with self._transaction() as db:
             cursor = db.execute(
@@ -379,9 +439,10 @@ class Catalog:
                 (started, json.dumps(given), json.dumps(options), __version__),
             )
         scan_id = int(cursor.lastrowid or 0)
-        run = _ScanRun(self, scan_id, started, hooks)
+        run = _ScanRun(self, scan_id, started, hooks, policy)
+        excludes = Excludes(exclude, self.own_files())
         try:
-            result = run.run(given, cross_mounts, Excludes(exclude, self.own_files()), rehash)
+            result = run.run(given, cross_mounts, excludes, rehash, (mode, tuple(inventory)))
         except BaseException as error:
             status = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
             with contextlib.suppress(sqlite3.Error):
@@ -423,8 +484,8 @@ class Catalog:
 
     def _roots(self) -> list[_RootRow]:
         rows = self._db.execute(
-            "SELECT root.id, volume_id, volume.key, fs_path, path, scanned_ns, updated_ns, issues"
-            " FROM root JOIN volume ON volume.id = volume_id ORDER BY path"
+            "SELECT root.id, volume_id, volume.key, fs_path, path, scanned_ns, updated_ns,"
+            " issues, mode FROM root JOIN volume ON volume.id = volume_id ORDER BY path"
         ).fetchall()
         return [
             _RootRow(
@@ -436,6 +497,7 @@ class Catalog:
                 scanned_ns=row[5],
                 updated_ns=row[6],
                 issues=tuple(Issue(**issue) for issue in json.loads(row[7])),
+                mode=row[8],
             )
             for row in rows
         ]
@@ -605,29 +667,68 @@ def _loaded_root(  # pylint: disable=too-many-arguments,too-many-positional-argu
         scanned_ns=row.scanned_ns,
         updated_ns=row.updated_ns,
         mounted=mounted,
+        mode=row.mode,
     )
 
 
 # STORING A SCAN ###############################################################
 
 
+@dataclass(frozen=True)
+class _Replacement:
+    """What the snapshot of a scanned root replaces in the catalog."""
+
+    deleted: tuple[int, ...]
+    """The roots that it covers (removed)."""
+    splice: tuple[_RootRow, bytes] | None
+    """The root that holds it (and its key there), if it replaces a part of that root."""
+
+
+@dataclass(frozen=True)
+class _ExternalRow:
+    """A file of another snapshot, compared with the files scanned."""
+
+    volume_id: int
+    ident: bytes
+    ino: int
+    nodes: list[tuple[int, bytes]]
+    """Its rows ``(root id, key)`` in the snapshots (the same file in several of them)."""
+
+
 class _ScanRun:  # pylint: disable=too-many-instance-attributes
     """One scan into a catalog: walk, reuse the digests known, read the others, store."""
 
-    def __init__(self, catalog: Catalog, scan_id: int, started: int, hooks: Hooks) -> None:
+    def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self, catalog: Catalog, scan_id: int, started: int, hooks: Hooks, policy: ReadPolicy
+    ) -> None:
         self.catalog = catalog
         self.db = catalog._db  # pylint: disable=protected-access
         self.scan_id = scan_id
         self.started = started
         self.hooks = hooks
+        self.policy = policy
         self.tree = Tree()
         self.volumes: list[_Volume] = []
+        self.externals = Externals()
+        self.external_rows: list[_ExternalRow] = []
+        self.links: dict[int, list[tuple[int, bytes]]] = {}
+        """The rows of other snapshots that are the same files as files of the tree."""
         self.rows: list[tuple[object, ...]] = []
         """Digests computed and not committed yet."""
+        self.updates: list[tuple[object, ...]] = []
+        """Digests of the files of other snapshots, not committed yet."""
+        self.other_files = 0
+        self.fs_directories: dict[tuple[int, int], bytes] = {}
+        """The path in its file system of each directory holding files keyed by path."""
         self.last = time.monotonic()
 
-    def run(
-        self, roots: list[str], cross_mounts: bool, excludes: Excludes, rehash: bool
+    def run(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        roots: list[str],
+        cross_mounts: bool,
+        excludes: Excludes,
+        rehash: bool,
+        modes: tuple[str | None, tuple[str, ...]],
     ) -> ScanResult:
         """Scan ``roots`` and store them."""
         mounts = read_mounts()
@@ -636,16 +737,32 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
             roots, cross_mounts=cross_mounts, hooks=hooks, mounts=mounts, excludes=excludes
         )
         self.volumes = self._volumes(mounts)
+        root_modes = self._modes(*modes, mounts)
+        replacements = self._replacements()
         reused_files, reused_bytes = (0, 0) if rehash else self._reuse()
-        read_contents(self.tree, hooks, self.add)
+        self._find_externals(replacements, mounts)
+        read_contents(
+            self.tree,
+            mode=root_modes,
+            externals=self.externals,
+            policy=self.policy,
+            hooks=hooks,
+            on_result=self.add,
+            mounts=mounts,
+        )
         self.flush()
-        self._store()
-        return ScanResult(self.tree, reused_files, reused_bytes, self.catalog.path)
+        self._store(replacements, root_modes)
+        tree = self.tree
+        tree.roots = [
+            root if root.node is None else dataclasses.replace(root, mode=root_modes[root.node])
+            for root in tree.roots
+        ]
+        return ScanResult(tree, reused_files, reused_bytes, self.catalog.path, self.other_files)
 
     def _volume(self, info: VolumeInfo) -> _Volume:
         return _Volume(
             self.catalog._volume_id(info, self.started), info  # pylint: disable=protected-access
-        )  # pylint: disable=protected-access
+        )
 
     def _volumes(self, mounts: list[Mount] | None) -> list[_Volume]:
         """The volume of every entry of the tree (recorded in the catalog)."""
@@ -676,48 +793,211 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
                 volumes.append(volume)
         return volumes
 
+    def _modes(
+        self, mode: str | None, inventory: tuple[str, ...], mounts: list[Mount] | None
+    ) -> dict[int, str]:
+        """The mode of every root scanned: ``mode``, or ``inventory`` for the roots inside a
+        directory of ``inventory`` or on a removable disk, ``analysis`` otherwise."""
+        directories = [os.path.realpath(normalize_pattern(path)) for path in inventory]
+        modes = {}
+        for root in self.tree.roots:
+            if root.node is None:
+                continue
+            chosen = mode
+            if chosen is None:
+                real = root.real_path
+                inside = any(real == d or real.startswith(d.rstrip("/") + "/") for d in directories)
+                mount = None if mounts is None else mount_of(mounts, real)
+                removable = self.policy.apply(device_of(mount)).removable
+                chosen = "inventory" if inside or removable else "analysis"
+            modes[root.node] = chosen
+        return modes
+
+    def _replacements(self) -> dict[int, _Replacement]:
+        """What the snapshot of every root scanned replaces (by root entry)."""
+        catalog, tree = self.catalog, self.tree
+        rows = catalog._roots()  # pylint: disable=protected-access
+        replacements = {}
+        for root in tree.roots:
+            if root.node is None:
+                continue
+            volume = self.volumes[root.node]
+            fs_path = os.fsencode(volume.info.fs_path(root.real_path))
+            same = [row for row in rows if row.volume_id == volume.id]
+            deleted = tuple(
+                row.id for row in same if row.fs_path == fs_path or _inside(row.fs_path, fs_path)
+            )
+            outer = max(
+                (row for row in same if _inside(fs_path, row.fs_path)),
+                key=lambda row: len(row.fs_path),
+                default=None,
+            )
+            splice = None
+            if outer is not None:
+                key = _relative_key(fs_path, outer.fs_path)
+                if self._can_splice(outer.id, key):
+                    splice = (outer, key)
+            replacements[root.node] = _Replacement(deleted, splice)
+        return replacements
+
     def _reuse(self) -> tuple[int, int]:
         """Set the digests that the catalog knows and that are still valid (I6)."""
-        tree, files, size = self.tree, 0, 0
-        query = (
-            "SELECT ino, size, mtime_ns, ctime_ns, algo, hashed_ns, digest FROM content"
-            " WHERE volume_id = ? AND ident = ?"
+        tree, db = self.tree, self.db
+        indexes = files_to_hash(tree)
+        db.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS wanted"
+            " (entry INTEGER PRIMARY KEY, volume_id INTEGER NOT NULL, ident BLOB NOT NULL)"
         )
-        for index in files_to_hash(tree):
-            volume = self.volumes[index]
-            row = self.db.execute(query, (volume.id, _ident(tree, index, volume))).fetchone()
-            if row is not None and _still_valid(row[:6], tree, index):
-                tree.digest[index] = row[6]
+        db.execute("DELETE FROM temp.wanted")
+        db.executemany(
+            "INSERT INTO temp.wanted VALUES (?, ?, ?)",
+            ((index, self.volumes[index].id, self._ident(index)) for index in indexes),
+        )
+        query = (
+            "SELECT entry, ino, size, mtime_ns, ctime_ns, hashed_ns, algo, digest, partial_algo,"
+            " partial FROM temp.wanted JOIN content USING (volume_id, ident)"
+        )
+        files = size = 0
+        partial_algo = partial_name()
+        for index, *facts, algo, digest, row_partial_algo, partial in db.execute(query):
+            if not _still_valid((facts[0], facts[1], facts[2], facts[3], facts[4]), tree, index):
+                continue
+            if partial is not None and row_partial_algo == partial_algo:
+                tree.partial[index] = partial
+            if digest is not None and algo == HASH_NAME:
+                tree.digest[index] = digest
                 files += 1
                 size += tree.size[index]
+        db.execute("DELETE FROM temp.wanted")
         return files, size
 
-    def add(self, index: int, digest: bytes, hashed_ns: int) -> None:
-        """Record the digest of the file ``index``, read from ``hashed_ns`` on (commit it if the
-        last checkpoint is old enough)."""
-        tree, volume = self.tree, self.volumes[index]
-        facts = (tree.size[index], tree.mtime_ns[index], tree.ctime_ns[index])
-        ident = _ident(tree, index, volume)
-        self.rows.append(
-            (volume.id, ident, _signed(tree.ino[index]), *facts, HASH_NAME, digest, hashed_ns)
+    def _find_externals(  # pylint: disable=too-many-locals
+        self, replacements: dict[int, _Replacement], mounts: list[Mount] | None
+    ) -> None:
+        """The files of the other snapshots whose size is that of a file scanned: they take
+        part in the comparisons (and are read if their volume is mounted at their path)."""
+        tree, db = self.tree, self.db
+        indexes = files_to_hash(tree)
+        if not indexes:
+            return
+        db.execute("CREATE TEMP TABLE IF NOT EXISTS sizes (size INTEGER PRIMARY KEY)")
+        db.execute("DELETE FROM temp.sizes")
+        db.executemany(
+            "INSERT OR IGNORE INTO temp.sizes VALUES (?)",
+            ((size,) for size in {tree.size[index] for index in indexes}),
         )
+        where, parameters = _not_replaced(replacements)
+        query = (
+            "SELECT node.root_id, node.key, node.volume_id, node.ino, node.size, node.mtime_ns,"
+            " node.ctime_ns, node.digest, node.partial, volume.stable_inodes, volume.mount_point,"
+            " volume.mount_root, root.path FROM node"
+            " JOIN root ON root.id = root_id JOIN volume ON volume.id = node.volume_id"
+            f" WHERE node.kind = {int(Kind.FILE)} AND node.status = {int(Status.OK)}"
+            " AND node.size > 0 AND node.size IN (SELECT size FROM temp.sizes)" + where
+        )
+        mine: dict[tuple[int, ...], int] | None = None  # Built when needed (memory).
+        rows = {row.id: row for row in self.catalog._roots()}  # pylint: disable=protected-access
+        readable: dict[int, tuple[bool, Device]] = {}
+        known: dict[tuple[int, ...], int] = {}
+        for root_id, key, volume_id, ino, size, mtime_ns, ctime_ns, *rest in db.execute(
+            query, parameters
+        ):
+            digest, partial = rest[:2]
+            identity = (volume_id, _unsigned(ino), size, mtime_ns, ctime_ns)
+            if mine is None:
+                mine = {
+                    (self.volumes[index].id, tree.ino[index], *self._facts(index)): index
+                    for index in indexes
+                }
+            if (index := mine.get(identity)) is not None:  # The same file as one scanned.
+                self.links.setdefault(index, []).append((root_id, key))
+            elif (number := known.get(identity)) is not None:  # In several snapshots.
+                self.external_rows[number].nodes.append((root_id, key))
+                if digest is not None:
+                    self.externals.digest.setdefault(number, digest)
+                if partial is not None:
+                    self.externals.partial.setdefault(number, partial)
+            else:
+                if root_id not in readable:
+                    readable[root_id] = self._readable(rows[root_id], mounts)
+                mounted, device = readable[root_id]
+                names = [os.fsdecode(name) for name in key.split(b"\0")]
+                path = os.path.join(rows[root_id].display, *names) if mounted else None
+                facts = (_unsigned(ino), size, mtime_ns, ctime_ns)
+                known[identity] = self.externals.add(path, facts, device, digest, partial)
+                ident = _external_ident(_unsigned(ino), key, *rest[2:])
+                self.external_rows.append(_ExternalRow(volume_id, ident, ino, [(root_id, key)]))
+        db.execute("DELETE FROM temp.sizes")
+
+    def _readable(self, row: _RootRow, mounts: list[Mount] | None) -> tuple[bool, Device]:
+        """Whether the files of the root ``row`` can be read now, and their device."""
+        mounted = row.mode != "preview" and _mounted(row.display, row, b"", mounts)
+        mount = None if mounts is None else mount_of(mounts, row.display)
+        return mounted, self.policy.apply(device_of(mount))
+
+    def _ident(self, index: int) -> bytes:
+        """The key of the content of the file ``index`` in its volume: its inode where inode
+        numbers are stable, a digest of its path in the file system elsewhere (128 bits: a
+        collision would also need the same inode, size and times to be harmful)."""
+        tree, volume = self.tree, self.volumes[index]
+        if volume.info.stable_inodes:
+            return b"i" + tree.ino[index].to_bytes(8, "big")
+        parent = tree.parent[index]
+        directory = self.fs_directories.get((parent, volume.id))
+        if directory is None:  # Computed once per directory.
+            directory = os.fsencode(volume.info.fs_path(tree.path(parent)))
+            self.fs_directories[(parent, volume.id)] = directory
+        path = os.path.join(directory, os.fsencode(tree.name[index]))
+        return b"p" + hashlib.sha256(path).digest()[:16]
+
+    def _facts(self, index: int) -> tuple[int, int, int]:
+        tree = self.tree
+        return tree.size[index], tree.mtime_ns[index], tree.ctime_ns[index]
+
+    def add(self, ref: int, digest: bytes | None, partial: bytes, hashed_ns: int) -> None:
+        """Record the digests of the file ``ref`` (an entry, or ``-1 - j`` for the external
+        file ``j``), read from ``hashed_ns`` on (commit them if the last checkpoint is old
+        enough)."""
+        algo = HASH_NAME if digest is not None else None
+        if ref >= 0:
+            tree, volume = self.tree, self.volumes[ref]
+            ident, volume_id, ino = self._ident(ref), volume.id, _signed(tree.ino[ref])
+            facts = self._facts(ref)
+            nodes = self.links.get(ref, [])
+        else:
+            row = self.external_rows[-1 - ref]
+            ident, volume_id, ino = row.ident, row.volume_id, row.ino
+            facts = self.externals.facts[-1 - ref][1:]
+            nodes = row.nodes
+            self.other_files += 1
+        self.rows.append(
+            (volume_id, ident, ino, *facts, algo, digest, hashed_ns, partial_name(), partial)
+        )
+        self.updates.extend((digest, partial, root_id, key) for root_id, key in nodes)
         if time.monotonic() - self.last >= CHECKPOINT_SECONDS:
             self.flush()
 
     def flush(self) -> None:
         """Commit the digests recorded (a checkpoint)."""
         self.last = time.monotonic()
-        if not self.rows:
+        if not self.rows and not self.updates:
             return
         with self.catalog._transaction() as db:  # pylint: disable=protected-access
             db.executemany(
                 "INSERT OR REPLACE INTO content (volume_id, ident, ino, size, mtime_ns, ctime_ns,"
-                " algo, digest, hashed_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " algo, digest, hashed_ns, partial_algo, partial)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 self.rows,
             )
+            db.executemany(
+                "UPDATE node SET digest = coalesce(?, digest), partial = ?"
+                " WHERE root_id = ? AND key = ?",
+                self.updates,
+            )
         self.rows = []
+        self.updates = []
 
-    def _store(self) -> None:
+    def _store(self, replacements: dict[int, _Replacement], modes: dict[int, str]) -> None:
         """Replace the snapshots of what the tree covers, in one transaction: the roots that it
         covers are replaced, and so is the part of a root that it scanned again."""
         tree = self.tree
@@ -727,47 +1007,46 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
         with self.catalog._transaction():  # pylint: disable=protected-access
             for root in tree.roots:
                 if root.node is not None:
-                    root_id, key = self._replace(root, aliases)
+                    replacement = replacements[root.node]
+                    root_id, key = self._replace(root, replacement, modes[root.node], aliases)
                     self.db.executemany(
                         f"INSERT INTO node (root_id, {_NODE_COLUMNS})"
-                        f" VALUES ({', '.join('?' * 12)})",
+                        f" VALUES ({', '.join('?' * 13)})",
                         _node_rows(tree, root.node, root_id, key, self.volumes),
                     )
 
-    def _replace(self, root: Root, aliases: str) -> tuple[int, bytes]:
+    def _replace(  # pylint: disable=too-many-locals
+        self, root: Root, replacement: _Replacement, mode: str, aliases: str
+    ) -> tuple[int, bytes]:
         """Remove what the scanned ``root`` replaces; return the root to store it in, and its
         key there."""
         catalog, node = self.catalog, root.node or 0
+        for row_id in replacement.deleted:
+            catalog._delete_root(row_id)  # pylint: disable=protected-access
+        if replacement.splice is not None:
+            outer, key = replacement.splice
+            where, parameters = _subtree(key)
+            self.db.execute(f"DELETE FROM node WHERE root_id = ?{where}", (outer.id, *parameters))
+            weakest = min(outer.mode, mode, key=_mode_order)
+            self.db.execute(
+                "UPDATE root SET updated_ns = ?, mode = ? WHERE id = ?",
+                (self.started, weakest, outer.id),
+            )
+            return outer.id, key
         volume = self.volumes[node]
         fs_path = os.fsencode(volume.info.fs_path(root.real_path))
-        rows = [
-            row
-            for row in catalog._roots()  # pylint: disable=protected-access
-            if row.volume_id == volume.id
-        ]
-        for row in rows:
-            if row.fs_path == fs_path or _inside(row.fs_path, fs_path):
-                catalog._delete_root(row.id)  # pylint: disable=protected-access
-        outer = max(
-            (row for row in rows if _inside(fs_path, row.fs_path)),
-            key=lambda row: len(row.fs_path),
-            default=None,
-        )
-        if outer is not None:
-            key = _relative_key(fs_path, outer.fs_path)
-            if self._can_splice(outer.id, key):
-                where, parameters = _subtree(key)
-                self.db.execute(
-                    f"DELETE FROM node WHERE root_id = ?{where}", (outer.id, *parameters)
-                )
-                self.db.execute(
-                    "UPDATE root SET updated_ns = ? WHERE id = ?", (self.started, outer.id)
-                )
-                return outer.id, key
         cursor = self.db.execute(
-            "INSERT INTO root (volume_id, fs_path, path, scan_id, scanned_ns, issues)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (volume.id, fs_path, os.fsencode(root.real_path), self.scan_id, self.started, aliases),
+            "INSERT INTO root (volume_id, fs_path, path, scan_id, scanned_ns, issues, mode)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                volume.id,
+                fs_path,
+                os.fsencode(root.real_path),
+                self.scan_id,
+                self.started,
+                aliases,
+                mode,
+            ),
         )
         return int(cursor.lastrowid or 0), b""
 
@@ -779,6 +1058,38 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
             "SELECT kind, status FROM node WHERE root_id = ? AND key = ?", (root_id, parent)
         ).fetchone()
         return row is not None and tuple(row) == (Kind.DIRECTORY, Status.OK)
+
+
+def _not_replaced(replacements: dict[int, _Replacement]) -> tuple[str, list[int | bytes]]:
+    """A ``WHERE`` clause (and its parameters) leaving out the nodes that the snapshots of a
+    scan replace."""
+    where: list[str] = []
+    parameters: list[int | bytes] = []
+    deleted = [row_id for replacement in replacements.values() for row_id in replacement.deleted]
+    if deleted:
+        where.append(f"node.root_id NOT IN ({', '.join('?' * len(deleted))})")
+        parameters.extend(deleted)
+    for replacement in replacements.values():
+        if replacement.splice is not None:  # Its key is never empty.
+            outer, key = replacement.splice
+            where.append(
+                "NOT (node.root_id = ? AND (node.key = ? OR (node.key >= ? AND node.key < ?)))"
+            )
+            parameters.extend([outer.id, key, key + b"\0", key + b"\1"])
+    return "".join(f" AND {clause}" for clause in where), parameters
+
+
+def _external_ident(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    ino: int, key: bytes, stable_inodes: int, mount_point: str, mount_root: str, root_path: bytes
+) -> bytes:
+    """The key of the content of a file of a snapshot, as :meth:`_ScanRun._ident` computes it
+    when the file is scanned (by its path at its scan where inode numbers are not stable)."""
+    if stable_inodes:
+        return b"i" + ino.to_bytes(8, "big")
+    scanned = os.path.join(root_path, key.replace(b"\0", b"/"))
+    relative = os.path.relpath(scanned, os.fsencode(mount_point))
+    fs_path = os.path.normpath(os.path.join(os.fsencode(mount_root), relative))
+    return b"p" + hashlib.sha256(fs_path).digest()[:16]
 
 
 def _node_rows(
@@ -793,11 +1104,14 @@ def _node_rows(
             keys[index] = parent_key + b"\0" + name if parent_key else name
         kind = tree.kind[index]
         extra: bytes | None = None
+        digest = partial = None
         if kind == Kind.SYMLINK:
             extra = tree.target.get(index)
         elif kind == Kind.SPECIAL:
             extra = struct.pack(">IQ", *tree.special[index])
-        digest = tree.digest.get(tree.first_link[index]) if kind == Kind.FILE else None
+        elif kind == Kind.FILE:
+            digest = tree.digest.get(tree.first_link[index])
+            partial = tree.partial.get(tree.first_link[index])
         facts = (tree.size[index], tree.mtime_ns[index], tree.ctime_ns[index])
         yield (
             root_id,
@@ -810,6 +1124,7 @@ def _node_rows(
             extra,
             digest,
             tree.detail.get(index),
+            partial,
         )
 
 
@@ -842,7 +1157,7 @@ class _Loader:
         )
         top = len(tree)
         stack: list[tuple[bytes, int]] = []  # The directories entered holding the next node.
-        for node_key, kind, status, *facts, extra, digest, detail in cursor:
+        for node_key, kind, status, *facts, extra, digest, detail, partial in cursor:
             if node_key == key:
                 relative, parent, name = b"", -1, display
             else:
@@ -854,7 +1169,7 @@ class _Loader:
                     continue  # Below an entry that is not a directory entered: left out.
                 parent, name = stack[-1][1], os.fsdecode(name_bytes)
             index = self._append(parent, name, (Kind(kind), Status(status)), facts, detail)
-            self._set_content(index, extra, digest)
+            self._set_content(index, extra, digest, partial)
             # The children of a directory as scanned (also of one that changed during its
             # scan), but not of the second copy of a directory found when loading.
             alias = tree.status[index] == Status.ALIAS and status == Status.OK
@@ -907,15 +1222,22 @@ class _Loader:
             tree.set_status(index, Status.CHANGED, detail)
         return index
 
-    def _set_content(self, index: int, extra: bytes | None, digest: bytes | None) -> None:
+    def _set_content(
+        self, index: int, extra: bytes | None, digest: bytes | None, partial: bytes | None
+    ) -> None:
         tree = self.tree
         kind = tree.kind[index]
         if kind == Kind.SYMLINK and extra is not None:
             tree.target[index] = extra
         elif kind == Kind.SPECIAL and extra is not None:
             tree.special[index] = struct.unpack(">IQ", extra)
-        elif kind == Kind.FILE and digest is not None and tree.first_link[index] == index:
-            tree.digest[index] = digest
+        elif kind == Kind.FILE and tree.first_link[index] >= 0:
+            # Hard links (or the same file in two snapshots) share what any of them knows.
+            first = tree.first_link[index]
+            if digest is not None:
+                tree.digest.setdefault(first, digest)
+            if partial is not None:
+                tree.partial.setdefault(first, partial)
 
     def finish(self) -> Tree:
         """The tree loaded."""

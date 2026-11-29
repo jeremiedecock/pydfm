@@ -52,7 +52,7 @@ Usage
 
 ::
 
-    pydfm scan [--exclude PATTERN]... [--cross-mounts] [--rehash] ROOT...
+    pydfm scan [--exclude PATTERN]... [--cross-mounts] [--mode MODE] [--rehash] ROOT...
     pydfm report [--json] [--min-size SIZE] [PATH...]
     pydfm where [--json] PATH...
     pydfm forget ROOT...
@@ -63,6 +63,16 @@ only read the files that are new or changed, a scan interrupted (Ctrl-C, crash) 
 run again, and the trees of disks that are not plugged in any more stay known (volumes are
 identified by their file-system UUID, wherever they are mounted). Scanning a directory inside a
 root already scanned replaces that part of its snapshot.
+
+A scan reads only the files that may have a copy: a file whose size no other file has (in the
+scan or anywhere in the catalog) is unique without being read; large files are first compared
+by their head and tail; only the files whose head and tail match another one are hashed in
+full (on a collection of photos, about a fifth of the bytes). ``--mode inventory`` reads
+every file (for a disk to compare later, once unplugged: the default on removable disks and
+for the roots inside the ``inventory`` directories of the configuration), ``--mode preview``
+none (candidates only, by size and name). The files are read by several processes on
+solid-state disks, one at a time in the order of their data on hard disks
+(``--device-type`` when the kind of disk is not detected).
 
 ``pydfm report`` prints, from the catalog only, the duplicates among the given paths (scanned
 directories, or directories inside them), or among everything the catalog knows:
@@ -90,6 +100,7 @@ analysis is partial. Defaults can be set in ``~/.config/pydfm/config.toml``::
 
     [scan]
     exclude = [".cache", "*.tmp", "~/.local/share/Trash"]
+    inventory = ["/media/backup"]
 
     [report]
     min_size = "1 MiB"
@@ -109,6 +120,10 @@ only a special file of the same type). The report says whether the names differ 
 - **Exact classes, no guess.** One bottom-up pass gives every entry a canonical class
   (Aho-Hopcroft-Ullman naming of unordered trees): directories get no hash of their own, so
   that a directory identity is exactly the multiset of the classes of its entries.
+- **Partial reads only split.** Other sizes, or other heads and tails, imply other contents;
+  only the full SHA-256 digests tell that two files are the same. A file never hashed
+  although another file has its size (a preview, a disk unplugged before being compared) is
+  never claimed unique nor a duplicate: the report is then partial.
 - **Never a claim on incomplete data.** An entry that could not be read, that vanished or
   changed during the scan, a mount point not entered, an entry excluded or a directory
   reached twice (bind mount) makes every directory holding it unique: it is never reported as

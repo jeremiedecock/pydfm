@@ -3,7 +3,8 @@
 pydfm \- find duplicated files and directories
 .SH SYNOPSIS
 .B pydfm scan
-[\fB\-\-exclude\fR \fIPATTERN\fR]... [\fB\-\-cross\-mounts\fR] [\fB\-\-rehash\fR]
+[\fB\-\-exclude\fR \fIPATTERN\fR]... [\fB\-\-cross\-mounts\fR] [\fB\-\-mode\fR \fIMODE\fR]
+[\fB\-\-rehash\fR] [\fB\-\-device\-type\fR \fBhdd\fR|\fBssd\fR|\fBnvme\fR] [\fB\-\-readers\fR \fIN\fR]
 \fIROOT\fR...
 .br
 .B pydfm report
@@ -22,14 +23,20 @@ Every command also takes \fB\-\-catalog\fR \fIPATH\fR and \fB\-\-config\fR \fIPA
 .SH DESCRIPTION
 .B pydfm scan
 walks the directory trees rooted at the given \fIROOT\fR arguments into a catalog, a SQLite
-database that remembers them. Only the files that are new or changed since a previous scan
-are read: a file is read again when its inode, size, modification time or change time
-differ, or when it had changed less than a few seconds before it was read (a change within
-the same clock tick keeps the times). The digests are saved every few seconds, so that an
+database that remembers them. A file is read only if it may have a copy: another file, in the
+scan or anywhere in the catalog, has its size (the files of the other trees of the catalog
+are read too when needed, if their disk is mounted). Large files are first compared by their
+head and tail, and read whole only if these match another file's; a claim always rests on
+the SHA\-256 digest of the whole contents. Only the files that are new or changed since a
+previous scan are read: a file is read again when its inode, size, modification time or
+change time differ, or when it had changed less than a few seconds before it was read (a
+change within the same clock tick keeps the times). The digests are saved every few seconds, so that an
 interrupted scan resumes when run again. Volumes are identified by their file-system UUID:
 a disk mounted elsewhere keeps its catalog, and the trees of a disk that is not plugged in
 any more stay known. Scanning a directory inside a root already scanned replaces that part
-of its snapshot; scanning a directory holding roots already scanned replaces them.
+of its snapshot; scanning a directory holding roots already scanned replaces them. The files
+are read by several processes on solid\-state disks, one at a time in the order of their data
+on hard disks.
 .PP
 .B pydfm report
 prints, from the catalog only, the groups of duplicated directories (directories whose
@@ -39,7 +46,9 @@ them, and the duplicates inside duplicated directories, among the given \fIPATH\
 Each group shows one copy per distinct position, its size, its number of copies and whether
 the names differ, and the groups are sorted by recoverable bytes. Copies inside duplicated
 directories are counted as implied by them instead of being listed. Each root shows when it
-was scanned: the claims are exact as of the scans.
+was scanned: the claims are exact as of the scans. Files never hashed although other files
+have their size (a preview, or a disk not mounted when compared) make the report partial:
+they are only shown as candidates (same sizes and names), never as duplicates.
 .PP
 .B pydfm where
 lists every copy, in the whole catalog, of the contents of each \fIPATH\fR (a file or a
@@ -84,8 +93,22 @@ Their directories are never reported as duplicates.
 (scan) enter the mount points found below the roots (by default, they are listed and not
 entered)
 .TP
+\fB\-\-mode\fR \fBpreview\fR|\fBanalysis\fR|\fBinventory\fR
+(scan) what to read: nothing (\fBpreview\fR: duplicates are only suspected, by sizes and
+names), the files that may have a copy (\fBanalysis\fR), or every file (\fBinventory\fR,
+for a disk to be compared later, once unplugged). Default: \fBinventory\fR for the roots
+inside the \fBinventory\fR directories of the configuration and on removable disks,
+\fBanalysis\fR otherwise. Scanning again with another mode reads only what is missing.
+.TP
 \fB\-\-rehash\fR
-(scan) read every file again, ignoring the digests known
+(scan) read again what is needed, ignoring the digests known
+.TP
+\fB\-\-device\-type\fR \fBhdd\fR|\fBssd\fR|\fBnvme\fR
+(scan) the kind of disk holding the roots, when it is not detected (e.g. behind a USB
+bridge): one reader in disk order for \fBhdd\fR, several for \fBssd\fR and \fBnvme\fR
+.TP
+\fB\-\-readers\fR \fIN\fR
+(scan) the number of files read at the same time on each disk
 .TP
 \fB\-\-json\fR
 (report, where) print the result as JSON (paths as decoded by Python's \fBos.fsdecode\fR,
@@ -124,13 +147,15 @@ plugged in, to be backed up
 .TP
 .I $XDG_CONFIG_HOME/pydfm/config.toml
 the configuration (\fI~/.config/pydfm/\fR by default), all keys optional:
-\fBcatalog\fR = "\fIPATH\fR"; in \fB[scan]\fR, \fBexclude\fR = [\fIPATTERN\fR, ...] and
-\fBcross_mounts\fR = \fBtrue\fR|\fBfalse\fR; in \fB[report]\fR, \fBmin_size\fR = "\fISIZE\fR".
+\fBcatalog\fR = "\fIPATH\fR"; in \fB[scan]\fR, \fBexclude\fR = [\fIPATTERN\fR, ...],
+\fBcross_mounts\fR = \fBtrue\fR|\fBfalse\fR, \fBmode\fR = "\fIMODE\fR" and \fBinventory\fR =
+[\fIDIRECTORY\fR, ...] (the roots inside them are inventoried by default); in \fB[report]\fR,
+\fBmin_size\fR = "\fISIZE\fR".
 The options take precedence; \fB\-\-exclude\fR adds patterns.
 .SH BUGS
-This is a development version: every non\-empty file is read in full on its first scan,
-similar directories are not reported yet, and a moved or renamed file is read again (its
-change time changes; the files of a moved directory are not, on ext4, XFS and f2fs). See
+This is a development version: similar directories are not reported yet, the number of
+readers per kind of disk is not calibrated yet, and a moved or renamed file is read again
+(its change time changes; the files of a moved directory are not, on ext4, XFS and f2fs). See
 PLAN.md in the source tree for the roadmap.
 .PP
 Report bugs at <https://github.com/jeremiedecock/pydfm/issues>.

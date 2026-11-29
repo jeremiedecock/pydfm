@@ -26,10 +26,14 @@ import pydfm.catalog
 import pydfm.volumes
 from pydfm.catalog import Catalog, CatalogError
 from pydfm.core import Analysis
+from pydfm.devices import ReadPolicy
 from pydfm.scan import Hooks, Mount, read_mounts
 from pydfm.volumes import identify_volume
 
 COMMON = {"common.txt": "common content\n", "other.txt": "other content\n"}
+
+ONE_READER = ReadPolicy(readers=1)
+"""The files read one at a time, in scan order."""
 
 
 def settled() -> int:
@@ -71,20 +75,20 @@ def test_unchanged_files_are_not_read_again(tree: TreeBuilder, catalog: Catalog)
     base = tree({"P1": COMMON, "P2": {**COMMON, "x": "x"}, "empty": b""})
     reads = Reads()
     first = catalog.scan([base], hooks=reads.hooks)
-    assert reads.names() == ["common.txt", "common.txt", "other.txt", "other.txt", "x"]
+    assert reads.names() == ["common.txt", "common.txt", "other.txt", "other.txt"], "x: unique"
     assert first.reused_files == 0
     second = catalog.scan([base], hooks=reads.hooks)
     assert reads.names() == []
-    assert (second.reused_files, second.reused_bytes) == (5, 59)
+    assert (second.reused_files, second.reused_bytes) == (4, 58)
     assert claimed(catalog.analyze([base]), base, "P1/common.txt", "P2/common.txt")
 
 
 def test_rehash_reads_everything(tree: TreeBuilder, catalog: Catalog) -> None:
     base = tree({"P1": COMMON})
     reads = Reads()
-    catalog.scan([base], hooks=reads.hooks)
+    catalog.scan([base], hooks=reads.hooks, mode="inventory")
     reads.names()
-    catalog.scan([base], hooks=reads.hooks, rehash=True)
+    catalog.scan([base], hooks=reads.hooks, mode="inventory", rehash=True)
     assert reads.names() == ["common.txt", "other.txt"]
 
 
@@ -93,13 +97,13 @@ def test_racy_files_are_read_again(tree: TreeBuilder, catalog: Catalog) -> None:
     change of its times (coarse timestamps): its digest is not reused."""
     base = tree({"a": "a"})
     now = Reads(clock=time.time_ns)
-    catalog.scan([base], hooks=now.hooks)
-    catalog.scan([base], hooks=now.hooks)
+    catalog.scan([base], hooks=now.hooks, mode="inventory")
+    catalog.scan([base], hooks=now.hooks, mode="inventory")
     assert now.names() == ["a", "a"], "just written: read at each scan"
     later = Reads(clock=lambda: time.time_ns() + 10 * 10**9)
-    catalog.scan([base], hooks=later.hooks)
+    catalog.scan([base], hooks=later.hooks, mode="inventory")
     assert later.names() == ["a"], "the digest of a racy read is never reused"
-    catalog.scan([base], hooks=now.hooks)
+    catalog.scan([base], hooks=now.hooks, mode="inventory")
     assert now.names() == [], "read long enough after its last change"
 
 
@@ -147,12 +151,13 @@ def test_interrupted_scan_resumes(tree: TreeBuilder, catalog: Catalog) -> None:
         if path.endswith("/c"):
             raise KeyboardInterrupt
 
+    hooks = Hooks(before_open=interrupt_at_c, clock=settled)
     with pytest.raises(KeyboardInterrupt):
-        catalog.scan([base], hooks=Hooks(before_open=interrupt_at_c, clock=settled))
+        catalog.scan([base], hooks=hooks, policy=ONE_READER)
     assert reads.names() == ["a", "b", "c"]
     analysis = catalog.analyze([base])
     assert [issue.kind for issue in analysis.issues] == ["not-in-catalog"], "no snapshot"
-    catalog.scan([base], hooks=reads.hooks)
+    catalog.scan([base], hooks=reads.hooks, policy=ONE_READER)
     assert reads.names() == ["c", "d", "e"]
     db = sqlite3.connect(catalog.path)
     assert [row[0] for row in db.execute("SELECT status FROM scan ORDER BY id")] == [
@@ -165,6 +170,7 @@ CRASHING_SCAN = """
 import os, sys, time
 import pydfm.catalog
 from pydfm.catalog import Catalog
+from pydfm.devices import ReadPolicy
 from pydfm.scan import Hooks
 
 pydfm.catalog.CHECKPOINT_SECONDS = 0
@@ -172,7 +178,8 @@ def crash_at_c(path):
     if path.endswith("/c"):
         os._exit(9)
 clock = lambda: time.time_ns() + int(sys.argv[3])
-Catalog(sys.argv[1]).scan([sys.argv[2]], hooks=Hooks(before_open=crash_at_c, clock=clock))
+hooks = Hooks(before_open=crash_at_c, clock=clock)
+Catalog(sys.argv[1]).scan([sys.argv[2]], hooks=hooks, policy=ReadPolicy(readers=1))
 """
 
 
@@ -183,7 +190,7 @@ def test_crashed_scan_resumes_from_its_last_checkpoint(tree: TreeBuilder, catalo
     completed = subprocess.run(command, env=child_env(), capture_output=True, check=False)
     assert completed.returncode == 9, completed.stderr
     reads = Reads()
-    catalog.scan([base], hooks=reads.hooks)
+    catalog.scan([base], hooks=reads.hooks, policy=ONE_READER)
     assert reads.names() == ["c", "d", "e"]
 
 
@@ -229,7 +236,7 @@ def test_rescan_of_a_subtree_replaces_it(tree: TreeBuilder, catalog: Catalog) ->
     reads = Reads()
     catalog.scan([base], hooks=reads.hooks)
     assert claimed(catalog.analyze([base]), base, "P1", "P2")
-    (base / "P2" / "new.txt").write_text("new\n")
+    (base / "P2" / "new.txt").write_text("fresh content!\n")  # The size of common.txt.
     reads.names()
     catalog.scan([base / "P2"], hooks=reads.hooks)
     assert reads.names() == ["new.txt"]

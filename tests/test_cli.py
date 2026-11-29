@@ -50,6 +50,9 @@ def test_help(tmp_path: Path, home: Path, command: list[str]) -> None:
         (["report"], b"no catalog at "),
         (["where", "."], b"no catalog at "),
         (["scan", "--config", "missing.toml", "."], b"no configuration file at missing.toml"),
+        (["scan", "--mode", "quick", "."], b"invalid choice: 'quick'"),
+        (["scan", "--readers", "0", "."], b"must be at least 1"),
+        (["scan", "--device-type", "usb", "."], b"invalid choice: 'usb'"),
     ],
     ids=[
         "no-command",
@@ -61,6 +64,9 @@ def test_help(tmp_path: Path, home: Path, command: list[str]) -> None:
         "no-catalog",
         "where-no-catalog",
         "missing-config",
+        "bad-mode",
+        "no-reader",
+        "bad-device-type",
     ],
 )
 def test_usage_errors(tmp_path: Path, home: Path, args: list[str], message: bytes) -> None:
@@ -77,7 +83,8 @@ def test_scan_summary(tree: TreeBuilder, home: Path) -> None:
     assert completed.returncode == EXIT_NOTHING, completed.stderr
     assert f"Catalog: {catalog_of(home)}\n".encode() in completed.stdout
     assert b"Scanned: 4 directories, 5 files (60 B)" in completed.stdout
-    assert b"Read and hashed with SHA-256: 5 files (60 B)" in completed.stdout
+    assert b"Read and hashed with SHA-256: 4 files (58 B)" in completed.stdout
+    assert b"Not read, no other file of the same size: 1 file (2 B).\n" in completed.stdout
     assert completed.stderr == b"", "no progress when stderr is not a terminal"
     assert catalog_of(home).is_file()
     again = run_cli(["scan", "."], cwd=base, home=home)
@@ -157,7 +164,8 @@ def test_nothing_found(tree: TreeBuilder, home: Path) -> None:
 
 @skip_if_root
 def test_partial_scan_and_analysis(tree: TreeBuilder, home: Path) -> None:
-    base = tree({"P1": COMMON, "P2": {**COMMON, "locked.txt": "locked\n"}, "P3": COMMON})
+    locked = "locked content\n"  # The size of a file of COMMON: it needs to be read.
+    base = tree({"P1": COMMON, "P2": {**COMMON, "locked.txt": locked}, "P3": COMMON})
     (base / "P2" / "locked.txt").chmod(0)
     scanned = run_cli(["scan", "."], cwd=base, home=home)
     assert scanned.returncode == EXIT_PARTIAL, scanned.stderr
@@ -305,3 +313,27 @@ def test_interrupted_scan(
     monkeypatch.setattr("pydfm.catalog.read_contents", interrupt)
     assert main(["scan", str(base)]) == EXIT_INTERRUPTED
     assert "run the same command again to resume" in capsys.readouterr().err
+
+
+def test_preview_then_analysis(tree: TreeBuilder, home: Path) -> None:
+    base = tree({"P1": COMMON, "P2": COMMON, "P3": {"x.txt": "x\n"}})
+    scanned = run_cli(["scan", "--mode", "preview", "."], cwd=base, home=home)
+    assert scanned.returncode == EXIT_NOTHING, scanned.stderr
+    assert b"(preview: contents not read)" in scanned.stdout
+    assert b"Not read, preview: 5 files (60 B).\n" in scanned.stdout
+    report = run_cli(["report", "."], cwd=base, home=home)
+    assert report.returncode == EXIT_PARTIAL, "candidates only"
+    assert b"*** 1 GROUP OF CANDIDATES, NOT VERIFIED" in report.stdout
+    assert b"*** NO DUPLICATED DIRECTORIES ***" in report.stdout
+    assert b"not-hashed: " in report.stdout
+    as_json = json.loads(run_cli(["report", "--json", "."], cwd=base, home=home).stdout)
+    assert [group["verified"] for group in as_json["groups"]] == [False]
+    assert as_json["stats"]["unverified_files"] == 4
+    where = run_cli(["where", "P1"], cwd=base, home=home)
+    assert where.returncode == EXIT_PARTIAL
+    assert b"only candidates with the same sizes and names" in where.stdout
+    scanned = run_cli(["scan", "--readers", "2", "--device-type", "ssd", "."], cwd=base, home=home)
+    assert b"Read and hashed with SHA-256: 4 files (58 B)" in scanned.stdout
+    report = run_cli(["report", "."], cwd=base, home=home)
+    assert report.returncode == EXIT_DUPLICATES
+    assert b"*** 1 GROUP OF DUPLICATED DIRECTORIES" in report.stdout

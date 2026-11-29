@@ -32,8 +32,9 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 
 - Author: Jérémie Decock. Started in December 2010 as `clonefinder`, renamed `pydfm` in 2015,
   dormant from 2017 (version `3.0.dev3`) to 2026, now being revived as version `4.0`
-  (`4.0.dev0`; phases 0 to 2 of `PLAN.md` done: safety net and modernization, a correct
-  read-only analyzer, then the catalog and incremental scans). Published on PyPI as `pydfm`,
+  (`4.0.dev0`; phases 0 to 3 of `PLAN.md` done: safety net and modernization, a correct
+  read-only analyzer, the catalog and incremental scans, then scale and speed, whose
+  measurements on the developer's real disks remain to be made). Published on PyPI as `pydfm`,
   source on GitHub
   (`jeremiedecock/pydfm`, branch `master`). MIT license.
 - Pure Python ≥ 3.13, standard library only at runtime.
@@ -44,14 +45,17 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 
 | Path | Role |
 |---|---|
-| `src/pydfm/scan.py` | The facts: `scan()` walks the trees into a `Tree` (parallel arrays, one entry per path in preorder), `read_contents()` hashes the files (I5 protocol, `read_digest()`); roots, aliases, mount points (`/proc/self/mountinfo`), statuses and `Issue`s. |
+| `src/pydfm/scan.py` | The facts: `scan()` walks the trees into a `Tree` (parallel arrays, one entry per path in preorder; digests in `Digests` buffers), `read_digests()` and `read_partial()` read a file (I5 protocol); roots, aliases, mount points (`/proc/self/mountinfo`), statuses and `Issue`s. |
+| `src/pydfm/contents.py` | Which files are read, and how: `read_contents()` (the I/O funnel: size groups, heads and tails, full hashes; the modes `preview`, `analysis`, `inventory`; the *externals*, files of other snapshots compared too), reader processes per physical device, FIEMAP order on hard disks. |
+| `src/pydfm/devices.py` | The storage of a file system (`device_of()`: hdd, ssd, nvme or unknown, from mountinfo and sysfs), the `PROFILES` (readers, whole-read limit) and `ReadPolicy` (overrides). |
 | `src/pydfm/core.py` | The analysis: `analyze_tree()` returns an `Analysis` (plain data): exact classes, groups at their distinct positions, hard links, empty items, statistics; `analyze()` scans and reads in memory first (no catalog); `locate()` lists every copy of one entry. |
-| `src/pydfm/catalog.py` | The catalog (SQLite): `Catalog.scan()` (walk, reuse the valid digests, read the others with checkpoints, store the snapshots), `analyze()` and `locate()` (load snapshots into a `Tree`), `forget()`. |
+| `src/pydfm/catalog.py` | The catalog (SQLite, schema version 2): `Catalog.scan()` (walk, reuse the valid digests, find the externals, read what the funnel needs with checkpoints, store the snapshots), `analyze()` and `locate()` (load snapshots into a `Tree`), `forget()`. |
 | `src/pydfm/volumes.py` | Volume identification: `identify_volume()` (file-system UUID by `FS_IOC_GETFSUUID` or udev, path inside the file system, whether inode numbers are stable). |
 | `src/pydfm/config.py` | The TOML configuration file (`$XDG_CONFIG_HOME/pydfm/config.toml`) and `parse_size()`. |
 | `src/pydfm/report.py` | `format_text()` (paths escaped by `quote()`) and `to_json()` of an `Analysis`; `format_scan()`; `format_locations()` and `locations_to_json()` (where). |
 | `src/pydfm/cli.py` | The `pydfm` command: subcommands `scan`, `report`, `where`, `forget` (argparse, `main(argv) -> int`, console entry point, exit statuses, progress on stderr). `python3 -m pydfm` runs it too (`__main__.py`). |
 | `src/pydfm/__init__.py` | `__version__`, the single source of the version (read by `pyproject.toml` and `docs/conf.py`). |
+| `benchmarks/calibrate.py` | Measurements to run on the host, on each real disk: cold reads by size class and number of readers, and `pydfm scan` times (to calibrate `PROFILES`). |
 | `tests/` | The test suite (see below); `tests/data/` holds the hand-made trees `test1` … `test6` and the files of the hash tests. |
 | `pyproject.toml` | Packaging (setuptools, `src/` layout, `pydfm` entry point) and the configuration of pytest, coverage, black, isort, mypy (strict) and pylint. |
 | `justfile` | Development recipes (`just` lists them). |
@@ -64,8 +68,8 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 ## How It Works
 
 `Catalog(path).scan(roots)` then `Catalog(path).analyze(paths)` (the CLI), or
-`analyze(roots, cross_mounts=False, hooks=Hooks())` in memory (details in `PLAN.md`, 2.1, 2.3,
-2.5, 2.6 and the status of phases 1 and 2 in 2.10):
+`analyze(roots, cross_mounts=False, mode="analysis", hooks=Hooks())` in memory (details in
+`PLAN.md`, 2.1, 2.3, 2.4, 2.5, 2.6 and the status of phases 1 to 3 in 2.10):
 
 1. `scan()` (`scan.py`): each root is resolved with `os.path.realpath`; a root equal to or
    inside another one (by path) is not scanned again, nor a root that is the same directory
@@ -80,18 +84,31 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
    the files of the catalog) are recorded as `excluded`, never stat'ed. The result is a `Tree`:
    entries in preorder, names sorted as bytes (the subtree of `i` is `i` to `end[i]`), with
    kind, status, identity, size, times.
-2. `read_contents()`: every non-empty regular file, once per inode (hard links share the first
-   entry), is hashed with SHA-256 by `read_digest()`: `open(O_NOFOLLOW | O_NONBLOCK |
-   O_NOATIME)`, `fstat` equal to the `lstat` (inode, size, `mtime_ns`, `ctime_ns`), 1 MiB reads,
-   `fstat` again and a byte count. Failures set the status of all the links (`unreadable`,
-   `vanished`, `changed`); nothing is fatal. Empty files are never read, nor files whose
-   digest is already in `tree.digest` (set by the catalog).
+2. `read_contents()` (`contents.py`) reads what the classes need, once per inode (hard links
+   share the first entry), among the non-empty regular files that are OK and the externals:
+   none of a size that no other file has; of a shared size, the small ones (up to
+   `max(8 KiB, whole_max)` of their device) whole, the others by their head and tail first
+   (`read_partial()`: 2 × `PARTIAL_BLOCK` bytes, a 128-bit partial digest), then whole if
+   their size and partial digest match another file's (`read_digests()`: SHA-256 and the
+   partial digest on the way). Mode `inventory` reads every file whole, `preview` nothing.
+   Each read follows I5: `open(O_NOFOLLOW | O_NONBLOCK | O_NOATIME)`, `fstat` equal to the
+   `lstat` (inode, size, `mtime_ns`, `ctime_ns`), 1 MiB reads (or `pread` of head and tail),
+   `fstat` again and a byte count, `posix_fadvise(DONTNEED)` after. Failures set the status of
+   all the links (`unreadable`, `vanished`, `changed`); nothing is fatal. Digests already in
+   `tree.digest` and `tree.partial` (set by the catalog) are not computed again. From 2,000
+   files or 256 MiB, the reads run in reader processes (`forkserver`, by batches, at most
+   `readers` batches in flight per physical device; threads are slower than one with small
+   files); a hard disk is read by one reader in FIEMAP order; the hooks run in the calling
+   process before a file is handed to a reader.
 3. `analyze_tree()`: one bottom-up pass gives every entry three exact classes (AHU naming,
-   interned tuples, no hash at the directory level): *content* (relation C: names ignored),
+   interned byte keys, no hash at the directory level): *content* (relation C: names ignored),
    *layout* (relation N: names included, for the `names_differ` label) and *physical* (inodes of
    the non-empty files: hard-linked copies are the same data). Any entry whose status is not OK
    gets a class of its own, and so does every directory holding one (incomplete: never a
-   duplicate). Members of a content class are one entry per physical class (the others are
+   duplicate). A file without digest is unique when no other file has its size, or its size
+   and partial digest; otherwise it is *unverified* (class keyed by size, partial digest and
+   name: a candidate, `Group.verified` false, never a duplicate, one `not-hashed` issue per
+   root), and so is every directory holding one. Members of a content class are one entry per physical class (the others are
    `same_data`); a class is reported when its members have two distinct *positions* or more
    (2.3.4: a root is a position of its own; otherwise one per parent class, with the children
    of one parent of that class standing for all of them), showing one member per position and
@@ -99,11 +116,17 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
    never groups, only counted; symbolic links and special files only count within their
    directories.
 
-The catalog (`catalog.py`, schema in `_SCHEMA`, `PRAGMA user_version` 1) adds, around steps 1
-and 2: the volume of every device met (`volumes.py`: key `uuid:UUID`, paths inside the file
-system); the reuse of the digests of the `content` table, keyed by inode on ext4/XFS/f2fs and
-by a digest of the path elsewhere, valid only with the same inode, size, `mtime_ns`, `ctime_ns`
-and hash, and if the file was not racy (`max(mtime, ctime) < hashed_ns - RACY_MARGIN_NS`, 3 s);
+The catalog (`catalog.py`, schema in `_SCHEMA`, `PRAGMA user_version` 2, migrated from 1 by
+the first scan) adds, around steps 1 and 2: the volume of every device met (`volumes.py`: key `uuid:UUID`, paths inside the file
+system); the reuse of the digests and partial digests of the `content` table (one join with a
+temporary table), keyed by inode on ext4/XFS/f2fs and by a digest of the path elsewhere, valid
+only with the same inode, size, `mtime_ns`, `ctime_ns` and hash (partial: its parameters), and
+if the file was not racy (`max(mtime, ctime) < hashed_ns - RACY_MARGIN_NS`, 3 s); the
+*externals*: the files of the other snapshots whose size is that of a file scanned (leaving out
+what the scan replaces), read too when their root is mounted at its path (their digests then
+stored in their snapshots); the mode of each root (`--mode`, or `inventory` inside a
+`[scan] inventory` directory and on removable disks, `analysis` otherwise; a splice keeps the
+weakest);
 the commit of the new digests every `CHECKPOINT_SECONDS` (and on Ctrl-C); then, in one
 transaction, the snapshot of each root in `node` (key: names joined by NUL, so that key order
 is preorder and a subtree is a key range), replacing the roots it covers, or spliced into an
@@ -120,12 +143,14 @@ mount points not entered and the entries excluded. Every path is escaped by `quo
 invisible characters, undecodable bytes as `\xNN`). The order is deterministic.
 `to_json()` gives the same data (format 1; paths as decoded by `os.fsdecode`, ASCII output).
 
-**CLI.** `pydfm scan [--exclude PATTERN]... [--cross-mounts] [--rehash] ROOT...`,
+**CLI.** `pydfm scan [--exclude PATTERN]... [--cross-mounts] [--mode MODE] [--rehash]
+[--device-type hdd|ssd|nvme] [--readers N] ROOT...`,
 `pydfm report [--json] [--min-size SIZE] [PATH...]`, `pydfm where [--json] PATH...`,
 `pydfm forget ROOT...`, each with `--catalog PATH` and `--config PATH`. Exit status: 0 complete
 (nothing found), 1 duplicates or copies found, 2 usage or internal error (a top-level handler
 prints the traceback), 3 partial (some issue other than a mount point not entered or an
-excluded entry), 130 on Ctrl-C. Live progress on stderr only when it is a terminal. Only
+excluded entry, e.g. unverified files; for `where`, also never-hashed files of the same
+sizes), 130 on Ctrl-C. Live progress on stderr only when it is a terminal. Only
 `scan` and `forget` write, and only to the catalog; `report` and `where` open it with
 `PRAGMA query_only`.
 
@@ -156,7 +181,8 @@ excluded entry), 130 on Ctrl-C. Live progress on stderr only when it is a termin
 | `test_regressions.py` | One test per verified defect of `PLAN.md` (A1 … F7), asserting the *correct* behavior; the defects not fixed yet would be marked `xfail(strict=True)` with the defect id (none left since phase 2). |
 | `oracle.py`, `test_oracle.py` | A brute-force oracle (content classes, collapsed positions of 2.3.4, containment of 2.3.5) and Hypothesis properties against it (all hold but containment, phase 4: `xfail` with an explicit `@example`); the analysis loaded from a catalog equals the analysis of the scan in memory. |
 | `test_golden.py`, `golden/` | Golden text reports of `tests/data/test1` … `test6` (paths relative to `tests/data`). |
-| `test_scale.py` | Synthetic scale tests under time limits (marker `scale`). |
+| `test_scale.py` | Synthetic scale tests under time limits (marker `scale`); `test_analysis_at_scale` takes `PYDFM_SCALE_FILES` files (10⁵ by default; 10⁷: about 90 s and 5 GiB). |
+| `test_contents.py` | The funnel (`small_blocks` fixture: heads and tails of 4 bytes), the modes, the externals, unplugged volumes, the migration of version 1, reader processes (`processes` fixture), devices on a fake sysfs. |
 | `test_catalog.py` | The catalog with the real clock or `settled()`: digests reused or not (racy rule, A9, moved files by key type), interrupted and crashed scans resuming, snapshots replaced or spliced, moves between scans, volumes mounted elsewhere or unplugged, excludes, `locate()`, versions. |
 | `test_scan.py`, `test_analysis.py`, `test_config.py`, `test_cli.py` | The scan and the reads (I5, mounts, roots, excludes), the analysis and its reports, the configuration file, the command line. |
 
@@ -175,10 +201,12 @@ excluded entry), 130 on Ctrl-C. Live progress on stderr only when it is a termin
 
 Details in `PLAN.md` (the defects left, and the residual limits in the status of phase 1).
 
-- **Every non-empty file is read in full on its first scan**, by one thread (the funnel and
-  device-aware concurrency, phase 3); about 1.1 KB of RAM per entry; a rescan without change
-  costs about 17 µs per file (walk, digest lookups and snapshot rewrite), and the catalog
-  about 210 bytes per file.
+- **Not calibrated on real disks**: the device profiles (`devices.PROFILES`) come from the
+  plan, the devcontainer only sees an NVMe through overlayfs (`benchmarks/calibrate.py` is to
+  be run on the host). About 480 bytes of RAM per entry at the peak of an analysis; a rescan
+  without change costs about 20 µs per file (walk in one process, digest lookups, snapshot
+  rewritten whole), the catalog about 300 bytes per file; finding the files of the other
+  snapshots scans the whole `node` table.
 - **A moved or renamed file is read again** (Linux updates its `ctime`, which validates the
   digests); the files of a moved directory are not, where inodes are stable (ext4, XFS, f2fs;
   elsewhere digests are keyed by path).
@@ -192,5 +220,7 @@ Details in `PLAN.md` (the defects left, and the residual limits in the status of
   earlier is an alias, which makes its parents incomplete: give the outer root first.
 - **Recoverable bytes** ignore hard links leaving a group (exact per-inode accounting is the
   planner's, phase 6).
-- **No similar directories nor containment** yet (phase 4), no preview/inventory modes (the
-  funnel, phase 3), no actions (phase 6).
+- **Unverified candidates** only among never-hashed files (a preview, a volume not mounted
+  when compared): a hashed file of the same size is not shown with them (`where` counts
+  them).
+- **No similar directories nor containment** yet (phase 4), no actions (phase 6).
