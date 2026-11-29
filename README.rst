@@ -52,22 +52,49 @@ Usage
 
 ::
 
-    pydfm [--json] [--cross-mounts] DIRECTORY...
+    pydfm scan [--exclude PATTERN]... [--cross-mounts] [--rehash] ROOT...
+    pydfm report [--json] [--min-size SIZE] [PATH...]
+    pydfm where [--json] PATH...
+    pydfm forget ROOT...
 
-analyzes the given directory trees, which are only read (nothing is written anywhere), and
-prints:
+``pydfm scan`` walks the given directory trees, which are only read, into a *catalog* that
+remembers them (``~/.local/share/pydfm/catalog.sqlite``, or ``--catalog PATH``): the next scans
+only read the files that are new or changed, a scan interrupted (Ctrl-C, crash) resumes when
+run again, and the trees of disks that are not plugged in any more stay known (volumes are
+identified by their file-system UUID, wherever they are mounted). Scanning a directory inside a
+root already scanned replaces that part of its snapshot.
+
+``pydfm report`` prints, from the catalog only, the duplicates among the given paths (scanned
+directories, or directories inside them), or among everything the catalog knows:
 
 - the groups of duplicated directories (same contents, recursively), then of duplicated files
   outside them, then of the duplicates inside duplicated directories, each group with its size,
-  its number of copies, whether the names differ, and sorted by recoverable bytes;
+  its number of copies, whether the names differ, and sorted by recoverable bytes
+  (``--min-size`` leaves the small groups out);
 - the hard links and hard-linked copies of directories (the same data: nothing to recover);
 - the number of empty files and directories (never reported as duplicates);
-- the errors (unreadable, vanished, or changed during the scan: the analysis is then partial)
-  and the mount points not entered (``--cross-mounts`` enters them).
+- the errors (unreadable, vanished, or changed during the scan: the analysis is then partial),
+  the mount points not entered (``scan --cross-mounts`` enters them) and the entries excluded
+  (``scan --exclude``).
 
-``--json`` prints the same data as JSON. The exit status is 0 when no duplicate was found, 1
-when duplicates were found, 2 on usage or internal errors, 3 when the analysis is partial. See
-``man pydfm``.
+``pydfm where PATH...`` lists every copy of the contents of each file or directory ("is this
+also on my backup disk?"); ``pydfm forget ROOT...`` removes roots from the catalog.
+
+Each root of a report shows when it was scanned, and whether its disk is still mounted there:
+the claims are exact as of the scans. ``--json``
+prints the same data as JSON. The exit status is 0 when the run is complete and found nothing,
+1 when duplicates (or copies) were found, 2 on usage or internal errors, 3 when the scan or the
+analysis is partial. Defaults can be set in ``~/.config/pydfm/config.toml``::
+
+    catalog = "~/pydfm/catalog.sqlite"
+
+    [scan]
+    exclude = [".cache", "*.tmp", "~/.local/share/Trash"]
+
+    [report]
+    min_size = "1 MiB"
+
+See ``man pydfm``.
 
 
 How duplicates are detected
@@ -83,10 +110,15 @@ only a special file of the same type). The report says whether the names differ 
   (Aho-Hopcroft-Ullman naming of unordered trees): directories get no hash of their own, so
   that a directory identity is exactly the multiset of the classes of its entries.
 - **Never a claim on incomplete data.** An entry that could not be read, that vanished or
-  changed during the scan, a mount point not entered or a directory reached twice (bind
-  mount) makes every directory holding it unique: it is never reported as a duplicate. Files
-  are opened without following links nor blocking, and checked to be still the file that was
-  listed before and after being read.
+  changed during the scan, a mount point not entered, an entry excluded or a directory
+  reached twice (bind mount) makes every directory holding it unique: it is never reported as
+  a duplicate. Files are opened without following links nor blocking, and checked to be still
+  the file that was listed before and after being read.
+- **A digest is reused only for an unchanged file.** The catalog keeps the digest of every
+  file read with its inode, size, modification and change times (the change time cannot be
+  set by programs, unlike the modification time that tag editors or ``cp -p`` restore), and
+  reuses it only if all of them are unchanged and the file had not changed for a few seconds
+  when it was read (a change within the same clock tick keeps the times).
 - **The same data is not a duplicate.** Roots are resolved; the same directory reached
   through two roots (symbolic link, bind mount, overlapping roots) is scanned once; hard
   links of a file, and hard-linked copies of a tree (``cp -al``, rsnapshot), are reported as
@@ -109,7 +141,7 @@ them. From the source tree::
     just test         # run the tests (just coverage: with a coverage report)
     just lint         # black, isort and pylint (just format: reformat the code)
     just mypy         # type checking
-    just run DIRECTORY...   # run pydfm from the source tree
+    just run scan DIRECTORY...   # run pydfm from the source tree
 
 ``tests/test_regressions.py`` holds one test per verified defect, marked ``xfail`` until
 it is fixed; ``tests/test_oracle.py`` checks the analysis against a brute-force oracle on

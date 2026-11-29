@@ -3,10 +3,12 @@
 They record the text report of each tree, so that a change of the analysis or of the report
 cannot go unnoticed: a deliberate change regenerates them (``PYDFM_UPDATE_GOLDEN=1``) and the
 diff is reviewed. The report is deterministic (entries in name order, groups by decreasing
-recoverable bytes); paths are made relative to ``tests/data``.
+recoverable bytes); paths are made relative to ``tests/data``, and the scan times of the
+roots are masked.
 """
 
 import os
+import re
 
 import pytest
 from support import DATA_DIR, TESTS_DIR, run_analysis
@@ -19,6 +21,7 @@ TREES = [f"test{i}" for i in range(1, 7)]
 def test_golden_report(name: str) -> None:
     result = run_analysis(DATA_DIR, [name])
     actual = result.report.replace(f"{DATA_DIR}{os.sep}", "")
+    actual = re.sub(r" \(scanned [-0-9]+ [:0-9]+\)", " (scanned DATE)", actual)
 
     golden = GOLDEN_DIR / f"{name}.txt"
     if os.environ.get("PYDFM_UPDATE_GOLDEN"):

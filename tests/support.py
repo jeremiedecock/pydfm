@@ -7,6 +7,9 @@ only this module has to follow the library API. What the current version cannot 
 (containment, phase 4 of PLAN.md) is left ``None``, and the tests that need it are marked
 ``xfail``.
 
+The analysis runs like the ``pydfm`` command does: a scan into a catalog (in memory, one per
+base directory, kept from one call to the next), then the analysis of what the catalog loads.
+
 Run as a script, it prints the claimed groups as JSON (used by the tests that must run the
 analysis in another process, e.g. inside a user namespace)::
 
@@ -20,6 +23,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,7 +32,8 @@ from typing import Any
 import pytest
 
 import pydfm.core
-from pydfm.core import Group, analyze
+from pydfm.catalog import Catalog
+from pydfm.core import Group
 from pydfm.report import format_text
 from pydfm.scan import Hooks, Kind
 
@@ -199,12 +204,33 @@ class Result:  # pylint: disable=too-many-instance-attributes
 HOOKS = Hooks()
 """The hooks passed to the analysis (set by the injection points below)."""
 
+SETTLED_NS = 3600 * 10**9
+"""How much later than the real time the scans of :func:`run_analysis` think they run: the
+files built by a test are never racy (just written), so that a second run reads nothing.
+The tests of the racy rule use a catalog of their own with the real clock."""
+
+_CATALOG: tuple[Path, Catalog] | None = None
+
+
+def catalog_for(base: Path) -> Catalog:
+    """The catalog of the analyses of ``base`` (a new one when ``base`` changes)."""
+    global _CATALOG  # pylint: disable=global-statement
+    if _CATALOG is None or _CATALOG[0] != base:
+        if _CATALOG is not None:
+            _CATALOG[1].close()
+        _CATALOG = (base, Catalog(":memory:"))
+    return _CATALOG[1]
+
 
 def run_analysis(base: Path, roots: Sequence[str], *, cross_mounts: bool = False) -> Result:
-    """Analyze the trees ``base/root`` for each root (relative paths, or ``.``)."""
+    """Scan the trees ``base/root`` for each root (relative paths, or ``.``) into the catalog
+    of ``base``, then analyze them."""
     base = base.resolve()
     paths = [os.path.join(base, root) for root in roots]
-    analysis = analyze(paths, cross_mounts=cross_mounts, hooks=HOOKS)
+    catalog = catalog_for(base)
+    hooks = dataclasses.replace(HOOKS, clock=lambda: time.time_ns() + SETTLED_NS)
+    catalog.scan(paths, cross_mounts=cross_mounts, hooks=hooks)
+    analysis = catalog.analyze(paths)
 
     def rel(path: str) -> str:
         return os.path.relpath(path, base)
@@ -278,6 +304,20 @@ def run_cli(
     full_env = child_env() | {"HOME": str(home), "LC_ALL": "C.UTF-8"} | dict(env or {})
     command = [*prefix, sys.executable, "-m", "pydfm", *map(str, args)]
     return subprocess.run(command, cwd=cwd, env=full_env, capture_output=True, check=False)
+
+
+def scan_and_report(
+    roots: Sequence[str], *, cwd: Path, home: Path, env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ``pydfm scan ROOTS``, then ``pydfm report ROOTS`` (see :func:`run_cli`).
+
+    Return the run of the report, or the run of the scan if it failed (status 2 or more,
+    except 3: a partial scan).
+    """
+    scanned = run_cli(["scan", *roots], cwd=cwd, home=home, env=env)
+    if scanned.returncode not in (0, 3):
+        return scanned
+    return run_cli(["report", *roots], cwd=cwd, home=home, env=env)
 
 
 def child_env() -> dict[str, str]:

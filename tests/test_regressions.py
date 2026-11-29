@@ -33,6 +33,7 @@ from support import (
     record_content_reads,
     run_analysis,
     run_cli,
+    scan_and_report,
     skip_if_root,
 )
 
@@ -109,7 +110,7 @@ def test_unreadable_root(tree: TreeBuilder, home: Path) -> None:
     base = tree({"u1": COMMON, "u2": COMMON, "ur": Unreadable({"unique.txt": "u\n"})})
     result = run_analysis(base, ["u1", "u2", "ur"])
     assert any("ur" in error for error in result.errors)
-    completed = run_cli(["u1", "u2", "ur"], cwd=base, home=home)
+    completed = scan_and_report(["u1", "u2", "ur"], cwd=base, home=home)
     assert completed.returncode not in (0, 1)
 
 
@@ -215,7 +216,7 @@ def test_partial_analysis_is_reported(tree: TreeBuilder, home: Path) -> None:
     base = tree({"P1": {**COMMON, "secret": Unreadable({"unique.txt": "u\n"})}, "P2": COMMON})
     result = run_analysis(base, ["."])
     assert any("secret" in error for error in result.errors)
-    completed = run_cli(["."], cwd=base, home=home)
+    completed = scan_and_report(["."], cwd=base, home=home)
     assert completed.returncode not in (0, 1)
 
 
@@ -243,7 +244,7 @@ def test_unreadable_file(tree: TreeBuilder, home: Path) -> None:
     (base / "P2" / "locked.txt").chmod(0)
     result = run_analysis(base, ["."])
     assert any("locked.txt" in error for error in result.errors)
-    completed = run_cli(["."], cwd=base, home=home)
+    completed = scan_and_report(["."], cwd=base, home=home)
     assert b"Traceback" not in completed.stderr
 
 
@@ -318,7 +319,7 @@ def test_non_utf8_name(tmp_path: Path) -> None:
 
 def test_non_utf8_name_with_strict_stdout(tmp_path: Path, home: Path) -> None:
     _make_non_utf8_tree(tmp_path)
-    completed = run_cli(
+    completed = scan_and_report(
         ["a", "b"], cwd=tmp_path, home=home, env={"PYTHONIOENCODING": "utf-8:strict"}
     )
     assert_completed(completed)
@@ -327,7 +328,7 @@ def test_non_utf8_name_with_strict_stdout(tmp_path: Path, home: Path) -> None:
 def test_non_utf8_name_is_escaped(tmp_path: Path, home: Path) -> None:
     """The text report escapes the undecodable bytes (F4), whatever stdout's encoding."""
     _make_non_utf8_tree(tmp_path)
-    completed = run_cli(["a", "b"], cwd=tmp_path, home=home)
+    completed = scan_and_report(["a", "b"], cwd=tmp_path, home=home)
     assert completed.returncode == 1, completed.stderr
     assert b"caf\\xe9.txt" in completed.stdout
 
@@ -335,7 +336,6 @@ def test_non_utf8_name_is_escaped(tmp_path: Path, home: Path) -> None:
 # D. HASH CACHE (removed in phase 1, the catalog of phase 2 replaces it) ######
 
 
-@xfail("D1, E9: nothing is incremental until the catalog of phase 2")
 def test_second_run_reads_nothing(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
     base = tree({"P1": COMMON, "P2": {"x.txt": "x\n"}})
     run_analysis(base, ["."])
@@ -344,11 +344,20 @@ def test_second_run_reads_nothing(tree: TreeBuilder, monkeypatch: pytest.MonkeyP
     assert not reads
 
 
-def test_analysis_writes_nothing_in_home(tree: TreeBuilder, home: Path) -> None:
-    """D4: no cache in ~/.pydfm* (and nothing else) any more."""
+def _files(directory: Path) -> dict[Path, int]:
+    return {path: path.stat().st_mtime_ns for path in directory.rglob("*") if path.is_file()}
+
+
+def test_analysis_writes_only_its_catalog_in_home(tree: TreeBuilder, home: Path) -> None:
+    """D4: no cache in ~/.pydfm*, only the catalog in $XDG_DATA_HOME/pydfm (decision 6); and
+    nothing at all for a report."""
     base = tree({"P1": COMMON, "P2": COMMON})
-    run_cli(["."], cwd=base, home=home)
-    assert not list(home.iterdir())
+    run_cli(["scan", "."], cwd=base, home=home)
+    written = _files(home)
+    assert list(written) == [home / ".local" / "share" / "pydfm" / "catalog.sqlite"]
+    run_cli(["report", "."], cwd=base, home=home)
+    run_cli(["where", "P1"], cwd=base, home=home)
+    assert _files(home) == written
 
 
 # E. PERFORMANCE (see also test_scale.py) ##########################################
@@ -404,7 +413,7 @@ def test_likeness_is_bounded(home: Path) -> None:
     data = TESTS_DIR / "data"
     result = run_analysis(data, ["test1"])
     assert frozenset({"test1/a", "test1/a/e"}) not in result.likeness
-    completed = run_cli(["test1"], cwd=data, home=home)
+    completed = scan_and_report(["test1"], cwd=data, home=home)
     assert b"33.333333333333336%" not in completed.stdout
 
 
@@ -419,13 +428,13 @@ def test_newline_in_name_is_unambiguous(tree: TreeBuilder) -> None:
 
 def test_exit_status_tells_whether_duplicates_were_found(tree: TreeBuilder, home: Path) -> None:
     base = tree({"dups": {"P1": COMMON, "P2": COMMON}, "unique": {"x": "x\n", "y": "y\n"}})
-    with_duplicates = run_cli(["dups"], cwd=base, home=home)
-    without_duplicates = run_cli(["unique"], cwd=base, home=home)
+    with_duplicates = scan_and_report(["dups"], cwd=base, home=home)
+    without_duplicates = scan_and_report(["unique"], cwd=base, home=home)
     assert with_duplicates.returncode != without_duplicates.returncode
 
 
 def test_no_misleading_messages(tree: TreeBuilder, home: Path) -> None:
     base = tree({"P1": COMMON, "P2": COMMON})
-    completed = run_cli(["P1", "P2"], cwd=base, home=home)
+    completed = scan_and_report(["P1", "P2"], cwd=base, home=home)
     assert b"Using None database" not in completed.stdout
     assert b"root directory ?" not in completed.stderr

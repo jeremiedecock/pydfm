@@ -21,23 +21,34 @@ mkdir -p "$tree"/{P1,P2} && echo same > "$tree/P1/a" && echo same > "$tree/P2/a"
 Special cases: `mkfifo`, `ln -s`, `ln` (hard links), `chmod 000` (works: the agent is not
 root; give the permissions back before `rm -rf`), a non-UTF-8 name with
 `python3 -c "open(b'$tree/caf\xe9.txt', 'wb')"`, a bind mount inside a user namespace with
-`unshare -Urm sh -c 'mount --bind A B && PYTHONPATH=src python3 -m pydfm A B'`.
+`unshare -Urm sh -c 'mount --bind A B && PYTHONPATH=src python3 -m pydfm scan --catalog C A B'`.
 
 ## Run the CLI
 
+pydfm writes only its catalog (`$XDG_DATA_HOME/pydfm/catalog.sqlite` by default), and the
+home directory is shared with other devcontainers: always use a scratch catalog, with
+`--catalog` on every command or `XDG_DATA_HOME` pointing to a scratch directory (and
+`XDG_CONFIG_HOME` too, so that no configuration file of the developer applies).
+
 ```bash
-just run "$tree"                   # PYTHONPATH=src /usr/bin/python3 -m pydfm "$tree"
-just run --json "$tree" | jq .     # the same data as JSON
+export XDG_DATA_HOME="$(mktemp -d)" XDG_CONFIG_HOME="$(mktemp -d)"
+just run scan "$tree"              # PYTHONPATH=src /usr/bin/python3 -m pydfm scan "$tree"
+just run scan "$tree"              # again: nothing is read ("not read again: N files")
+just run report "$tree"            # the duplicates, from the catalog
+just run report --json "$tree" | jq .
+just run where "$tree/P1"          # every copy of P1
 ```
 
-pydfm writes nothing anywhere (no cache since phase 1; the catalog of phase 2 will live in
-`$XDG_DATA_HOME/pydfm/`: then set `HOME` or `XDG_DATA_HOME` to a scratch directory). The exit
-status tells what was found: 0 nothing, 1 duplicates, 2 usage or internal error, 3 partial
-analysis. Live progress appears on stderr only when it is a terminal. From Python:
-`from pydfm.core import analyze` and `from pydfm.report import format_text, to_json`, with
-`PYTHONPATH=src`. Mount points below a root are not entered (`--cross-mounts` enters them):
-to test them without root, bind-mount in a user namespace as above, or pass fake mounts to
-`pydfm.scan.scan(roots, mounts=[...])`.
+The exit status tells what was found: 0 nothing, 1 duplicates (or copies), 2 usage or
+internal error, 3 partial scan or analysis, 130 interrupted. Live progress appears on stderr
+only when it is a terminal. From Python, with `PYTHONPATH=src`: `pydfm.catalog.Catalog`
+(`Catalog(":memory:")` for experiments: `scan()`, `analyze()`, `locate()`), or
+`pydfm.core.analyze()` (in memory, no catalog), and `from pydfm.report import format_text,
+to_json`. Files just written are *racy* for 3 s (`RACY_MARGIN_NS`): a second scan right away
+reads them again; pass `hooks=Hooks(clock=lambda: time.time_ns() + 3600 * 10**9)` to pretend
+that time has passed. Mount points below a root are not entered (`--cross-mounts` enters
+them): to test them without root, bind-mount in a user namespace as above, or pass fake mounts
+to `pydfm.scan.scan(roots, mounts=[...])`.
 
 The report order is deterministic (entries in name order, groups by decreasing recoverable
 bytes): two runs on the same tree give the same report.
@@ -46,7 +57,7 @@ bytes): two runs on the same tree give the same report.
 
 | Command | What |
 |---|---|
-| `just test` | the whole suite (about 20 s); `just test tests/test_cli.py -k version` for a subset |
+| `just test` | the whole suite (about 30 s); `just test tests/test_cli.py -k version` for a subset |
 | `just test-quick` | without the synthetic scale tests (about 10 s faster) |
 | `just coverage` | tests with a coverage report (terminal, and HTML in `htmlcov/`) |
 | `just lint` | isort and black checks, then pylint (`just format` reformats) |

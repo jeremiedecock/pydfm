@@ -143,6 +143,8 @@ file 24, combinations 129), 743 reported groups mixing different contents, 199 c
   their padding) would keep a stale digest and be reported as a duplicate of its former
   version. Latent only because the cache never hits (D1): fixing D1 naively makes it real.
   `ctime` (not settable by user space), `st_ino`, `st_dev` and nanosecond timestamps are needed.
+  **Fixed in phase 2:** a digest of the catalog is reused only with the same volume, inode,
+  size, `mtime_ns`, `ctime_ns` and hash, and if the file was not racy when read (I6).
 - **A10 (P1) — "Duplicated directories" ignore names, without saying so.** *[verified]*
   `P1 = {IMG_0001.jpg, IMG_0002.jpg}` and `P2 = {birthday.jpg, holidays.jpg}` with the same
   contents are reported as duplicated, exactly like true copies. Content-only equality is a
@@ -235,6 +237,8 @@ A crash after hours of hashing loses everything: there is no checkpoint and no p
   (`caf\xe9.txt`), stdout using `backslashreplace` as a last resort.
 - **C6 (P1) — No interruption handling nor resumability.** *[code]* Ctrl-C or a crash loses all
   the hashing work; the cache that could mitigate it never hits (D1).
+  **Fixed in phase 2:** the digests are committed to the catalog every 2 s and on Ctrl-C: the
+  same command resumes (exit status 130 and a message on Ctrl-C). Residual: the walk restarts.
 - **C7 (P1) — The walk crosses mount points.** *[code]* `os.walk` has no "one file system"
   mode: scanning a directory that contains mount points enters network shares, removable media,
   snapshots or pseudo-filesystems. Combined with A1, bind mounts make data appear twice.
@@ -249,16 +253,19 @@ A crash after hours of hashing loses everything: there is no checkpoint and no p
 ### D. Hash cache (`dbm.dumb`)
 
 **Removed in phase 1** with its options (`--db`, `--nodb`, `--printdb`, `--cleardb`): D1 and
-D3–D7 are fixed by removal; the catalog of phase 2 replaces it, and D2 and A9 apply to it.
+D3–D7 are fixed by removal; the catalog of phase 2 replaces it (D1, D2 and A9 fixed there).
 
 - **D1 (P1) — The cache never hits.** *[verified, measured]* Two runs on the same tree with
   the same database: every file is rehashed (30,007 hash computations out of 30,007 files on
   the second run). `dbm.dumb` returns `bytes`, which `walk()` compares with a `float` mtime and
   an `int` size: always different. The database is write-only and only slows the run down: +55 %
   on the first run and +75 % on the second, compared with `--nodb`.
+  **Fixed in phase 2:** a rescan of an unchanged tree reads nothing (10⁵ files: 1.8 s instead
+  of 5.5 s, warm cache).
 - **D2 (P1) — A naive fix of D1 crashes and is unsafe.** *[code]* The cached digest would be
   `bytes`, then fed to `bytes(item, 'utf-8')` and sorted with `str` digests (`TypeError`); and
-  the validation is too weak (A9).
+  the validation is too weak (A9). **Fixed in phase 2:** typed `STRICT` columns (digests as
+  `BLOB`), strict validation (A9).
 - **D3 (P2) — `--db PATH` is unusable.** *[verified]* It requires `PATH` to be an existing file
   (`os.path.isfile`), whereas `dbm.dumb` creates `PATH.dat`, `PATH.dir` and `PATH.bak`: the
   option fails unless the user first creates an empty file at `PATH`.
@@ -325,8 +332,13 @@ Numbers from the benchmarks are in section 2.9.
   **Fixed in phase 1:** one read per inode.
 - **E8 (P2) — No exclusion or filtering options.** *[code]* No minimum size, no exclusion
   patterns (`.git`, caches, Trash...), no "one file system": everything is read.
+  **Fixed in phases 1 and 2:** one file system by default (phase 1); `scan --exclude PATTERN`
+  (names, or absolute paths; never stat'ed, their directories incomplete), `report
+  --min-size`, and both in the configuration file (phase 2).
 - **E9 (P2) — Nothing is incremental.** *[code]* Each run starts from scratch (D1), although
   most of a personal archive does not change between two analyses.
+  **Fixed in phase 2:** metadata rescans against the catalog; only new, changed and racy files
+  are read (but every file is still read in full on its first scan: the funnel, phase 3).
 - **E10 (P3) — The scan updates the atime of the analyzed files.** *[verified]* Under
   `relatime`, every file not read for 24 h gets its atime rewritten: up to 10⁷ inode writes for
   a read-only analysis. `O_NOATIME` (allowed on files the user owns) avoids it.
@@ -356,7 +368,9 @@ Numbers from the benchmarks are in section 2.9.
 - **F4 (P2) — Ambiguous output.** *[verified]* Paths are printed raw: a name containing a
   newline (`b/x\nc`) reads as two paths. No machine-readable output (JSON, CSV, NUL-separated).
   **Fixed in phase 1:** paths escaped in the text report (`\n`, `\xNN`...), `--json` (CSV and
-  NUL-separated lists: with the options of phase 2).
+  NUL-separated lists: with the options of phase 2). *Phase 2:* not added (to be confirmed by
+  the developer): JSON covers machine-readable output, and a NUL-separated list of duplicates
+  would invite `xargs -0 rm` without the verifier of I8: it belongs to the plans of phase 6.
 - **F5 (P2) — No progress information** during a run that can last hours, besides the initial
   file count. *[code]*
   **Fixed in phase 1:** live progress on stderr when it is a terminal: entries scanned, then files
@@ -381,6 +395,10 @@ Numbers from the benchmarks are in section 2.9.
 - **G1 (P2) — Options of the database are broken** (D3, D5, D7), and the CLI lacks everything
   else a user needs at this scale: excludes, minimum size, one-file-system, number of jobs, hash
   choice, output format, likeness threshold. *[verified/code]*
+  **Fixed in phase 2:** subcommands `scan`, `report`, `where`, `forget` with `--catalog`,
+  `--config`, `--exclude`, `--cross-mounts`, `--rehash`, `--json`, `--min-size`. Left for their
+  phases: number of jobs and device profile (3), hash choice (with the funnel, 3), likeness
+  threshold (4).
 - **G2 (P2) — The pipeline is copy-pasted** in `scripts/pydfm-nox`, `scripts/pydfm` and the
   `core.py` docstring instead of being one library function; the scripts are not entry points.
   *[code]* **Fixed in phase 0:** `pydfm.core.analyze()` runs the pipeline, the CLI calls it.
@@ -428,6 +446,9 @@ Numbers from the benchmarks are in section 2.9.
   4.0 section in `CHANGES.rst`.
 - **H8 (P2) — No configuration** (everything is a constant or a CLI flag), no notion of a scan
   as an object that can be saved, compared or resumed. *[code]*
+  **Fixed in phase 2:** `$XDG_CONFIG_HOME/pydfm/config.toml` (catalog, excludes, cross mounts,
+  minimum size); scans recorded in the catalog (`scan` table: roots, options, status, counts),
+  resumable.
 - **H9 (P2) — Legacy `TODO.md`.** Its items are integrated in this plan (empty files, strict
   identity with names, disjoint directories, unreadable files, GUI, docs, Debian package); it
   can be removed once the developer agrees. **Fixed in phase 0:** removed (decision 11); its
@@ -519,6 +540,11 @@ Guiding principles, in this order:
   algorithm and the partial-hash parameters; apply git's "racy timestamp" rule (an entry
   modified within the timestamp granularity of the scan time is rehashed next time). A cached
   digest is never enough for a destructive action.
+  **Done in phase 2**, with one finding: Linux (ext4, XFS, btrfs, overlayfs) updates the
+  `ctime` of a renamed file, so that with the `ctime` validation (decision 5) a moved or
+  renamed file is read again whatever the key; keying by inode still saves the reads of the
+  files of a moved *directory*, which keep their inode and `ctime` (fclones survives file
+  moves because it does not check the `ctime`). btrfs is keyed by path for now.
 - **I7 — The analysis never writes to the analyzed volumes (fixes E10, D4).** `O_NOATIME`
   when allowed (files owned by the user), no extended attributes written into the scanned trees
   (unlike rmlint's `--xattr` cache), the catalog in `$XDG_DATA_HOME/pydfm/` (data, not cache:
@@ -1208,7 +1234,7 @@ priorities (integrity, then scale, then comfort).
 |---|---|---|---|
 | **0. Safety net** (done) | Regression tests for every scenario of the appendix (`xfail` first), oracle and property-based tests, golden reports; modernization and standalone project (2.2: `pyproject.toml`, `src/` layout, `pydfm` entry point, one library API, type hints, `black`, `isort`, `mypy`, `pylint`, `justfile`, own `.devcontainer/`, `CLAUDE.md`/`AGENTS.md`, `.claude/skills/`, CI in `debian:trixie`, `.deb` packaging); removal of the obsolete Debian packaging and of `misc/tools/check`, metadata cleanup, `TODO.md` merged into this plan. | T1–T4, G2, G4, H1, H2, H5, H7, H9 | Every verified defect is an automated test. |
 | **1. A correct read-only analyzer** (done) | I1–I5, I7, I9 (error recording and exit statuses); exact directory identities and maximal groups (2.3); the new report (sizes, ordering, kinds of match, errors, internal duplicates, empty items) and JSON output; the quadratic likeness phase and the never-hitting `dbm.dumb` cache are *removed* (replaced in phases 4 and 2); the Tk GUI removed (decision 11); code and docstrings in English. | A1–A8, A10, A11, B1–B3, C1–C5, C7, C8, D1, D3–D7 (by removal), E1 (by removal), E5, E7, E10, F1, F2, F4–F8, G3 (by removal), H4, H6 | All regression and oracle tests pass; never a duplicate claim on incomplete or aliased data. |
-| **2. Catalog and incremental scans** | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
+| **2. Catalog and incremental scans** (done) | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
 | **3. Scale and speed** | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
 | **5. Web UI** | `pydfm serve` (2.7), and possibly the Textual TUI. | | Usable on the developer's largest catalog. |
@@ -1272,6 +1298,91 @@ is `xfail` any more but D1/E9 (the catalog, phase 2) and the containment (phase 
     whose only file is a hard link of a file kept elsewhere is a real duplicate of an
     independent copy, but deleting it frees nothing.
   - The read progress is updated per file (a single huge file shows no progress until done).
+
+**Status of phase 2 (done, 2026-11-29).** Exit criterion met: a rescan of an unchanged tree
+reads no file content (the D1/E9 regression test passes, no `xfail` left but containment), an
+interrupted scan (Ctrl-C) and a crashed one (killed process) resume from their last checkpoint.
+
+- *Code* (the defects fixed carry a note in section 1): `catalog.py`, the `Catalog` (SQLite
+  3.46, WAL, `synchronous=NORMAL`, `STRICT` tables, `user_version` 1 and an `application_id`;
+  tables `volume`, `scan`, `root`, `node`, `content`): `scan()` walks with the files of the
+  catalog excluded, identifies the volumes, reuses the valid digests, reads the other files
+  (I5) with a checkpoint every 2 s and on Ctrl-C, then stores the snapshots in one transaction
+  (`wal_checkpoint(TRUNCATE)` at the end); `analyze(paths)` and `locate(paths)` load
+  snapshots into a `Tree` and run the analysis of phase 1 on it; `forget(roots)`.
+  `volumes.py` identifies a file system by `FS_IOC_GETFSUUID` (Linux 6.5, unprivileged), else
+  `/dev/disk/by-uuid`, else by its mount (`mount:TYPE:SOURCE:ROOT:POINT`), a btrfs subvolume
+  by its `f_fsid` too, and gives paths inside the file system (mount root + relative path).
+  `config.py` (TOML, `tomllib`), `cli.py` (subcommands), `report.py` (scan summary, `where`,
+  scan times of the roots, excluded entries, minimum size), `scan.py` (`Excludes` and
+  `Status.EXCLUDED`, `Hooks.clock`, names sorted as bytes, devices met, details per entry,
+  known digests not read again), `core.py` (`Classes` in `Analysis`, `with_min_size()`,
+  `locate()`).
+- *Tests:* 177 tests and 1 `xfail` (containment, phase 4), about 29 s (and the `.deb` build,
+  whose run of the tests found a directory changed during its scan losing its entries when
+  loaded: fixed, with a deterministic test). `run_analysis()` now
+  scans into an in-memory catalog and analyzes what it loads, so that every regression and
+  oracle test goes through the catalog; a new property checks that the analysis loaded from a
+  catalog equals the analysis of the scan in memory on any tree (aliases, overlapping roots);
+  new `test_catalog.py` (racy rule, A9 with times restored, interrupted and killed scans,
+  moved files per key type, splicing and replacement of snapshots, moves between two scans,
+  a volume mounted elsewhere or unplugged, excludes, `locate()`, versions), `test_config.py`;
+  `test_cli.py` rewritten for the subcommands; golden reports unchanged but the scan time of
+  the root (masked).
+- *Measured* (10⁵ files of 0.1–2 KB, 57 MiB, 2,021 directories, warm page cache, overlayfs,
+  hence digests keyed by path): first scan 5.5 s, rescan without change 1.8 s (walk 0.5 s,
+  digest lookups 0.8 s, snapshot rewritten 0.4 s), `report` and `where` 0.7 s (loading and
+  classes 0.57 s), peak RSS 77–143 MiB; catalog 21 MB, about 207 bytes per file (`node` 97,
+  `content` 110). Extrapolated to 10⁷ files: about 3 minutes for an unchanged rescan (more
+  than the "minute or two" of 2.6) and a 2 GB catalog.
+- *Choices made within the plan:*
+  - schema (2.5 was a sketch): `node` keyed by (root, path relative to the root with the names
+    joined by NUL bytes), `WITHOUT ROWID`, instead of (parent id, name): the key order is the
+    preorder of the tree (NUL sorts before any byte of a name), so that loading a root or a
+    subtree is one range scan and replacing a subtree one range delete; `content` keyed by
+    (volume, inode) where inodes are stable (ext2/3/4, XFS, f2fs), by (volume, 128-bit
+    digest of the path) elsewhere, always validated by inode, size and times; the digests also
+    in `node` (a snapshot stays consistent when `content` is updated by a later scan); no
+    `dir_identity` (directory classes are recomputed in seconds, 2.3.3), no partial digests
+    nor hash states yet (the funnel and the three levels of decision 5: phase 3; every file is
+    hashed in full, i.e. the "inventory" level);
+  - snapshots: a scan replaces the snapshots of the roots it covers (same volume); a scan of a
+    directory inside a stored root replaces that subtree in it (*splice*) when its parent is a
+    directory entered by that root's scan, otherwise it is stored as a root of its own;
+    `forget` removes whole roots only (removing a part of a snapshot would make a directory
+    look smaller than it is: a false duplicate);
+  - snapshots of different times: loading treats a directory met twice (same volume and
+    inode) as an alias (its subtree is left out) and a file inode met twice with another size
+    or other times as `changed`: what moved between the scans of two roots (or an inode reused
+    after a deletion) is never reported as its own duplicate. Hard links need the same volume,
+    inode, size and times;
+  - excludes (I2): never stat'ed nor entered, their directories incomplete, not errors (like
+    the mount points not entered: no partial status); a pattern without `/` matches names, with
+    a `/` absolute paths (`fnmatch`); the files of the catalog are always excluded (I7);
+  - racy margin 3 s (`RACY_MARGIN_NS`), checked when a digest is looked up (the time of the
+    read is stored with it); the scan time of a root is the start of its scan;
+  - a root loaded from the catalog says whether its volume is at its path now (`mounted`):
+    otherwise (disk unplugged, or another file system mounted there) its paths are those of
+    its scan, shown "not mounted at this path now" in `report` and `where`;
+  - `report` and `where` open the catalog with `PRAGMA query_only` (read-write file handle when
+    allowed, since read-only connections leave `-wal` and `-shm` files behind): they write
+    nothing; paths given are resolved with `realpath` (symbolic links followed, as for roots),
+    then found by volume, else by the paths stored (a volume not mounted any more);
+  - `pydfm.core.analyze()` stays the library path without a catalog; no `roots` subcommand
+    (`pydfm report` lists the roots with their scan times); no CSV nor NUL-separated output
+    (F4: JSON covers it, and a list of paths to delete belongs to the plans of phase 6);
+  - in the tests, `run_analysis()` uses a clock one hour ahead (`support.SETTLED_NS`) so that
+    the files just written are not racy; the tests of the racy rule use the real clock.
+- *Residual limits found:*
+  - **Moved or renamed files are read again** (I6 finding above); the files of a moved
+    directory are not, on ext4/XFS/f2fs.
+  - **Unchanged rescans cost about 17 µs per file**: one query per digest lookup and the
+    whole snapshot rewritten (phase 3: batched lookups, rewriting only what changed).
+  - The `content` table is never purged (rows of deleted files stay, about 110 bytes each);
+    the walk of an interrupted scan starts again (only the reads are checkpointed).
+  - A file deleted since its scan stays in its snapshot and can be shown as a copy: each root
+    shows its scan time, and actions will re-check everything (I8, phase 6).
+  - No random re-verification sample at each scan (2.6) and no `--paranoid` yet.
 
 ## 3. Prospective: Changes of Technical Stack
 
@@ -1435,8 +1546,8 @@ the result in the `.deb` keeps the runtime Debian-only; to be confirmed when pha
    this analysis on the way (reproduction harness, random oracle, prototype, benchmarks): they
    were written in a temporary directory.
 3. **Batch 3 onwards:** the phases of the roadmap (2.10), one phase per batch, each starting by
-   its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2), phase 1 on 2026-11-29
-   (status in 2.10).
+   its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2), phases 1 and 2 on
+   2026-11-29 (status in 2.10).
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 

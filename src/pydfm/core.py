@@ -38,14 +38,19 @@ directories holding only empty items) and hard links are summarized instead.
 
 __all__ = [
     "Analysis",
+    "Classes",
+    "Copy",
     "Group",
     "HardLinks",
+    "Location",
     "Member",
     "Stats",
     "analyze",
     "analyze_tree",
+    "locate",
 ]
 
+import dataclasses
 import os
 from array import array
 from collections import defaultdict
@@ -134,8 +139,25 @@ class Analysis:  # pylint: disable=too-many-instance-attributes
     hash_name: str
     tree: Tree
     """The scanned entries (low level)."""
-    content_class: "array[int]"
-    """The content class of every entry of ``tree`` (low level)."""
+    classes: "Classes"
+    """The classes of every entry of ``tree`` (low level)."""
+    min_size: int = 0
+    """The groups and hard links smaller than this are left out (:meth:`with_min_size`)."""
+
+    @property
+    def content_class(self) -> "array[int]":
+        """The content class of every entry of ``tree`` (low level)."""
+        return self.classes.content
+
+    def with_min_size(self, min_size: int) -> "Analysis":
+        """The same analysis without the groups and hard links of less than ``min_size``
+        bytes (per copy)."""
+        return dataclasses.replace(
+            self,
+            groups=tuple(group for group in self.groups if group.size >= min_size),
+            hard_links=tuple(links for links in self.hard_links if links.size >= min_size),
+            min_size=min_size,
+        )
 
     @property
     def partial(self) -> bool:
@@ -163,7 +185,7 @@ def analyze(
 
 def analyze_tree(tree: Tree) -> Analysis:
     """Analyze the entries of a scanned tree whose files have been read."""
-    classes = _Classes(tree)
+    classes = Classes(tree)
     finder = _GroupFinder(tree, classes)
     groups = finder.groups()
     stats = Stats(
@@ -185,7 +207,7 @@ def analyze_tree(tree: Tree) -> Analysis:
         issues=tuple(tree.issues),
         hash_name=tree.hash_name,
         tree=tree,
-        content_class=classes.content,
+        classes=classes,
     )
 
 
@@ -193,8 +215,8 @@ def _zeros(typecode: str, length: int) -> "array[int]":
     return array(typecode, bytes(array(typecode).itemsize * length))
 
 
-class _Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-methods
-    """The classes of every entry, and the facts about their subtrees."""
+class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-methods
+    """The classes of every entry, and the facts about their subtrees (low level)."""
 
     def __init__(self, tree: Tree) -> None:
         length = len(tree)
@@ -276,7 +298,7 @@ class _Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-m
 class _GroupFinder:
     """The groups of duplicates and of hard links of a classified tree."""
 
-    def __init__(self, tree: Tree, classes: _Classes) -> None:
+    def __init__(self, tree: Tree, classes: Classes) -> None:
         self.tree = tree
         self.classes = classes
         self.members: dict[int, list[int]] = defaultdict(list)
@@ -390,3 +412,94 @@ class _GroupFinder:
                 found.append((-links.size, first, links))
         found.sort(key=lambda item: item[:2])
         return [item[2] for item in found]
+
+
+# COPIES OF ONE ENTRY ##########################################################
+
+
+@dataclass(frozen=True)
+class Copy:
+    """Another entry with the same contents as a located entry."""
+
+    path: str
+    same_data: bool
+    """A hard link of the file, or a hard-linked copy of the directory: the same data, not an
+    independent copy."""
+    names_differ: bool
+    """Whether its name (file) or the names of its entries (directory) differ."""
+    mounted: bool = True
+    """Whether its root is at its path now (see :attr:`pydfm.scan.Root.mounted`)."""
+
+
+@dataclass(frozen=True)
+class Location:
+    """Every copy of the contents of one entry (:func:`locate`)."""
+
+    path: str
+    kind: str
+    """``directory``, ``file``, ``symlink``, ``special`` or ``unknown``."""
+    state: str
+    """``ok`` (contents known), ``incomplete`` (not fully known: no copy can be claimed),
+    ``empty`` (only empty files and directories: never compared) or ``not-compared``
+    (symbolic links and special files only count within their directories)."""
+    size: int
+    files: int
+    copies: tuple[Copy, ...]
+    """The other entries with the same contents, in scan order (``ok`` only)."""
+
+    @property
+    def found(self) -> bool:
+        """Whether an independent copy exists (not only the same data under another path)."""
+        return any(not copy.same_data for copy in self.copies)
+
+
+_KIND_NAMES = {
+    Kind.UNKNOWN: "unknown",
+    Kind.DIRECTORY: "directory",
+    Kind.FILE: "file",
+    Kind.SYMLINK: "symlink",
+    Kind.SPECIAL: "special",
+}
+
+
+def _root_of(tree: Tree, index: int) -> int:
+    while (parent := tree.parent[index]) >= 0:
+        index = parent
+    return index
+
+
+def locate(analysis: Analysis, index: int) -> Location:
+    """Every copy of the contents of the entry ``index`` of ``analysis.tree``."""
+    tree, classes = analysis.tree, analysis.classes
+    kind = Kind(tree.kind[index])
+    copies: tuple[Copy, ...] = ()
+    if classes.incomplete[index]:
+        state = "incomplete"
+    elif kind not in (Kind.DIRECTORY, Kind.FILE):
+        state = "not-compared"
+    elif classes.empty[index]:
+        state = "empty"
+    else:
+        state = "ok"
+        # Without bytes, the physical class of a directory says nothing (see _GroupFinder).
+        shares_data = kind == Kind.FILE or classes.bytes[index] > 0
+        names = tree.name if kind == Kind.FILE else classes.layout
+        unmounted = {root.node for root in analysis.roots if root.mounted is False}
+        copies = tuple(
+            Copy(
+                path=tree.path(other),
+                same_data=shares_data and classes.physical[other] == classes.physical[index],
+                names_differ=names[other] != names[index],
+                mounted=_root_of(tree, other) not in unmounted,
+            )
+            for other in range(len(tree))
+            if classes.content[other] == classes.content[index] and other != index
+        )
+    return Location(
+        path=tree.path(index),
+        kind=_KIND_NAMES[kind],
+        state=state,
+        size=classes.bytes[index],
+        files=classes.files[index],
+        copies=copies,
+    )

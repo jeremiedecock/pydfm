@@ -68,7 +68,7 @@ lint:
 mypy:
     {{PYTHON}} -m mypy
 
-# Run pydfm from the source tree (e.g. `just run DIRECTORY`)
+# Run pydfm from the source tree (e.g. `just run scan --catalog /tmp/c.sqlite DIRECTORY`)
 run *ARGS:
     PYTHONPATH=src {{PYTHON}} -m pydfm {{ARGS}}
 

@@ -12,6 +12,7 @@ from support import DATA_DIR, Fifo, Symlink
 from pydfm.core import analyze_tree
 from pydfm.scan import (
     ContentError,
+    Excludes,
     FileState,
     Hooks,
     Kind,
@@ -241,3 +242,33 @@ def test_possible_alias_makes_the_analysis_partial(tree: TreeBuilder) -> None:
     ]
     read_contents(scanned)
     assert analyze_tree(scanned).partial
+
+
+# EXCLUDES #####################################################################
+
+
+def test_excludes_match_names_and_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", "/home/u")
+    excludes = Excludes([".git", "*.tmp", "~/.cache", "/data/*/build"], {"/data/catalog.sqlite"})
+    assert excludes.match("/a/b/.git", ".git") == "matches '.git'"
+    assert excludes.match("/a/x.tmp", "x.tmp") == "matches '*.tmp'"
+    assert excludes.match("/home/u/.cache", ".cache") == "matches '~/.cache'"
+    assert excludes.match("/data/p/q/build", "build") == "matches '/data/*/build'"
+    assert excludes.match("/data/catalog.sqlite", "catalog.sqlite") == "the pydfm catalog"
+    assert excludes.match("/a/b/.github", ".github") is None
+    assert excludes.match("/elsewhere/.cache", ".cache") is None
+    assert excludes.match("/data/build", "build") is None
+    assert not Excludes()
+
+
+def test_excluded_entries_are_recorded_not_scanned(tree: TreeBuilder) -> None:
+    base = tree({"P": {"keep.txt": "k", "skip.tmp": "s", "cache": {"deep": {"f": "f"}}}})
+    scanned = scan([base], excludes=Excludes(["*.tmp", f"{base}/P/cache"]))
+    assert sorted(scanned.name) == sorted([str(base), "P", "cache", "keep.txt", "skip.tmp"])
+    assert sorted((issue.path, issue.kind) for issue in scanned.issues) == [
+        (str(base / "P" / "cache"), "excluded"),
+        (str(base / "P" / "skip.tmp"), "excluded"),
+    ]
+    assert not any(issue.is_error for issue in scanned.issues)
+    classes = analyze_tree(scanned).classes
+    assert classes.incomplete[0], "a directory holding excluded entries is incomplete"

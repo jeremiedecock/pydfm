@@ -8,9 +8,10 @@
   modifications.
 - **Data safety first.** pydfm is meant to run on the developer's real data (terabytes of
   photos, music and documents). Never run it, nor any experiment, on real user data: build test
-  trees in a scratch directory (`mktemp -d`). The analysis only reads the analyzed trees (files
-  and directories opened with `O_NOATIME` when allowed) and writes nothing anywhere, and its
-  duplicate claims are exact as of the scan; still, a report is never a proof that something
+  trees in a scratch directory (`mktemp -d`), and use a scratch catalog (`--catalog`, or
+  `XDG_DATA_HOME`), never the developer's. The scan only reads the scanned trees (files and
+  directories opened with `O_NOATIME` when allowed) and writes only its catalog, and its
+  duplicate claims are exact as of the scans; still, a report is never a proof that something
   can be deleted (the trees may change afterwards: `PLAN.md`, I8).
 - **Roadmap:** `PLAN.md` holds the verified defects and the evolution plan discussed with the
   developer. Its section 4 records the developer's decisions (contents-only duplicates,
@@ -31,8 +32,9 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 
 - Author: Jérémie Decock. Started in December 2010 as `clonefinder`, renamed `pydfm` in 2015,
   dormant from 2017 (version `3.0.dev3`) to 2026, now being revived as version `4.0`
-  (`4.0.dev0`; phases 0 and 1 of `PLAN.md` done: safety net and modernization, then a correct
-  read-only analyzer). Published on PyPI as `pydfm`, source on GitHub
+  (`4.0.dev0`; phases 0 to 2 of `PLAN.md` done: safety net and modernization, a correct
+  read-only analyzer, then the catalog and incremental scans). Published on PyPI as `pydfm`,
+  source on GitHub
   (`jeremiedecock/pydfm`, branch `master`). MIT license.
 - Pure Python ≥ 3.13, standard library only at runtime.
 - Target platform: Linux (Debian 13); Windows/macOS are explicitly out of scope and must not
@@ -43,9 +45,12 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 | Path | Role |
 |---|---|
 | `src/pydfm/scan.py` | The facts: `scan()` walks the trees into a `Tree` (parallel arrays, one entry per path in preorder), `read_contents()` hashes the files (I5 protocol, `read_digest()`); roots, aliases, mount points (`/proc/self/mountinfo`), statuses and `Issue`s. |
-| `src/pydfm/core.py` | The analysis: `analyze()` (the library API: scan, read, `analyze_tree()`) returns an `Analysis` (plain data): exact classes, groups at their distinct positions, hard links, empty items, statistics. |
-| `src/pydfm/report.py` | `format_text()` (paths escaped by `quote()`) and `to_json()` of an `Analysis`. |
-| `src/pydfm/cli.py` | The `pydfm` command (argparse, `main(argv) -> int`, console entry point, exit statuses, progress on stderr). `python3 -m pydfm` runs it too (`__main__.py`). |
+| `src/pydfm/core.py` | The analysis: `analyze_tree()` returns an `Analysis` (plain data): exact classes, groups at their distinct positions, hard links, empty items, statistics; `analyze()` scans and reads in memory first (no catalog); `locate()` lists every copy of one entry. |
+| `src/pydfm/catalog.py` | The catalog (SQLite): `Catalog.scan()` (walk, reuse the valid digests, read the others with checkpoints, store the snapshots), `analyze()` and `locate()` (load snapshots into a `Tree`), `forget()`. |
+| `src/pydfm/volumes.py` | Volume identification: `identify_volume()` (file-system UUID by `FS_IOC_GETFSUUID` or udev, path inside the file system, whether inode numbers are stable). |
+| `src/pydfm/config.py` | The TOML configuration file (`$XDG_CONFIG_HOME/pydfm/config.toml`) and `parse_size()`. |
+| `src/pydfm/report.py` | `format_text()` (paths escaped by `quote()`) and `to_json()` of an `Analysis`; `format_scan()`; `format_locations()` and `locations_to_json()` (where). |
+| `src/pydfm/cli.py` | The `pydfm` command: subcommands `scan`, `report`, `where`, `forget` (argparse, `main(argv) -> int`, console entry point, exit statuses, progress on stderr). `python3 -m pydfm` runs it too (`__main__.py`). |
 | `src/pydfm/__init__.py` | `__version__`, the single source of the version (read by `pyproject.toml` and `docs/conf.py`). |
 | `tests/` | The test suite (see below); `tests/data/` holds the hand-made trees `test1` … `test6` and the files of the hash tests. |
 | `pyproject.toml` | Packaging (setuptools, `src/` layout, `pydfm` entry point) and the configuration of pytest, coverage, black, isort, mypy (strict) and pylint. |
@@ -58,8 +63,9 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 
 ## How It Works
 
-`analyze(roots, cross_mounts=False, hooks=Hooks())` in `core.py` (details in `PLAN.md`, 2.1,
-2.3 and the status of phase 1 in 2.10):
+`Catalog(path).scan(roots)` then `Catalog(path).analyze(paths)` (the CLI), or
+`analyze(roots, cross_mounts=False, hooks=Hooks())` in memory (details in `PLAN.md`, 2.1, 2.3,
+2.5, 2.6 and the status of phases 1 and 2 in 2.10):
 
 1. `scan()` (`scan.py`): each root is resolved with `os.path.realpath`; a root equal to or
    inside another one (by path) is not scanned again, nor a root that is the same directory
@@ -70,13 +76,16 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
    recorded with their target, never followed; special files with their type, never opened.
    Mount points below a root (from `/proc/self/mountinfo`) are not entered unless
    `cross_mounts`; a directory met twice is an `alias`; network or FUSE mounts with related
-   sources get a `possible-alias` issue. The result is a `Tree`: entries in preorder (the
-   subtree of `i` is `i` to `end[i]`), with kind, status, identity, size, times.
+   sources get a `possible-alias` issue; entries matching the `Excludes` (user patterns, and
+   the files of the catalog) are recorded as `excluded`, never stat'ed. The result is a `Tree`:
+   entries in preorder, names sorted as bytes (the subtree of `i` is `i` to `end[i]`), with
+   kind, status, identity, size, times.
 2. `read_contents()`: every non-empty regular file, once per inode (hard links share the first
    entry), is hashed with SHA-256 by `read_digest()`: `open(O_NOFOLLOW | O_NONBLOCK |
    O_NOATIME)`, `fstat` equal to the `lstat` (inode, size, `mtime_ns`, `ctime_ns`), 1 MiB reads,
    `fstat` again and a byte count. Failures set the status of all the links (`unreadable`,
-   `vanished`, `changed`); nothing is fatal. Empty files are never read.
+   `vanished`, `changed`); nothing is fatal. Empty files are never read, nor files whose
+   digest is already in `tree.digest` (set by the catalog).
 3. `analyze_tree()`: one bottom-up pass gives every entry three exact classes (AHU naming,
    interned tuples, no hash at the directory level): *content* (relation C: names ignored),
    *layout* (relation N: names included, for the `names_differ` label) and *physical* (inodes of
@@ -90,28 +99,46 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
    never groups, only counted; symbolic links and special files only count within their
    directories.
 
-`format_text()` prints the roots and counts, the duplicated directories, the duplicated files,
+The catalog (`catalog.py`, schema in `_SCHEMA`, `PRAGMA user_version` 1) adds, around steps 1
+and 2: the volume of every device met (`volumes.py`: key `uuid:UUID`, paths inside the file
+system); the reuse of the digests of the `content` table, keyed by inode on ext4/XFS/f2fs and
+by a digest of the path elsewhere, valid only with the same inode, size, `mtime_ns`, `ctime_ns`
+and hash, and if the file was not racy (`max(mtime, ctime) < hashed_ns - RACY_MARGIN_NS`, 3 s);
+the commit of the new digests every `CHECKPOINT_SECONDS` (and on Ctrl-C); then, in one
+transaction, the snapshot of each root in `node` (key: names joined by NUL, so that key order
+is preorder and a subtree is a key range), replacing the roots it covers, or spliced into an
+outer root of the same volume. Loading builds a `Tree` back (volume id as `dev`): a directory
+met twice (same volume and inode) is an alias, a file inode met twice with other times is
+`changed` (moved between the scans of two roots), so that stale snapshots never yield a
+duplicate of itself. Paths asked are found by volume (`_find`), else by the paths stored;
+each root loaded says whether its volume is at its path now (`Root.mounted`).
+
+`format_text()` prints the roots (with their scan times) and counts, the duplicated directories, the duplicated files,
 the duplicates inside duplicated directories, each by decreasing recoverable bytes (`size ×
-(members − 1)`), then the hard links, the empty items, the errors (partial analysis) and the
-mount points not entered. Every path is escaped by `quote()` (backslashes, control and
+(members − 1)`), then the hard links, the empty items, the errors (partial analysis), the
+mount points not entered and the entries excluded. Every path is escaped by `quote()` (backslashes, control and
 invisible characters, undecodable bytes as `\xNN`). The order is deterministic.
 `to_json()` gives the same data (format 1; paths as decoded by `os.fsdecode`, ASCII output).
 
-**CLI.** `pydfm [--json] [--cross-mounts] [--version] DIRECTORY...`. Exit status: 0 nothing
-found, 1 duplicates found, 2 usage or internal error (a top-level handler prints the
-traceback), 3 partial analysis (some issue other than a mount point not entered), 130 on
-Ctrl-C. Live progress on stderr only when it is a terminal. Nothing is written anywhere.
+**CLI.** `pydfm scan [--exclude PATTERN]... [--cross-mounts] [--rehash] ROOT...`,
+`pydfm report [--json] [--min-size SIZE] [PATH...]`, `pydfm where [--json] PATH...`,
+`pydfm forget ROOT...`, each with `--catalog PATH` and `--config PATH`. Exit status: 0 complete
+(nothing found), 1 duplicates or copies found, 2 usage or internal error (a top-level handler
+prints the traceback), 3 partial (some issue other than a mount point not entered or an
+excluded entry), 130 on Ctrl-C. Live progress on stderr only when it is a terminal. Only
+`scan` and `forget` write, and only to the catalog; `report` and `where` open it with
+`PRAGMA query_only`.
 
 ## Running and Testing
 
 - Everything runs with Debian's `/usr/bin/python3` (3.13) and Debian packages. Never
   `pip install` anything (no `--user`, no `-e`): the home directory is shared with other
   devcontainers, and decision 8 excludes PyPI.
-- Run from the source tree: `just run <dir>` (i.e. `PYTHONPATH=src python3 -m pydfm`). There
-  is no cache any more (removed in phase 1; the catalog of phase 2, in `$XDG_DATA_HOME/pydfm/`,
-  will need a scratch `HOME` or an explicit path in experiments).
+- Run from the source tree: `just run scan <dir>` (i.e. `PYTHONPATH=src python3 -m pydfm`),
+  always with a scratch catalog (`--catalog`, or `XDG_DATA_HOME` and `XDG_CONFIG_HOME` set to
+  scratch directories): the default one is in the shared home directory.
 - Checks (the CI runs `just lint`, `just mypy`, `just test` and `just deb`):
-  - `just test` (pytest, about 20 s), `just test-quick` (without the scale tests),
+  - `just test` (pytest, about 30 s), `just test-quick` (without the scale tests),
     `just coverage`;
   - `just lint` (isort and black checks, pylint), `just format` (isort and black), `just mypy`
     (strict, on `src` and `tests`);
@@ -125,12 +152,13 @@ Ctrl-C. Live progress on stderr only when it is a terminal. Nothing is written a
 
 | File | Content |
 |---|---|
-| `support.py` | Tree builder (`make_tree`: files, dirs, `Symlink`, `HardLink`, `Fifo`, `Socket`, `Unreadable`), `run_analysis()` returning a `Result` (claimed groups as relative paths, errors, labels, sizes...), injection points (`before_stat`, `before_read`, `record_content_reads`: they set the `Hooks` of the analysis), `run_cli()` (always with a scratch `HOME`). |
-| `test_regressions.py` | One test per verified defect of `PLAN.md` (A1 … F7), asserting the *correct* behavior; the defects not fixed yet are marked `xfail(strict=True)` with the defect id (only D1/E9, phase 2). |
-| `oracle.py`, `test_oracle.py` | A brute-force oracle (content classes, collapsed positions of 2.3.4, containment of 2.3.5) and Hypothesis properties against it (all hold but containment, phase 4: `xfail` with an explicit `@example`). |
+| `support.py` | Tree builder (`make_tree`: files, dirs, `Symlink`, `HardLink`, `Fifo`, `Socket`, `Unreadable`), `run_analysis()` returning a `Result` (claimed groups as relative paths, errors, labels, sizes...: it scans into an in-memory catalog per base directory, with a clock `SETTLED_NS` ahead so that files are never racy, then analyzes what the catalog loads), injection points (`before_stat`, `before_read`, `record_content_reads`: they set the `Hooks` of the analysis), `run_cli()` (always with a scratch `HOME`) and `scan_and_report()`. |
+| `test_regressions.py` | One test per verified defect of `PLAN.md` (A1 … F7), asserting the *correct* behavior; the defects not fixed yet would be marked `xfail(strict=True)` with the defect id (none left since phase 2). |
+| `oracle.py`, `test_oracle.py` | A brute-force oracle (content classes, collapsed positions of 2.3.4, containment of 2.3.5) and Hypothesis properties against it (all hold but containment, phase 4: `xfail` with an explicit `@example`); the analysis loaded from a catalog equals the analysis of the scan in memory. |
 | `test_golden.py`, `golden/` | Golden text reports of `tests/data/test1` … `test6` (paths relative to `tests/data`). |
 | `test_scale.py` | Synthetic scale tests under time limits (marker `scale`). |
-| `test_scan.py`, `test_analysis.py`, `test_cli.py` | The scan and the reads (I5, mounts, roots), the analysis and its reports, the command line. |
+| `test_catalog.py` | The catalog with the real clock or `settled()`: digests reused or not (racy rule, A9, moved files by key type), interrupted and crashed scans resuming, snapshots replaced or spliced, moves between scans, volumes mounted elsewhere or unplugged, excludes, `locate()`, versions. |
+| `test_scan.py`, `test_analysis.py`, `test_config.py`, `test_cli.py` | The scan and the reads (I5, mounts, roots, excludes), the analysis and its reports, the configuration file, the command line. |
 
 - **Fixing a defect:** its regression test then passes and, being strict, fails the run
   (XPASS): remove its `xfail` marker in the same change, and update `PLAN.md`.
@@ -147,9 +175,16 @@ Ctrl-C. Live progress on stderr only when it is a terminal. Nothing is written a
 
 Details in `PLAN.md` (the defects left, and the residual limits in the status of phase 1).
 
-- **Nothing is incremental**: every run rescans and rehashes everything (the catalog, phase 2),
-  and every non-empty file is read in full, by one thread (the funnel and device-aware
-  concurrency, phase 3); about 1.1 KB of RAM per entry.
+- **Every non-empty file is read in full on its first scan**, by one thread (the funnel and
+  device-aware concurrency, phase 3); about 1.1 KB of RAM per entry; a rescan without change
+  costs about 17 µs per file (walk, digest lookups and snapshot rewrite), and the catalog
+  about 210 bytes per file.
+- **A moved or renamed file is read again** (Linux updates its `ctime`, which validates the
+  digests); the files of a moved directory are not, where inodes are stable (ext4, XFS, f2fs;
+  elsewhere digests are keyed by path).
+- **Snapshots of different times**: each root shows its scan time; something moved between
+  the scans of two roots is incomplete (never its own duplicate), but a file deleted since its
+  scan is still claimed: rescan before acting (phase 6 re-checks everything).
 - **Changes within a clock tick are invisible**: Linux 6.12 timestamps are coarse (a few ms),
   so that a file rewritten with the same size right after its `lstat` keeps its times; the
   claims are exact as of the scan, and must be re-verified before any action (phase 6).
@@ -157,5 +192,5 @@ Details in `PLAN.md` (the defects left, and the residual limits in the status of
   earlier is an alias, which makes its parents incomplete: give the outer root first.
 - **Recoverable bytes** ignore hard links leaving a group (exact per-inode accounting is the
   planner's, phase 6).
-- **No similar directories nor containment** yet (phase 4), no subcommands nor options beyond
-  `--json` and `--cross-mounts` (phase 2), no actions (phase 6).
+- **No similar directories nor containment** yet (phase 4), no preview/inventory modes (the
+  funnel, phase 3), no actions (phase 6).

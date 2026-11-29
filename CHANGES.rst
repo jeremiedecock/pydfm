@@ -43,6 +43,27 @@ Phase 1 (a correct read-only analyzer):
   ``pydfm.file_hash`` and ``pydfm.database`` modules. Library API: ``pydfm.core.analyze()``,
   ``pydfm.report.format_text()`` and ``to_json()``.
 
+Phase 2 (catalog and incremental scans):
+
+- Subcommands: ``pydfm scan ROOT...`` (into a catalog), ``pydfm report [PATH...]``,
+  ``pydfm where PATH...`` (every copy of a file or of a directory's contents) and
+  ``pydfm forget ROOT...``; the form ``pydfm DIRECTORY...`` is gone.
+- A SQLite catalog in ``$XDG_DATA_HOME/pydfm/catalog.sqlite`` (``--catalog`` to choose
+  another one): volumes identified by file-system UUID (a disk mounted elsewhere keeps its
+  catalog, an unplugged one stays known), a snapshot of each root (a rescan of a part of a root
+  replaces that part), the digests of the files read.
+- Incremental scans: a file is read again only when its inode, size, ``mtime`` or ``ctime``
+  changed, or when it had changed within a few seconds of being read (racy timestamps);
+  ``--rehash`` reads everything. The digests are committed every two seconds: an interrupted
+  or crashed scan resumes when run again.
+- ``scan --exclude PATTERN`` (names, or absolute paths; the directories holding excluded
+  entries are never duplicates), ``report --min-size SIZE``, a configuration file
+  (``$XDG_CONFIG_HOME/pydfm/config.toml``: catalog, excludes, cross mounts, minimum size).
+- Reports from the catalog show when each root was scanned; a directory or file met twice
+  because it moved between the scans of two roots is never reported as its own duplicate.
+- Library API: ``pydfm.catalog.Catalog`` (``scan()``, ``analyze()``, ``locate()``,
+  ``forget()``), ``pydfm.core.locate()``, ``pydfm.config``, ``pydfm.volumes``.
+
 0.1 (2010-02-16)
 ----------------
 

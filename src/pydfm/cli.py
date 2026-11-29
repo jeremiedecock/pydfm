@@ -1,9 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2010-2026 Jérémie Decock
 
-"""The ``pydfm`` command: find duplicated files and directories."""
+"""The ``pydfm`` command: scan directory trees into a catalog, then find their duplicates.
 
-__all__ = ["EXIT_DUPLICATES", "EXIT_ERROR", "EXIT_NOTHING", "EXIT_PARTIAL", "main"]
+Subcommands: ``scan`` (walk trees into the catalog, reading only the new and changed files),
+``report`` (the duplicates among what the catalog knows), ``where`` (every copy of some
+files or directories) and ``forget`` (remove roots from the catalog).
+"""
+
+__all__ = [
+    "EXIT_DUPLICATES",
+    "EXIT_ERROR",
+    "EXIT_INTERRUPTED",
+    "EXIT_NOTHING",
+    "EXIT_PARTIAL",
+    "build_parser",
+    "main",
+]
 
 import argparse
 import io
@@ -13,27 +26,38 @@ import sys
 import time
 import traceback
 from collections.abc import Sequence
-from typing import TextIO
+from typing import Any, TextIO
 
 from pydfm import __version__
-from pydfm.core import Analysis, analyze
-from pydfm.report import format_size, format_text, to_json
+from pydfm.catalog import Catalog, CatalogError
+from pydfm.config import Config, ConfigError, load_config, parse_size
+from pydfm.report import (
+    format_locations,
+    format_scan,
+    format_size,
+    format_text,
+    locations_to_json,
+    to_json,
+)
 from pydfm.scan import Hooks, Progress
 
 EXIT_NOTHING = 0
-"""The analysis is complete and found no duplicate."""
+"""Complete, and no duplicate found (``report``) or no copy (``where``); ``scan``: complete."""
 EXIT_DUPLICATES = 1
-"""The analysis is complete and found duplicates."""
+"""Complete, and duplicates found (``report``) or copies found (``where``)."""
 EXIT_ERROR = 2
 """Usage or internal error."""
 EXIT_PARTIAL = 3
-"""Some entries could not be analyzed (see the errors of the report)."""
+"""Some entries could not be scanned or analyzed (see the errors)."""
 EXIT_INTERRUPTED = 130
 
 EPILOG = f"""\
-exit status: {EXIT_NOTHING} no duplicate found, {EXIT_DUPLICATES} duplicates found, \
-{EXIT_ERROR} usage or internal error, {EXIT_PARTIAL} partial analysis (some entries could not \
-be analyzed: see the errors at the end of the report)"""
+exit status: {EXIT_NOTHING} complete (and, for report and where, nothing found), \
+{EXIT_DUPLICATES} duplicates or copies found, {EXIT_ERROR} usage or internal error, \
+{EXIT_PARTIAL} partial (some entries could not be scanned or analyzed: see the errors), \
+{EXIT_INTERRUPTED} interrupted. Files: the catalog in $XDG_DATA_HOME/pydfm/catalog.sqlite \
+(~/.local/share/pydfm/), the configuration in $XDG_CONFIG_HOME/pydfm/config.toml \
+(~/.config/pydfm/)."""
 
 
 class _ProgressLine:
@@ -78,6 +102,13 @@ class _ProgressLine:
             self.stream.flush()
 
 
+def _size(text: str) -> int:
+    try:
+        return parse_size(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Return the parser of the command line options."""
     parser = argparse.ArgumentParser(
@@ -86,52 +117,188 @@ def build_parser() -> argparse.ArgumentParser:
         "The analyzed trees are only read.",
         epilog=EPILOG,
     )
-    parser.add_argument("--json", action="store_true", help="print the report as JSON")
-    parser.add_argument(
+    parser.add_argument("--version", "-v", action="version", version="%(prog)s " + __version__)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--catalog",
+        metavar="PATH",
+        help="the catalog to use (default: $XDG_DATA_HOME/pydfm/catalog.sqlite)",
+    )
+    common.add_argument(
+        "--config",
+        metavar="PATH",
+        help="the configuration file (default: $XDG_CONFIG_HOME/pydfm/config.toml)",
+    )
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
+
+    scan = commands.add_parser(
+        "scan",
+        parents=[common],
+        help="scan directory trees into the catalog",
+        description="Scan directory trees into the catalog: only the files that are new or "
+        "changed since a previous scan are read. An interrupted scan resumes when run again. "
+        "The trees are only read.",
+        epilog=EPILOG,
+    )
+    scan.add_argument(
         "--cross-mounts",
         action="store_true",
-        help="enter the mount points found below the directories (not entered by default)",
+        default=None,
+        help="enter the mount points found below the roots (not entered by default)",
     )
-    parser.add_argument("--version", "-v", action="version", version="%(prog)s " + __version__)
-    parser.add_argument("roots", nargs="+", metavar="DIRECTORY", help="a directory to analyze")
+    scan.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="do not scan the entries whose name (or absolute path, for a pattern with a /) "
+        "matches PATTERN (shell wildcards); their directories are never duplicates (repeatable)",
+    )
+    scan.add_argument(
+        "--rehash", action="store_true", help="read every file again (ignore the digests known)"
+    )
+    scan.add_argument("roots", nargs="+", metavar="ROOT", help="a directory to scan")
+    scan.set_defaults(run=_scan)
+
+    report = commands.add_parser(
+        "report",
+        parents=[common],
+        help="report the duplicates known to the catalog",
+        description="Report the duplicated directories and files among PATHs (scanned "
+        "directories, or directories inside them), or in the whole catalog, as of their scans.",
+        epilog=EPILOG,
+    )
+    report.add_argument("--json", action="store_true", help="print the report as JSON")
+    report.add_argument(
+        "--min-size",
+        type=_size,
+        metavar="SIZE",
+        help="leave out the groups of less than SIZE per copy (e.g. 1MiB)",
+    )
+    report.add_argument("paths", nargs="*", metavar="PATH", help="a directory in the catalog")
+    report.set_defaults(run=_report)
+
+    where = commands.add_parser(
+        "where",
+        parents=[common],
+        help="list every copy of files or directories",
+        description="List every copy, in the whole catalog, of the contents of each PATH (a "
+        "file or a directory in the catalog), as of their scans.",
+        epilog=EPILOG,
+    )
+    where.add_argument("--json", action="store_true", help="print the copies as JSON")
+    where.add_argument("paths", nargs="+", metavar="PATH", help="a file or directory")
+    where.set_defaults(run=_where)
+
+    forget = commands.add_parser(
+        "forget",
+        parents=[common],
+        help="remove roots from the catalog",
+        description="Remove scanned roots from the catalog (the trees are not touched).",
+    )
+    forget.add_argument("roots", nargs="+", metavar="ROOT", help="a root of the catalog")
+    forget.set_defaults(run=_forget)
     return parser
 
 
-def exit_status(analysis: Analysis) -> int:
-    """The exit status for ``analysis``."""
+def _catalog_path(args: argparse.Namespace, config: Config) -> str:
+    return args.catalog or config.catalog or Catalog.default_path()
+
+
+def _write(output: str) -> None:
+    sys.stdout.write(output)
+    sys.stdout.flush()
+
+
+def _write_json(data: dict[str, Any]) -> None:
+    _write(json.dumps(data, indent=2, ensure_ascii=True) + "\n")
+
+
+def _scan(args: argparse.Namespace, config: Config) -> int:
+    for path in args.roots:
+        if not os.path.isdir(path):
+            raise _UsageError(f"{path} is not a directory")
+    progress = _ProgressLine(sys.stderr)
+    cross_mounts = config.cross_mounts if args.cross_mounts is None else args.cross_mounts
+    with Catalog(_catalog_path(args, config)) as catalog:
+        try:
+            result = catalog.scan(
+                args.roots,
+                cross_mounts=cross_mounts,
+                exclude=[*config.exclude, *args.exclude],
+                rehash=args.rehash,
+                hooks=Hooks(progress=progress),
+            )
+        finally:
+            progress.clear()
+    _write(format_scan(result))
+    return EXIT_PARTIAL if result.partial else EXIT_NOTHING
+
+
+def _report(args: argparse.Namespace, config: Config) -> int:
+    with Catalog(_catalog_path(args, config), readonly=True) as catalog:
+        analysis = catalog.analyze(args.paths or None)
+    min_size = config.min_size if args.min_size is None else args.min_size
+    if min_size:
+        analysis = analysis.with_min_size(min_size)
+    if args.json:
+        _write_json(to_json(analysis))
+    else:
+        _write(format_text(analysis))
     if analysis.partial:
         return EXIT_PARTIAL
     return EXIT_DUPLICATES if analysis.found else EXIT_NOTHING
+
+
+def _where(args: argparse.Namespace, config: Config) -> int:
+    with Catalog(_catalog_path(args, config), readonly=True) as catalog:
+        locations = catalog.locate(args.paths)
+    if args.json:
+        _write_json(locations_to_json(locations))
+    else:
+        _write(format_locations(locations))
+    if any(location.state == "incomplete" for location in locations):
+        return EXIT_PARTIAL
+    return EXIT_DUPLICATES if any(location.found for location in locations) else EXIT_NOTHING
+
+
+def _forget(args: argparse.Namespace, config: Config) -> int:
+    with Catalog(_catalog_path(args, config)) as catalog:
+        forgotten = catalog.forget(args.roots)
+    _write("".join(f"Forgotten: {path}\n" for path in forgotten))
+    return EXIT_NOTHING
+
+
+class _UsageError(Exception):
+    """A usage error found after parsing (printed like argparse's)."""
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the ``pydfm`` command and return its exit status (argparse exits on usage errors)."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    for path in args.roots:
-        if not os.path.isdir(path):
-            parser.error(f"{path} is not a directory")
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")
-    progress = _ProgressLine(sys.stderr)
     try:
-        try:
-            analysis = analyze(
-                args.roots, cross_mounts=args.cross_mounts, hooks=Hooks(progress=progress)
-            )
-        finally:
-            progress.clear()
-        if args.json:
-            output = json.dumps(to_json(analysis), indent=2, ensure_ascii=True) + "\n"
-        else:
-            output = format_text(analysis)
-        sys.stdout.write(output)
-        sys.stdout.flush()
+        config = load_config(args.config)
+        status: int = args.run(args, config)
+    except (_UsageError, ConfigError) as error:
+        print(f"{parser.prog} {args.command}: error: {error}", file=sys.stderr)
+        return EXIT_ERROR
+    except CatalogError as error:
+        print(f"pydfm: error: {error}", file=sys.stderr)
+        return EXIT_ERROR
     except KeyboardInterrupt:
-        print("pydfm: interrupted", file=sys.stderr)
+        message = "pydfm: interrupted"
+        if args.command == "scan":
+            message += (
+                " (the files read so far are kept in the catalog: run the same command again "
+                "to resume)"
+            )
+        print(message, file=sys.stderr)
         return EXIT_INTERRUPTED
     except BrokenPipeError:
-        # The reader went away (e.g. "pydfm DIR | head"): silence the final flush.
+        # The reader went away (e.g. "pydfm report | head"): silence the final flush.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return EXIT_ERROR
     except Exception:  # pylint: disable=broad-exception-caught
@@ -139,7 +306,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # exceptions).
         print(f"pydfm: internal error\n{traceback.format_exc()}", file=sys.stderr, end="")
         return EXIT_ERROR
-    return exit_status(analysis)
+    return status
 
 
 if __name__ == "__main__":

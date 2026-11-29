@@ -19,13 +19,15 @@ O_NOATIME)``, ``fstat`` (same inode, size and times as the ``lstat``), read and 
 
 Errors are recorded as :class:`Issue` objects and in the status of the entries, never fatal.
 An entry whose status is not :attr:`Status.OK` makes every directory holding it incomplete:
-the analysis never reports it as a duplicate of anything. The scan never writes to the
-scanned trees: files and directories are opened with ``O_NOATIME`` when allowed.
+the analysis never reports it as a duplicate of anything; so do the entries excluded by the
+user (:class:`Excludes`), which are recorded but never stat'ed nor entered. The scan never
+writes to the scanned trees: files and directories are opened with ``O_NOATIME`` when allowed.
 """
 
 __all__ = [
     "HASH_NAME",
     "ContentError",
+    "Excludes",
     "FileState",
     "Hooks",
     "Issue",
@@ -35,6 +37,8 @@ __all__ = [
     "Root",
     "Status",
     "Tree",
+    "files_to_hash",
+    "normalize_pattern",
     "parse_mountinfo",
     "possible_aliases",
     "read_contents",
@@ -44,13 +48,15 @@ __all__ = [
 ]
 
 import errno
+import fnmatch
 import hashlib
 import io
 import os
 import re
 import stat
+import time
 from array import array
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import NamedTuple
@@ -93,6 +99,8 @@ class Status(IntEnum):
     """A directory already met through another path (bind mount): not entered twice."""
     MOUNT_POINT = 5
     """A mount point below a root, not entered."""
+    EXCLUDED = 6
+    """Excluded by the user (or the catalog itself), neither stat'ed nor entered."""
 
 
 ISSUE_KINDS = {
@@ -101,7 +109,11 @@ ISSUE_KINDS = {
     Status.CHANGED: "changed",
     Status.ALIAS: "alias",
     Status.MOUNT_POINT: "mount-point",
+    Status.EXCLUDED: "excluded",
 }
+
+NOT_ERRORS = frozenset({"mount-point", "excluded"})
+"""The kinds of issues that do not make an analysis partial (the user chose them)."""
 
 
 @dataclass(frozen=True)
@@ -111,19 +123,21 @@ class Issue:
     path: str
     kind: str
     """``unreadable``, ``vanished``, ``changed`` (during the scan), ``alias`` (a directory
-    met twice), ``possible-alias`` (two mounts that may be the same network file system) or
-    ``mount-point`` (not entered)."""
+    met twice), ``possible-alias`` (two mounts that may be the same network file system),
+    ``mount-point`` (not entered), ``excluded`` (by the user) or ``not-in-catalog`` (a path
+    asked of a catalog that never scanned it)."""
     detail: str
 
     @property
     def is_error(self) -> bool:
-        """Whether the issue makes the analysis partial (all but the mount points not entered)."""
-        return self.kind != "mount-point"
+        """Whether the issue makes the analysis partial (all but the mount points not entered
+        and the excluded entries)."""
+        return self.kind not in NOT_ERRORS
 
 
 @dataclass(frozen=True)
-class Root:
-    """A root given to :func:`scan`."""
+class Root:  # pylint: disable=too-many-instance-attributes
+    """A root given to :func:`scan` (or to :meth:`pydfm.catalog.Catalog.analyze`)."""
 
     path: str
     """As given."""
@@ -136,6 +150,14 @@ class Root:
     """Index of its entry when scanned."""
     other: str | None = None
     """The scanned root it is the same directory as, or inside of."""
+    scanned_ns: int | None = None
+    """When it was scanned, for a root loaded from a catalog."""
+    updated_ns: int | None = None
+    """When a part of it was scanned again, for a root loaded from a catalog."""
+    mounted: bool | None = None
+    """For a root loaded from a catalog: whether its volume is at its path now (not when the
+    disk is unplugged, or another file system is mounted there: its paths are then those of
+    its scan)."""
 
 
 @dataclass(frozen=True)
@@ -159,6 +181,8 @@ class Hooks:
     """Called with the path of an entry after it has been listed and before its ``lstat``."""
     before_open: Callable[[str], None] | None = None
     """Called with the path of a file after its ``lstat`` and before it is opened to be read."""
+    clock: Callable[[], int] = time.time_ns
+    """The wall clock (nanoseconds since the epoch), compared with the times of the files."""
 
 
 NO_HOOKS = Hooks()
@@ -199,9 +223,13 @@ class Tree:  # pylint: disable=too-many-instance-attributes
     roots: list[Root] = field(default_factory=list)
     issues: list[Issue] = field(default_factory=list)
     read_files: int = 0
-    """Number of files (inodes) read."""
+    """Number of files (inodes) read, or hashed for a tree loaded from a catalog."""
     read_bytes: int = 0
     hash_name: str = HASH_NAME
+    devices: dict[int, int] = field(default_factory=dict)
+    """The first directory entered on each device (``st_dev``)."""
+    detail: dict[int, str] = field(default_factory=dict)
+    """What happened to each entry whose status is not OK."""
 
     def __len__(self) -> int:
         return len(self.name)
@@ -217,20 +245,33 @@ class Tree:  # pylint: disable=too-many-instance-attributes
         first_link: int = -1,
     ) -> int:
         """Append an entry (its subtree is closed by :meth:`close`) and return its index."""
+        if st is None:
+            return self.append_facts(parent, name, kind, status, (0, 0, 0, 0, 0), first_link)
+        size = st.st_size if kind == Kind.FILE else 0
+        facts = (st.st_dev, st.st_ino, size, st.st_mtime_ns, st.st_ctime_ns)
+        return self.append_facts(parent, name, kind, status, facts, first_link)
+
+    def append_facts(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        parent: int,
+        name: str,
+        kind: Kind,
+        status: Status,
+        facts: tuple[int, int, int, int, int],
+        first_link: int = -1,
+    ) -> int:
+        """Append an entry from its facts: ``(dev, ino, size, mtime_ns, ctime_ns)``."""
         index = len(self.name)
         self.parent.append(parent)
         self.name.append(name)
         self.kind.append(kind)
         self.status.append(status)
-        if st is None:
-            for column in (self.dev, self.ino, self.size, self.mtime_ns, self.ctime_ns):
-                column.append(0)
-        else:
-            self.dev.append(st.st_dev)
-            self.ino.append(st.st_ino)
-            self.size.append(st.st_size if kind == Kind.FILE else 0)
-            self.mtime_ns.append(st.st_mtime_ns)
-            self.ctime_ns.append(st.st_ctime_ns)
+        dev, ino, size, mtime_ns, ctime_ns = facts
+        self.dev.append(dev)
+        self.ino.append(ino)
+        self.size.append(size)
+        self.mtime_ns.append(mtime_ns)
+        self.ctime_ns.append(ctime_ns)
         self.end.append(index + 1)
         self.first_link.append(index if kind == Kind.FILE and first_link < 0 else first_link)
         return index
@@ -265,7 +306,19 @@ class Tree:  # pylint: disable=too-many-instance-attributes
     def set_status(self, index: int, status: Status, detail: str) -> None:
         """Record a problem with entry ``index``."""
         self.status[index] = status
+        self.detail[index] = detail
         self.issues.append(Issue(self.path(index), ISSUE_KINDS[status], detail))
+
+    def find(self, index: int, names: Sequence[str]) -> int | None:
+        """The entry at the relative path ``names`` below the directory ``index``."""
+        for name in names:
+            found = next(
+                (child for child in self.children(index) if self.name[child] == name), None
+            )
+            if found is None:
+                return None
+            index = found
+        return index
 
 
 # MOUNTS #######################################################################
@@ -366,6 +419,73 @@ def possible_aliases(mounts: Sequence[Mount]) -> list[tuple[Mount, Mount]]:
     return pairs
 
 
+# EXCLUDES #####################################################################
+
+
+class Excludes:
+    """The entries that the user does not want scanned.
+
+    A pattern without ``/`` is matched against the name of every entry, a pattern with a ``/``
+    against its absolute path (made absolute and normalized, ``~`` expanded), with the shell
+    wildcards of :mod:`fnmatch` (``*`` also matches ``/`` in a path). ``paths`` are excluded
+    exactly, for ``reason`` (the files of the catalog). The roots themselves are never
+    excluded.
+    """
+
+    def __init__(
+        self,
+        patterns: Sequence[str] = (),
+        paths: Collection[str] = (),
+        reason: str = "the pydfm catalog",
+    ) -> None:
+        self.patterns = tuple(patterns)
+        self.paths = frozenset(paths)
+        self.reason = reason
+        self._names = [(p, _regex(p)) for p in self.patterns if "/" not in p]
+        self._paths = [(p, _regex(normalize_pattern(p))) for p in self.patterns if "/" in p]
+        self._any_name = _union(self._names)
+        self._any_path = _union(self._paths)
+
+    def __bool__(self) -> bool:
+        return bool(self.patterns or self.paths)
+
+    def __repr__(self) -> str:
+        return f"Excludes({self.patterns!r}, {sorted(self.paths)!r})"
+
+    def match(self, path: str, name: str) -> str | None:
+        """Why the entry ``name`` at ``path`` is excluded, ``None`` if it is not."""
+        if path in self.paths:
+            return self.reason
+        for text, union, patterns in (
+            (name, self._any_name, self._names),
+            (path, self._any_path, self._paths),
+        ):
+            if union is not None and union.fullmatch(text):
+                pattern = next(p for p, regex in patterns if regex.fullmatch(text))
+                return f"matches {pattern!r}"
+        return None
+
+
+def normalize_pattern(pattern: str) -> str:
+    """A path pattern made absolute and normalized (a name pattern is returned unchanged)."""
+    if "/" not in pattern:
+        return pattern
+    return os.path.abspath(os.path.expanduser(pattern))
+
+
+def _regex(pattern: str) -> re.Pattern[str]:
+    return re.compile(fnmatch.translate(pattern), re.DOTALL)
+
+
+def _union(patterns: list[tuple[str, re.Pattern[str]]]) -> re.Pattern[str] | None:
+    if not patterns:
+        return None
+    return re.compile("|".join(f"(?:{regex.pattern})" for _, regex in patterns), re.DOTALL)
+
+
+NO_EXCLUDES = Excludes()
+
+
 # SCAN #########################################################################
 
 
@@ -407,6 +527,8 @@ class _Listed:
     st: os.stat_result | None
     error: OSError | None = None
     target: bytes | None = None
+    excluded: str | None = None
+    """Why the entry is excluded (it is then not stat'ed)."""
 
 
 @dataclass
@@ -423,12 +545,15 @@ class _Frame:
 class _Scanner:  # pylint: disable=too-many-instance-attributes,too-few-public-methods
     """The state of one :func:`scan`."""
 
-    def __init__(self, mounts: list[Mount] | None, cross_mounts: bool, hooks: Hooks) -> None:
+    def __init__(
+        self, mounts: list[Mount] | None, cross_mounts: bool, hooks: Hooks, excludes: Excludes
+    ) -> None:
         self.tree = Tree()
         self.mounts = mounts
         self.mount_points = None if mounts is None else {mount.point for mount in mounts}
         self.cross_mounts = cross_mounts
         self.hooks = hooks
+        self.excludes = excludes
         self.directories: dict[tuple[int, int], int] = {}
         """Directories entered, by ``(st_dev, st_ino)`` (aliases)."""
         self.inodes: dict[tuple[int, int], int] = {}
@@ -475,6 +600,9 @@ class _Scanner:  # pylint: disable=too-many-instance-attributes,too-few-public-m
         st = listed.st
         if st is None:
             index = tree.append(parent, listed.name, Kind.UNKNOWN)
+            if listed.excluded is not None:
+                tree.set_status(index, Status.EXCLUDED, listed.excluded)
+                return index
             error = listed.error or OSError("no status")
             tree.set_status(index, _status_of(error), _detail(error))
             return index
@@ -509,6 +637,7 @@ class _Scanner:  # pylint: disable=too-many-instance-attributes,too-few-public-m
         """List the directory ``index`` and push it on ``stack`` (or record why it cannot)."""
         tree = self.tree
         self.directories[(tree.dev[index], tree.ino[index])] = index
+        tree.devices.setdefault(tree.dev[index], index)
         try:
             fd = _open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError as error:
@@ -526,12 +655,15 @@ class _Scanner:  # pylint: disable=too-many-instance-attributes,too-few-public-m
             return
         finally:
             os.close(fd)
-        entries.sort(key=lambda listed: listed.name)
+        # By name as bytes: the order of a catalog, whatever the encoding of the names.
+        entries.sort(key=lambda listed: os.fsencode(listed.name))
         stack.append(_Frame(index, path, iter(entries), st.st_mtime_ns, st.st_ctime_ns))
         if self.hooks.progress is not None:
             self.hooks.progress(Progress("scan", entries=len(tree)))
 
     def _stat(self, fd: int, directory: str, name: str) -> _Listed:
+        if self.excludes and (reason := self.excludes.match(os.path.join(directory, name), name)):
+            return _Listed(name, None, excluded=reason)
         if self.hooks.before_stat is not None:
             self.hooks.before_stat(os.path.join(directory, name))
         try:
@@ -594,21 +726,23 @@ def _check_aliased_mounts(tree: Tree, mounts: list[Mount], crossed: list[str]) -
         tree.issues.append(Issue(mount1.point, "possible-alias", detail))
 
 
-def scan(
+def scan(  # pylint: disable=too-many-arguments
     roots: Sequence[str | os.PathLike[str]],
     *,
     cross_mounts: bool = False,
     hooks: Hooks = NO_HOOKS,
     mounts: list[Mount] | None = None,
+    excludes: Excludes = NO_EXCLUDES,
 ) -> Tree:
     """Scan the directory trees rooted at ``roots`` (file contents are not read).
 
     Mount points below the roots are entered only if ``cross_mounts`` is true; ``mounts``
-    defaults to :func:`read_mounts`.
+    defaults to :func:`read_mounts`. The entries matching ``excludes`` are recorded as
+    excluded, and neither stat'ed nor entered.
     """
     if mounts is None:
         mounts = read_mounts()
-    scanner = _Scanner(mounts, cross_mounts, hooks)
+    scanner = _Scanner(mounts, cross_mounts, hooks, excludes)
     tree = scanner.tree
     given = [os.fspath(root) for root in roots]
     real_paths = [os.path.realpath(path) for path in given]
@@ -683,9 +817,10 @@ def read_digest(path: str, expected: FileState) -> bytes:
     return hasher.digest()
 
 
-def read_contents(tree: Tree, hooks: Hooks = NO_HOOKS) -> None:
-    """Hash every non-empty regular file of ``tree`` that is OK, once per inode."""
-    todo = [
+def files_to_hash(tree: Tree) -> list[int]:
+    """The entries whose content needs a digest: the non-empty regular files that are OK, one
+    per inode (the first link)."""
+    return [
         index
         for index in range(len(tree))
         if tree.kind[index] == Kind.FILE
@@ -693,6 +828,20 @@ def read_contents(tree: Tree, hooks: Hooks = NO_HOOKS) -> None:
         and tree.first_link[index] == index
         and tree.size[index] > 0
     ]
+
+
+def read_contents(
+    tree: Tree,
+    hooks: Hooks = NO_HOOKS,
+    on_digest: Callable[[int, bytes, int], None] | None = None,
+) -> None:
+    """Hash every non-empty regular file of ``tree`` that is OK, once per inode.
+
+    The files whose digest is already known (``tree.digest``) are not read. ``on_digest`` is
+    called with the entry, the digest and the time (:attr:`Hooks.clock`) just before the file
+    was opened, after each successful read.
+    """
+    todo = [index for index in files_to_hash(tree) if index not in tree.digest]
     bytes_total = sum(tree.size[index] for index in todo)
     failed: dict[int, ContentError] = {}
     for count, index in enumerate(todo):
@@ -710,13 +859,16 @@ def read_contents(tree: Tree, hooks: Hooks = NO_HOOKS) -> None:
             tree.mtime_ns[index],
             tree.ctime_ns[index],
         )
+        started_ns = hooks.clock()
         try:
-            tree.digest[index] = read_digest(path, state)
+            digest = tree.digest[index] = read_digest(path, state)
         except ContentError as error:
             failed[index] = error
             continue
         tree.read_files += 1
         tree.read_bytes += tree.size[index]
+        if on_digest is not None:
+            on_digest(index, digest, started_ns)
     if hooks.progress is not None:
         hooks.progress(
             Progress("read", len(tree), len(todo), len(todo), tree.read_bytes, bytes_total)

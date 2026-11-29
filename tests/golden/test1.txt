@@ -1,5 +1,5 @@
 Roots:
-  test1
+  test1 (scanned DATE)
 Scanned: 12 directories, 20 files (89 B), 0 symbolic links, 0 special files.
 Read and hashed with SHA-256: 20 files (89 B).
 

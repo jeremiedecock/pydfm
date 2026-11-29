@@ -29,6 +29,9 @@ from support import (
     run_analysis,
 )
 
+from pydfm.catalog import Catalog
+from pydfm.core import analyze
+
 # STRATEGIES ###################################################################
 
 NAMES = st.sampled_from(["a", "b", "c", "d"])
@@ -224,6 +227,26 @@ def test_claims_are_collapsed(scenario: Scenario) -> None:
 def test_containment_is_exact(scenario: Scenario) -> None:
     result, forest = analyze_both(scenario)
     assert result.lost_contents == forest.lost_contents()
+
+
+@given(scenarios(ANY_ROOTS, alias=True, overlap=True) | scenarios(ANY_ROOTS, overlap=True))
+@example(SYMLINKED_ROOT)
+def test_catalog_analysis_is_the_analysis_of_the_scan(scenario: Scenario) -> None:
+    """What a catalog stores and loads gives the same analysis as the scan in memory."""
+    with materialized(scenario) as (base, roots):
+        paths = [str(base / root) for root in roots]
+        expected = analyze(paths)
+        with Catalog(":memory:") as catalog:
+            catalog.scan(paths)
+            actual = catalog.analyze(paths)
+    assert actual.groups == expected.groups
+    assert actual.hard_links == expected.hard_links
+    assert actual.stats == expected.stats
+    assert sorted(actual.issues, key=repr) == sorted(expected.issues, key=repr)
+    fields = ("path", "real_path", "status", "other")
+    assert [tuple(getattr(root, name) for name in fields) for root in actual.roots] == [
+        tuple(getattr(root, name) for name in fields) for root in expected.roots
+    ]
 
 
 # THE ORACLE ITSELF ##########################################################

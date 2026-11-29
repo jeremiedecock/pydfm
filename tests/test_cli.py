@@ -5,12 +5,24 @@ from pathlib import Path
 
 import pytest
 from conftest import TreeBuilder
-from support import run_cli, skip_if_root
+from support import run_cli, scan_and_report, skip_if_root
 
 from pydfm import __version__
-from pydfm.cli import EXIT_DUPLICATES, EXIT_ERROR, EXIT_NOTHING, EXIT_PARTIAL, main
+from pydfm.cli import (
+    EXIT_DUPLICATES,
+    EXIT_ERROR,
+    EXIT_INTERRUPTED,
+    EXIT_NOTHING,
+    EXIT_PARTIAL,
+    main,
+)
 
 COMMON = {"common.txt": "common content\n", "other.txt": "other content\n"}
+
+
+def catalog_of(home: Path) -> Path:
+    """The default catalog for ``HOME=home``."""
+    return home / ".local" / "share" / "pydfm" / "catalog.sqlite"
 
 
 def test_version(tmp_path: Path, home: Path) -> None:
@@ -19,43 +31,86 @@ def test_version(tmp_path: Path, home: Path) -> None:
     assert completed.stdout == f"pydfm {__version__}\n".encode()
 
 
-def test_help(tmp_path: Path, home: Path) -> None:
-    completed = run_cli(["--help"], cwd=tmp_path, home=home)
+@pytest.mark.parametrize("command", [[], ["scan"], ["report"], ["where"], ["forget"]])
+def test_help(tmp_path: Path, home: Path, command: list[str]) -> None:
+    completed = run_cli([*command, "--help"], cwd=tmp_path, home=home)
     assert completed.returncode == 0
     assert completed.stdout.startswith(b"usage: pydfm ")
-    assert b"exit status:" in completed.stdout
 
 
 @pytest.mark.parametrize(
     "args, message",
     [
-        ([], b"the following arguments are required: DIRECTORY"),
-        (["missing"], b"missing is not a directory"),
-        (["--nodb", "."], b"unrecognized arguments: --nodb"),
+        ([], b"the following arguments are required: COMMAND"),
+        (["."], b"invalid choice: '.'"),
+        (["scan"], b"the following arguments are required: ROOT"),
+        (["scan", "missing"], b"missing is not a directory"),
+        (["scan", "--nodb", "."], b"unrecognized arguments: --nodb"),
+        (["report", "--min-size", "lots", "."], b"invalid size: 'lots'"),
+        (["report"], b"no catalog at "),
+        (["where", "."], b"no catalog at "),
+        (["scan", "--config", "missing.toml", "."], b"no configuration file at missing.toml"),
     ],
-    ids=["no-directory", "missing-directory", "removed-option"],
+    ids=[
+        "no-command",
+        "old-form",
+        "no-root",
+        "missing-directory",
+        "removed-option",
+        "bad-size",
+        "no-catalog",
+        "where-no-catalog",
+        "missing-config",
+    ],
 )
 def test_usage_errors(tmp_path: Path, home: Path, args: list[str], message: bytes) -> None:
     completed = run_cli(args, cwd=tmp_path, home=home)
     assert completed.returncode == EXIT_ERROR
     assert message in completed.stderr
+    assert b"Traceback" not in completed.stderr
+    assert not catalog_of(home).exists()
+
+
+def test_scan_summary(tree: TreeBuilder, home: Path) -> None:
+    base = tree({"P1": COMMON, "P2": COMMON, "P3": {"x.txt": "x\n"}})
+    completed = run_cli(["scan", "."], cwd=base, home=home)
+    assert completed.returncode == EXIT_NOTHING, completed.stderr
+    assert f"Catalog: {catalog_of(home)}\n".encode() in completed.stdout
+    assert b"Scanned: 4 directories, 5 files (60 B)" in completed.stdout
+    assert b"Read and hashed with SHA-256: 5 files (60 B)" in completed.stdout
+    assert completed.stderr == b"", "no progress when stderr is not a terminal"
+    assert catalog_of(home).is_file()
+    again = run_cli(["scan", "."], cwd=base, home=home)
+    assert b"not read again: " in again.stdout
 
 
 def test_text_report(tree: TreeBuilder, home: Path) -> None:
     base = tree({"P1": COMMON, "P2": COMMON, "P3": {"x.txt": "x\n"}})
-    completed = run_cli(["."], cwd=base, home=home)
+    completed = scan_and_report(["."], cwd=base, home=home)
     assert completed.returncode == EXIT_DUPLICATES, completed.stderr
     assert b"*** 1 GROUP OF DUPLICATED DIRECTORIES, UP TO 29 B RECOVERABLE ***" in completed.stdout
     assert b"2 copies of 29 B (2 files each), names identical:\n" in completed.stdout
     assert f"  {base}/P1\n  {base}/P2\n".encode() in completed.stdout
+    assert f"  {base} (scanned ".encode() in completed.stdout
     assert b"*** NO DUPLICATED FILES ***" in completed.stdout
-    assert completed.stderr == b"", "no progress when stderr is not a terminal"
-    assert not list(home.iterdir()), "nothing written in HOME"
+    assert completed.stderr == b""
+
+
+def test_report_of_the_whole_catalog(tree: TreeBuilder, home: Path) -> None:
+    base = tree({"A": {"P1": COMMON, "a": "a"}, "B": {"P2": COMMON, "b": "b"}})
+    run_cli(["scan", "A"], cwd=base, home=home)
+    run_cli(["scan", "B"], cwd=base, home=home)
+    completed = run_cli(["report"], cwd=base, home=home)
+    assert completed.returncode == EXIT_DUPLICATES, completed.stderr
+    assert f"  {base}/A/P1\n  {base}/B/P2\n".encode() in completed.stdout
+    only_a = run_cli(["report", "A"], cwd=base, home=home)
+    assert only_a.returncode == EXIT_NOTHING, only_a.stderr
 
 
 def test_json_report(tree: TreeBuilder, home: Path) -> None:
     base = tree({"P1": COMMON, "P2": COMMON, "P3": {"x.txt": "x\n"}})
-    completed = run_cli(["--json", "P1", "P2", "P3", "P1/"], cwd=base, home=home)
+    run_cli(["scan", "."], cwd=base, home=home)
+    completed = run_cli(["report", "--json", "P1", "P2", "P3", "P1/"], cwd=base, home=home)
     assert completed.returncode == EXIT_DUPLICATES, completed.stderr
     report = json.loads(completed.stdout)
     assert report["pydfm"] == __version__
@@ -68,6 +123,7 @@ def test_json_report(tree: TreeBuilder, home: Path) -> None:
         "same-directory",
     ]
     assert report["roots"][3]["other"] == str(base / "P1")
+    assert isinstance(report["roots"][0]["scanned_ns"], int)
     assert report["stats"]["files"] == 5
     [group] = report["groups"]
     assert group["kind"] == "directory"
@@ -77,31 +133,148 @@ def test_json_report(tree: TreeBuilder, home: Path) -> None:
     assert report["issues"] == []
 
 
+def test_min_size(tree: TreeBuilder, home: Path) -> None:
+    base = tree({"a": {"small": "s", "big": b"b" * 2000}, "b": {"small": "s", "big": b"b" * 2000}})
+    (base / "b" / "extra").write_text("e")
+    run_cli(["scan", "."], cwd=base, home=home)
+    everything = run_cli(["report", "--json", "."], cwd=base, home=home)
+    assert [group["size"] for group in json.loads(everything.stdout)["groups"]] == [2000, 1]
+    big = run_cli(["report", "--min-size", "1KiB", "."], cwd=base, home=home)
+    assert big.returncode == EXIT_DUPLICATES
+    assert b"Groups of less than 1.0 KiB per copy not shown." in big.stdout
+    assert b"1 GROUP OF DUPLICATED FILES" in big.stdout
+    nothing = run_cli(["report", "--min-size", "1MiB", "."], cwd=base, home=home)
+    assert nothing.returncode == EXIT_NOTHING
+
+
 def test_nothing_found(tree: TreeBuilder, home: Path) -> None:
     base = tree({"x": "x\n", "y": "y\n", "empty1": b"", "empty2": b""})
-    completed = run_cli(["."], cwd=base, home=home)
+    completed = scan_and_report(["."], cwd=base, home=home)
     assert completed.returncode == EXIT_NOTHING, completed.stderr
     assert b"*** NO DUPLICATED DIRECTORIES ***" in completed.stdout
     assert b"2 empty files and 0 empty directories" in completed.stdout
 
 
 @skip_if_root
-def test_partial_analysis(tree: TreeBuilder, home: Path) -> None:
+def test_partial_scan_and_analysis(tree: TreeBuilder, home: Path) -> None:
     base = tree({"P1": COMMON, "P2": {**COMMON, "locked.txt": "locked\n"}, "P3": COMMON})
     (base / "P2" / "locked.txt").chmod(0)
-    completed = run_cli(["."], cwd=base, home=home)
+    scanned = run_cli(["scan", "."], cwd=base, home=home)
+    assert scanned.returncode == EXIT_PARTIAL, scanned.stderr
+    assert b"*** 1 ERROR: PARTIAL SCAN ***" in scanned.stdout
+    completed = run_cli(["report", "."], cwd=base, home=home)
     assert completed.returncode == EXIT_PARTIAL, completed.stderr
     assert b"*** 1 ERROR: PARTIAL ANALYSIS ***" in completed.stdout
     assert f"unreadable: {base}/P2/locked.txt: Permission denied\n".encode() in completed.stdout
     assert f"  {base}/P1\n  {base}/P3\n".encode() in completed.stdout
 
 
+def test_path_not_in_the_catalog(tree: TreeBuilder, home: Path) -> None:
+    base = tree({"P1": COMMON, "P2": COMMON, "other": {}})
+    run_cli(["scan", "P1", "P2"], cwd=base, home=home)
+    completed = run_cli(["report", "P1", "P2", "other"], cwd=base, home=home)
+    assert completed.returncode == EXIT_PARTIAL, completed.stderr
+    assert f"not-in-catalog: {base}/other: not in the catalog".encode() in completed.stdout
+    where = run_cli(["where", "other"], cwd=base, home=home)
+    assert where.returncode == EXIT_ERROR
+    assert b"other is not in the catalog" in where.stderr
+
+
+def test_excludes(tree: TreeBuilder, home: Path) -> None:
+    base = tree({"P1": {**COMMON, "x.tmp": "1"}, "P2": {**COMMON, "x.tmp": "2"}, "cache": COMMON})
+    completed = run_cli(
+        ["scan", "--exclude", "*.tmp", "--exclude", f"{base}/cache", "."], cwd=base, home=home
+    )
+    assert completed.returncode == EXIT_NOTHING, completed.stderr
+    assert b"*** 3 EXCLUDED ENTRIES, NOT SCANNED ***" in completed.stdout
+    assert f"{base}/P1/x.tmp: matches '*.tmp'\n".encode() in completed.stdout
+    report = run_cli(["report", "--json", "."], cwd=base, home=home)
+    assert report.returncode == EXIT_DUPLICATES, "excluded entries do not make it partial"
+    groups = json.loads(report.stdout)["groups"]
+    assert [group["kind"] for group in groups] == ["file", "file"], "P1, P2 hold excluded files"
+
+
+def test_configuration_file(tree: TreeBuilder, home: Path) -> None:
+    base = tree({"P1": {**COMMON, "x.tmp": "1"}, "P2": {**COMMON, "x.tmp": "2"}})
+    config = home / ".config" / "pydfm" / "config.toml"
+    config.parent.mkdir(parents=True)
+    catalog = home / "my-catalog.sqlite"
+    config.write_text(
+        f'catalog = "{catalog}"\n[scan]\nexclude = ["*.tmp"]\n[report]\nmin_size = "20 B"\n'
+    )
+    scanned = run_cli(["scan", "."], cwd=base, home=home)
+    assert scanned.returncode == EXIT_NOTHING, scanned.stderr
+    assert catalog.is_file() and not catalog_of(home).exists()
+    report = run_cli(["report", "--json", "."], cwd=base, home=home)
+    assert json.loads(report.stdout)["min_size"] == 20
+    assert [group["size"] for group in json.loads(report.stdout)["groups"]] == []
+    config.write_text("[scan]\nexclude = '*.tmp'\n")
+    bad = run_cli(["report", "."], cwd=base, home=home)
+    assert bad.returncode == EXIT_ERROR
+    assert b"exclude must be a list of strings" in bad.stderr
+
+
+def test_explicit_catalog(tree: TreeBuilder, home: Path) -> None:
+    base = tree({"data": {"P1": COMMON, "P2": COMMON}})
+    catalog = base / "data" / "catalog.sqlite"
+    completed = run_cli(["scan", "--catalog", str(catalog), "data"], cwd=base, home=home)
+    assert completed.returncode == EXIT_NOTHING, completed.stderr
+    assert f"{catalog}: the pydfm catalog".encode() in completed.stdout, "never scanned"
+    report = run_cli(
+        ["report", "--catalog", str(catalog), "data/P1", "data/P2"], cwd=base, home=home
+    )
+    assert report.returncode == EXIT_DUPLICATES, report.stderr
+    assert not list(home.iterdir())
+
+
+def test_where(tree: TreeBuilder, home: Path) -> None:
+    base = tree(
+        {
+            "photos": {"a.jpg": "a" * 10, "b.jpg": "b" * 10},
+            "backup": {"photos": {"a.jpg": "a" * 10, "b.jpg": "b" * 10}},
+            "renamed": {"one.jpg": "a" * 10, "two.jpg": "b" * 10},
+            "unique": {"c.jpg": "c"},
+        }
+    )
+    run_cli(["scan", "."], cwd=base, home=home)
+    completed = run_cli(["where", "photos", "unique/c.jpg"], cwd=base, home=home)
+    assert completed.returncode == EXIT_DUPLICATES, completed.stderr
+    assert completed.stdout.decode() == (
+        f"{base}/photos: directory of 20 B (2 files), 2 other copies\n"
+        f"  {base}/backup/photos\n"
+        f"  {base}/renamed (names differ)\n"
+        "\n"
+        f"{base}/unique/c.jpg: file of 1 B, no copy\n"
+    )
+    unique = run_cli(["where", "--json", "unique"], cwd=base, home=home)
+    assert unique.returncode == EXIT_NOTHING
+    [location] = json.loads(unique.stdout)["locations"]
+    assert (location["kind"], location["state"], location["copies"]) == ("directory", "ok", [])
+
+
+def test_forget(tree: TreeBuilder, home: Path) -> None:
+    base = tree({"A": {"P1": COMMON}, "B": {"P2": COMMON}})
+    run_cli(["scan", "A", "B"], cwd=base, home=home)
+    inside = run_cli(["forget", "A/P1"], cwd=base, home=home)
+    assert inside.returncode == EXIT_ERROR
+    assert b"only whole roots can be forgotten" in inside.stderr
+    completed = run_cli(["forget", "B"], cwd=base, home=home)
+    assert completed.returncode == EXIT_NOTHING, completed.stderr
+    assert completed.stdout == f"Forgotten: {base}/B\n".encode()
+    report = run_cli(["report"], cwd=base, home=home)
+    assert report.returncode == EXIT_NOTHING
+    assert f"{base}/B" not in report.stdout.decode()
+
+
 def test_main_returns_the_exit_status(
-    tree: TreeBuilder, capsys: pytest.CaptureFixture[str]
+    tree: TreeBuilder, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The console entry point (pydfm.cli:main) returns the status instead of exiting."""
     base = tree({"P1": COMMON, "P2": COMMON})
-    assert main([str(base)]) == EXIT_DUPLICATES
+    monkeypatch.setenv("XDG_DATA_HOME", str(base.parent / f"{base.name}-data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(base.parent / f"{base.name}-config"))
+    assert main(["scan", str(base)]) == EXIT_NOTHING
+    assert main(["report", str(base)]) == EXIT_DUPLICATES
     assert "DUPLICATED DIRECTORIES" in capsys.readouterr().out
 
 
@@ -110,10 +283,25 @@ def test_internal_error(
 ) -> None:
     """A crash never reads as "duplicates found" (PLAN.md I9)."""
     base = tree({"P1": COMMON})
+    monkeypatch.setenv("XDG_DATA_HOME", str(base.parent / f"{base.name}-data"))
 
     def crash(*args: object, **kwargs: object) -> None:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr("pydfm.cli.analyze", crash)
-    assert main([str(base)]) == EXIT_ERROR
+    monkeypatch.setattr("pydfm.catalog.Catalog.scan", crash)
+    assert main(["scan", str(base)]) == EXIT_ERROR
     assert "pydfm: internal error" in capsys.readouterr().err
+
+
+def test_interrupted_scan(
+    tree: TreeBuilder, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tree({"P1": COMMON})
+    monkeypatch.setenv("XDG_DATA_HOME", str(base.parent / f"{base.name}-data"))
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("pydfm.catalog.read_contents", interrupt)
+    assert main(["scan", str(base)]) == EXIT_INTERRUPTED
+    assert "run the same command again to resume" in capsys.readouterr().err
