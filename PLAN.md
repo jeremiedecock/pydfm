@@ -1289,7 +1289,7 @@ priorities (integrity, then scale, then comfort).
 | **2. Catalog and incremental scans** (done) | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
-| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Steps and open questions after the status of phase 4. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every interaction answered in under 0.1 s once the analysis is loaded. |
+| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer. | A12 | The verifier proves the "never the last copy" invariant on every plan. |
 | **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
@@ -1667,57 +1667,347 @@ the containment property of the oracle holds (no `xfail` left).
   - The containment, the class index and the measures are Python loops (about 0.5 µs per
     entry); `where` does not report the contents of a directory found nowhere else yet.
 
-**Phase 5a: the TUI (not started; to be specified first).** What it shows is in 2.7; how it is
-built, in steps that each fit one session and end with all checks passing (`just lint`,
-`just mypy`, `just test`, `just deb`), this plan updated:
+**Phase 5a: the TUI (specified on 2026-11-29, step 5a.0; steps 5a.1 to 5a.6 to do).** What it
+shows is in 2.7; how it is built is specified below, in steps that each fit one session and end
+with all checks passing (`just lint`, `just mypy`, `just test`, `just deb`), this plan updated.
 
-- *Prerequisite (the developer, on the host: no root in the container):* add `python3-textual`
-  to both devcontainer images (`apps/pydfm/.devcontainer/Containerfile` and the meta repo's
-  `.devcontainer/Containerfile`, which already announce it for phase 5) and rebuild them.
-  Textual's `App.run_test()` and its `Pilot` drive the app headless; a plain test can run
-  them with `asyncio.run()`, so `python3-pytest-asyncio` (0.25.1) is needed only if the
-  specification prefers it. `pytest-textual-snapshot` is not packaged in Debian 13.
-- *5a.0 Specification (a session of its own, no code):* settle the open questions below and
-  write the specification here, in place of this paragraph: screens and navigation between
-  them, key bindings, the queries of the browsing layer with their signatures, the CLI
-  options, the tests. Textual 2.1.2 is frozen for the whole Debian 13 cycle and older than the
-  online documentation: check its API in the installed sources
-  (`/usr/lib/python3/dist-packages/textual/`).
-- *5a.1 Browsing layer* (a new module of the library, without any UI dependency): the
-  per-directory figures computed once over the whole tree (arrays, as `Containment`); the
-  children of a directory (sorted by size, bytes elsewhere, bytes freed or name; paged; with an
-  "other" aggregate), the groups of a section (filtered, paged), the members of a group, the
-  redundant directories, the entry of a path, on top of the existing `core.locate()`,
-  `similar()` and `compare()`. Tests: properties against the oracle where it applies (the
-  children's figures add up to their parent's, a page sequence lists every child once), and the
-  time of each query and the memory added at 10⁷ entries (`test_scale.py`).
-- *5a.2 Skeleton:* `pydfm tui [--catalog PATH] [--config PATH] [--min-size SIZE] [PATH...]`
-  (the selection of `report`); Textual imported only by this subcommand (the library and the
-  other subcommands keep working without it; when it is missing, a clear message and status
-  2); the analysis loaded in a worker with progress, the overview, quitting (Ctrl-C included).
-- *5a.3 Tree browser and "where else is this?".*
+*Prerequisite (the developer, on the host: no root in the container):* rebuild both devcontainer
+images. Their `Containerfile`s (`apps/pydfm/.devcontainer/` and the meta repo's
+`.devcontainer/`) now install `python3-textual` 2.1.2 (its dependencies: `python3-rich`
+13.9.4, `python3-markdown-it`, `python3-mdurl`, `python3-pygments`, `python3-platformdirs`,
+`python3-typing-extensions`). Step 5a.1 does not need it (no UI import); 5a.2 and the next ones
+do (pylint, mypy and the tests import Textual). Neither `python3-pytest-asyncio` (`App.run_test()` runs under a plain
+`asyncio.run()`: checked) nor `pytest-textual-snapshot` (not packaged) is needed.
+
+*Open questions of 5a.0, settled (the proposed answers adopted, and the simplest one for the
+selection; to be confirmed by the developer):*
+- **Load time:** no cache of the analysis in 5a (a new integrity surface, stale results); the
+  analysis is loaded in a worker behind a progress screen, and its time and memory are measured
+  in 5a.6 on the developer's largest catalog before anything else is decided.
+- **Read-only:** the catalog is opened with `query_only`; no scan, no `forget`, and nothing
+  written at all (no cache, no log, no state file); scans stay in the CLI.
+- **Selection:** the paths of the command line only, as for `report` (the whole catalog without
+  any); to see another selection, or a scan made meanwhile, quit and start again. "Where else is
+  this?" searches the selection (the whole catalog when no path is given, as `where` does), and
+  says so; "elsewhere" in the figures and flags means elsewhere in the selection too.
+- **Outside interactions:** copying a path (OSC 52) and opening a directory in the file manager
+  (`xdg-open`), as explicit keys, with the safety rules given below.
+- **Display:** binary units (`report.format_size()`), percentages rounded down as in the report
+  (100 % only when complete), every finding shown by figures and flag letters (colors only
+  repeat them), a terminal of at least 80 × 24 (below, a notice replaces the views until the
+  terminal grows).
+- **Exit criterion, made precise:** "every interaction under 0.1 s" applies to browsing
+  (opening, paging, sorting, filtering, jumping, "where else"), at 10⁷ entries, the query of the
+  browsing layer and the filling of the table (9 ms for 200 rows) included. The computations
+  whose cost grows with what they compare (the analysis itself, `similar`, a diff) run in a
+  worker: the UI keeps answering within 0.1 s, shows their progress, and Escape cancels them.
+
+*Facts checked in the sources of Textual 2.1.2 and by measurements (scratch, 2026-11-29):*
+- Ctrl-C does not quit by default: `App.BINDINGS` quits on Ctrl-Q and only notifies "press
+  ctrl+q to quit" on Ctrl-C, and `Screen` binds Ctrl-C to copying the selected text. The TUI
+  binds Ctrl-C to quitting with `priority=True`.
+- A `str` in a `DataTable` cell is parsed as markup (`default_cell_formatter()` calls
+  `Text.from_markup()`), every notification too (`notify()` has no `markup` flag, toasts call
+  `Text.from_markup()`), and `Static` and `Label` by default. Paths therefore go only into
+  `rich.text.Text` objects (checked: a name `[b]x[/b]` stays literal), never into a
+  notification.
+- Thread workers run in the default executor of the event loop (`run_in_executor(None, ...)`):
+  they cannot be interrupted, and leaving the app waits for them. Long computations poll for
+  cancellation through their progress hook (below), otherwise quitting during a one-minute load
+  would wait for its end.
+- `App.copy_to_clipboard()` sends OSC 52 with `text.encode("utf-8")`: a path holding
+  undecodable bytes (lone surrogates) would raise.
+- A SQLite connection is bound to the thread that opened it: the loading worker opens its own.
+- `App.run_test(size=...)` and its `Pilot` work in a plain test through `asyncio.run()`; a
+  headless `DataTable` takes 9 ms to fill (`add_rows()`) with 200 rows of `Text`, 41 ms with
+  1,000. Available and used: `App.MODES` and `switch_mode()` (one stack of screens per view),
+  `push_screen()`, the help panel (`action_show_help_panel()`), `App.exit(return_code=...,
+  message=...)`, `ENABLE_COMMAND_PALETTE`; `DataTable` binds Up, Down, Page Up, Page Down,
+  Ctrl-Home, Ctrl-End, Home, End, Left, Right and Enter (the tree rebinds Left and Right).
+- At 10⁷ files (the realistic tree of `test_scale.py`: 10.3·10⁶ entries, 804,798 groups,
+  analysis 52 s, peak RSS 4.6 GiB): `locate()` takes 0.43 s (it scans every entry); the 333,333
+  children of the root are listed in 12.5 ms, sorted by a key array in 75 ms (199 ms with tuple
+  keys), their first 200 selected by `heapq.nlargest()` in 13 ms; filtering the groups by size
+  takes 152 ms over the `Group` objects, 25 ms over an array; `compare()` of two small
+  directories takes 27 ms (`_Measure` copies two arrays of the whole tree).
+
+*Browsing layer (`src/pydfm/browse.py`, step 5a.1).* Plain data and indices of entries of
+`analysis.tree`, no UI import: the web UI (5b) serves the same queries as JSON. A `Browser` is
+built once per analysis (after `with_min_size()`), in O(N) with progress: the sizes of the
+incomplete subtrees (a dictionary: the other entries use `classes.bytes` and `classes.files`),
+the group of every content class (an `array` over the classes), the sections as ranges of
+`analysis.groups` (they are sorted by section first), per section the sorted entries of the
+members with their groups (filter `under`), arrays of the sizes and `names_differ` of the groups
+(filters), the redundant directory of each entry concerned. Its queries:
+
+    PAGE = 200
+    ORDERS = ("size", "unique", "freed", "dup", "name")
+    SECTIONS = ("directories", "files", "inside", "unverified", "hard-links")
+
+    @dataclass(frozen=True)
+    class Page(Generic[T]):    # a page of a list
+        rows: tuple[T, ...]
+        offset: int
+        total: int             # the rows of the whole list
+
+    @dataclass(frozen=True)
+    class Item:                # an entry and its figures (the rows of the tree browser)
+        entry: int
+        name: str              # a root: its real path
+        kind: str              # core.KIND_NAMES
+        status: str            # "ok", or the kind of its issue (unreadable, alias, excluded...)
+        state: str             # as Location.state: ok, incomplete, unverified, empty,
+                               # not-compared
+        size: int              # bytes of its regular files as scanned (every status, hard
+                               # links once per path)
+        files: int
+        unknown: int           # bytes of the files whose contents are not known (status not OK)
+        unique: int            # bytes found nowhere else in the analysis, which deleting it
+                               # loses (Containment.lost_bytes; a file that is OK: its size
+                               # when no other entry has its contents, or when never hashed)
+        lost: int              # contents found nowhere else (Containment.lost: files, symbolic
+                               # links, special files, empty directories; a file: 0 or 1)
+        freed: int             # bytes that deleting it frees (Containment.freed; a file: its
+                               # size when it is OK and no other link of its inode is analyzed)
+        copied: bool           # an independent copy of the whole entry exists (Location.found)
+        group: int | None      # its group in analysis.groups, when listed
+        redundant: int | None  # its place in analysis.redundant
+        mounted: bool          # whether its root is at its path now
+
+    @dataclass(frozen=True)
+    class Total:               # the children out of a page (the "other" of a treemap)
+        count: int
+        size: int
+        files: int
+        unknown: int
+        unique: int
+        freed: int
+
+    @dataclass(frozen=True)
+    class Listing:
+        directory: Item
+        page: Page[Item]
+        rest: Total
+
+    @dataclass(frozen=True)
+    class Section:             # as the headers of the report
+        name: str
+        count: int
+        bytes: int             # recoverable bytes (hard links: their size)
+
+    @dataclass(frozen=True)
+    class Where:               # Location (its state is item.state), its copies paged
+        item: Item
+        unverified: int
+        copies: Page[Copy]
+
+    class Browser:
+        analysis: Analysis
+        def __init__(self, analysis: Analysis, *, hooks: Hooks = NO_HOOKS) -> None: ...
+        def roots(self) -> tuple[Item, ...]: ...                # the roots scanned
+        def item(self, entry: int) -> Item: ...
+        def parents(self, entry: int) -> tuple[int, ...]: ...   # its root first
+        def entry_of(self, path: str) -> int | None: ...        # a path of analysis.tree
+        def children(self, entry: int, *, order: str = "size", offset: int = 0,
+                     limit: int = PAGE) -> Listing: ...
+        def sections(self) -> tuple[Section, ...]: ...
+        def groups(self, section: str, *, min_size: int = 0, names: str = "any",
+                   under: int | None = None, offset: int = 0, limit: int = PAGE
+                   ) -> Page[int]: ...
+        def members(self, group: int, *, offset: int = 0,
+                    limit: int = PAGE) -> Page[Member]: ...
+        def group_of(self, entry: int) -> tuple[int, int] | None: ...
+        def redundant(self, *, under: int | None = None, offset: int = 0,
+                      limit: int = PAGE) -> Page[int]: ...
+        def where(self, entry: int, *, offset: int = 0, limit: int = PAGE) -> Where: ...
+        def issues(self, *, offset: int = 0, limit: int = PAGE) -> Page[Issue]: ...
+        def similar(self, *, min_similarity: float, min_size: int,
+                    hooks: Hooks = NO_HOOKS) -> tuple[Similar, ...]: ...
+        def compare(self, first: int, second: int, *,
+                    hooks: Hooks = NO_HOOKS) -> Comparison: ...
+        def differences(self, comparison: Comparison, *, change: str | None = None,
+                        offset: int = 0, limit: int = PAGE) -> Page[Difference]: ...
+
+- `children()`: by decreasing figure (`dup` is the share of the bytes that have another copy,
+  inside or outside: `(size - unknown - unique) / size`), `name` in the order of the tree
+  (names as bytes), ties in the order of the tree; the first page by `heapq.nlargest()`, the
+  others from the whole order, sorted once (a stable sort on a key array: 88 ms for the 333,333
+  children of the synthetic root at 10⁷) and kept for the last 8 directories, so that the next
+  pages cost O(page): a directory of c children costs O(c log c) once per order, under 0.1 s up
+  to about 3·10⁵ children. `rest` sums the figures of the children out of the page (the
+  `unique` and `freed` of the whole can be more: a content in two children is unique to their
+  parent).
+- `groups()`: indices of `analysis.groups` in the order of the report (of
+  `analysis.hard_links` for `hard-links`), filtered by size per copy, names (`any`,
+  `identical`, `differ`) and `under` (a member inside that directory); the last list filtered
+  is kept, so that paging costs O(page). `members()`: the members of a group, paged (a set of
+  hard links is shown from `HardLinks` itself). `group_of()`: the group listed for the contents
+  of the entry, else the one of its nearest ancestor (an implied copy inside a duplicated
+  directory), with the entry whose group it is.
+- `redundant()`: indices of `analysis.redundant` (inside `under`).
+- `where()`: the answer of `locate()`, paged; it costs the page, plus the subtree of the entry
+  when some files of the analysis were never hashed (the count of `Location.unverified`): the
+  TUI then runs it in a worker for a subtree of more than 10⁵ entries.
+- `similar()` and `compare()`: the functions of `compare.py`; the similar pairs are kept per
+  threshold and minimum size (the limit of the view only slices them, as the CLI does), the
+  last 4 comparisons too. `differences()`: those of a comparison, of one kind of change, paged.
+
+*Library changes (5a.1):*
+- an `entry` field (the index in `analysis.tree`, `field(compare=False)`: analyses keep
+  comparing by paths) in `Member`, `Redundant`, `Witness`, `Unique`, `Copy`, `Side` and
+  `DiffEntry`, and `entries` in `HardLinks`: the views jump from them to the tree. The JSON
+  formats do not change;
+- `locate()` takes the copies from `ClassIndex` instead of scanning every entry (the same
+  result, in scan order): `pydfm where` gains it too;
+- progress hooks (`Hooks.progress`) in `Catalog.load()` and `Catalog.analyze()`, `analyze_tree()`,
+  `Browser()`, `similar()` and `compare()`: new phases `load`, `analyze`, `browse`, `similar` and
+  `compare`, the work done in `entries` and its total in a new field `total` when known (0
+  otherwise; `step` numbers the passes of `analyze`), called at least every 10⁵ entries; a
+  callback may raise to cancel (the TUI raises its own exception): it goes through, nothing is
+  written, the catalog stays as it was.
+
+*Tests of 5a.1 (`tests/test_browse.py`, the oracle, `test_scale.py`):* hand-made trees for every
+figure and flag (incomplete, unverified, empty items, hard links inside and outside a
+directory, symbolic links, an unmounted root); properties: the `size`, `files` and `unknown` of
+a directory are the sums of those of its children, its `unique` and `freed` at least those sums,
+and `unique`, `lost` and `freed` equal the containment of the oracle; in every order, a
+sequence of pages lists every child once, sorted as specified, and `rest` totals the others;
+the pages of a section are its groups in the order of the report, and each filter equals a
+brute-force filter over the `Group` objects (`under`: by path); `where()` equals `locate()` as
+it was (the entries of the same class, in scan order); the group of `group_of()` holds the
+contents of the entry or of an ancestor. In `test_scale.py`, at `PYDFM_SCALE_FILES`: the time of
+`Browser()` and the memory it adds (expected: a few bytes per entry, its arrays being per class
+and per member), then the time of each query (the root's children in every order, page 2 and the
+last page, every section with and without filters, `where` of a file and of the root,
+`redundant`, `group_of`): asserted with margins at 10⁵, printed at 10⁷ (under 90 ms each for
+the exit criterion).
+
+*The application (`src/pydfm/tui.py`, steps 5a.2 to 5a.5):*
+- **Command:** `pydfm tui [--catalog PATH] [--config PATH] [--min-size SIZE] [PATH...]`, with the
+  selection and the minimum size of `report` (the `min_size` of the configuration included).
+  Textual is imported only by this subcommand (`cli` imports `pydfm.tui` in it): when it is
+  missing, `pydfm tui: error: the TUI needs Textual (apt install python3-textual)` and status 2.
+  Status 2 too when standard input or output is not a terminal, and when the catalog is missing
+  or cannot be opened (checked before the screen is taken over; the worker opens it again in its
+  own thread). Status 0 after quitting, 2 after an internal error, whose traceback is printed
+  once the terminal is restored (`App.exit(return_code=2, message=...)`; never 1, which means
+  "found").
+- **Loading screen:** `Catalog.analyze()`, `with_min_size()` and `Browser()` in a thread worker,
+  showing the phase, the entries done, a bar when the total is known, and the time elapsed; the
+  catalog is closed once loaded (the analysis is self-contained). Quitting during the load
+  cancels the worker through its hook: the app exits within a second.
+- **Views** (Textual modes, each with its own stack of screens; the footer shows the main keys):
+  1. *Overview:* the roots (path, status, scan time, partly rescanned, mode, mounted or not);
+     the counts of the head of the report; the findings: each section of groups with its count
+     and its recoverable bytes ("up to"), the redundant directories (count, bytes freed, "each
+     judged alone"), the hard links, the empty items (counts only, as in the report); the
+     issues by kind, then all of them, paged (kind, path, detail). Enter opens a root in the
+     tree, a finding in its view, the entry of an issue in the tree (when it is one).
+  2. *Tree:* the children of the current directory (above the roots: the roots), in the manner
+     of `ncdu`. Columns: Size, Unique, Freed, Dup, Flags, Name (`/` after a directory,
+     ` -> target` after a symbolic link, the status of an entry that is not OK); above them,
+     the path and the figures of the directory, and the order.
+  3. *Groups:* fields for the section (with its count), the minimum size, the names (any,
+     identical, differ) and "under the directory of the tree"; columns Recoverable, Size,
+     Copies (+ implied), Files, Names, first member. Enter: the screen of the group (its
+     members with their hard links and mounted state, its implied copies, verified or
+     candidate); the section of hard links lists the paths of each set of links.
+  4. *Redundant:* a field "under the directory of the tree"; columns Freed, Size, Unique (0 when
+     fully redundant), Witnesses, Path. Enter: the screen of the directory (its witnesses with
+     their bytes and mounted state, the other witnesses, its contents found nowhere else with
+     their kind and size, and the warning that deleting several of them can lose data).
+  5. *Similar:* fields for the minimum similarity (50 %), the minimum size (that of the
+     selection) and the limit (50, 0 for all); Enter in a field computes the pairs in a worker
+     (progress, Escape cancels); rows of two lines (A, then B): Similarity, Shared, share of A
+     in B and of B in A, paths. Enter: the differences of the pair.
+
+  Screens pushed on the current view (Escape returns): *group*, *redundant directory*, *where*
+  (the path, kind, state, size and files of the entry, the files elsewhere never hashed of its
+  sizes, then its copies: path, same data, names differ, mounted), *differences* (the two sides
+  as rows, the similarity, the bytes shared and identical; a field for the kind of change: all,
+  renamed, modified, only in A, only in B, unknown; rows: change, size, path in A, path in B;
+  computed in a worker).
+- **Keys:**
+
+  | Keys | Where | Action |
+  |---|---|---|
+  | `1` to `5` | everywhere | the views: overview, tree, groups, redundant, similar |
+  | Escape | everywhere | close the screen on top, cancel the computation running, or leave a field |
+  | `q`, Ctrl-C, Ctrl-Q | everywhere (`q` outside a field) | quit |
+  | `?`, F1 | everywhere | the keys of the view (help panel) |
+  | Tab, Shift-Tab | views with fields | between the fields and the list (Enter in a field applies it) |
+  | Enter | a row | open it: a directory (tree), a file (where else), a finding, a group, a redundant directory, a pair |
+  | Right; Left, Backspace | tree | into the directory; up to its parent |
+  | `s` | tree | the next order: size, unique, freed, dup, name |
+  | `[`, `]` | groups | the previous, the next section |
+  | `t` | a row naming an entry | show it in the tree |
+  | `w` | id. | where else is it? |
+  | `g` | id. | its group (or that of the duplicated directory holding it) |
+  | `m`, `M` | id. | mark a directory for a diff; clear the mark |
+  | `d` | id. | the differences between the marked directory and this one (neither inside the other) |
+  | `c` | id. | copy its path |
+  | `o` | id. | open its directory in the file manager |
+  | `b` | differences | apply the keys of the entry to the other side |
+  | Ctrl-Home, Ctrl-End | a list | its first, its last page |
+
+  The rows naming an entry: the roots and issues of the overview, the tree, the members of a
+  group, the redundant directories, their witnesses and contents found nowhere else, the copies
+  of an entry, the sides of a diff and its differences (the side in A when there is one, else in
+  B; `b` switches). In a field, the printable keys are the field's.
+- **Display:** every path goes through `quote()` into a `Text`, never markup; a path too long for
+  its column loses its beginning (`…/end/of/it`), and a line under every list shows the whole
+  path of the highlighted row (wrapped), its kind, and its state or status in words
+  ("unreadable: Permission denied", "not mounted: the path of its scan", "3 contents found
+  nowhere else, 1.2 MiB"). Flags, at fixed positions: `=` an exact copy exists (`copied`), `*`
+  every content exists elsewhere (`lost` is 0, complete, verified, not empty: deleting it loses
+  nothing as of the scans), `R` a redundant directory of the report, `!` incomplete (the figures
+  are those of the known part), `?` unverified (files never hashed), `e` empty item. Colors only
+  repeat the flags; the command palette is disabled.
+- **Lists:** a `PagedTable`, a `DataTable` holding one page (`PAGE` rows) of a query: moving
+  past its end or its beginning loads the next or the previous page, and a line says "rows
+  201–400 of 804,798". No widget holds a whole list.
+- **Outside interactions:** `c` copies the path of the entry (OSC 52) only when
+  `path.isprintable()` (no control or invisible character, no undecodable byte): otherwise the
+  copy is refused, saying why (a copied path must be the exact path, and a newline in it would
+  run a command when pasted into a shell); the message also says that some terminals ignore
+  OSC 52. `o` opens in the file manager the directory of the entry (itself, or the parent of a
+  file: never a file, which an application could modify) with `xdg-open` (an argument list, no
+  shell, detached, its output discarded), only within a graphical session (`DISPLAY` or
+  `WAYLAND_DISPLAY`), when the root of the entry is mounted and the path is still a directory:
+  otherwise refused, saying why.
+
+*Tests of the application (`tests/test_tui.py`, skipped when Textual is missing):* through
+`App.run_test()` at 80 × 24 and 120 × 40, assertions on the data of the widgets (the `Text` of
+the cells, the cursor, the stack of screens), never on screenshots, over small hand-made trees
+scanned into a scratch catalog. The command: `--help`, Textual missing (its import made to
+fail), no terminal, no catalog. The load: its progress, quitting with `q`, Ctrl-C and Ctrl-Q
+during the load and after it (the app exits within a second), an internal error (status 2, its
+message). Each view shows what the library answers (the sections of `to_json()`, `locate()`,
+`similar()`, `compare()`), each key does what the table says, each jump lands on the right
+entry; the page boundaries of a directory of 450 children; the names `[b]x[/b]`, `a\nb`, with
+undecodable bytes or wide characters, shown literally and escaped; copying and opening refused
+when they must be (`copy_to_clipboard()` and `subprocess` replaced); the notice below 80 × 24.
+
+*Steps:*
+- *5a.1 Browsing layer and library changes*, as above (no Textual).
+- *5a.2 Skeleton:* the `tui` subcommand, the app, its loading screen, the overview, quitting,
+  the `PagedTable`; `python3-textual` in the CI (`ci.yml`); the tests of the command and of the
+  load.
+- *5a.3 Tree browser and "where else is this?",* with copying and opening.
 - *5a.4 Duplicate groups and redundant directories,* and the jumps between views.
-- *5a.5 Similar directories and differences.*
-- *5a.6 Finish:* Debian packaging (`python3-textual` as a `Recommends:`, or a separate binary
-  package, decision 11; the TUI tests run during the build), man page, README and
-  `CLAUDE.md`; measurements of the exit criterion on the 10⁷-file synthetic tree, then on the
-  developer's largest catalog (on the host).
+- *5a.5 Similar directories and differences,* marks included.
+- *5a.6 Finish:* Debian packaging (`Recommends: python3-textual` in the single binary package:
+  decision 11 allows it, and apt installs the recommended packages by default;
+  `python3-textual <!nocheck>` in `Build-Depends`, so that the TUI tests run during the build),
+  man page (with the keys), README and `CLAUDE.md`; measurements of the exit criterion on the
+  10⁷-file synthetic tree (the queries, the load, the memory), then on the developer's largest
+  catalog (on the host: the load time, the RSS, a few interactions timed).
 
-*Open questions for 5a.0 (proposed answers in parentheses):*
-- Load time: the analysis of a large catalog takes about a minute (54 s and 4.6 GiB at 10⁷
-  synthetic entries, plus 9.6 s for the reports). Acceptable behind a progress bar, or should
-  the analysis results be cached (in the catalog or a derived file, invalidated by any scan)?
-  A cache is a new integrity surface, stale results (no cache in 5a: measure first).
-- Writing from the TUI: launching a rescan of a root (with progress, and the checkpoints of
-  `scan` on Ctrl-C), or `forget`. They write only the catalog, but the analysis must then be
-  reloaded (not in 5a: the TUI stays `query_only`, scans stay in the CLI; a later step if the
-  use calls for it).
-- Selection: the paths given on the command line only, or changing it from the UI (with a
-  reload).
-- Interactions outside pydfm, harmless for the data and useful for review: copying a path
-  (OSC 52), opening a directory in the file manager (`xdg-open`) (both, as explicit keys).
-- Display: binary units as in the reports, redundancy shown by figures and not only by
-  colors, a minimum terminal size (80 × 24).
+*Residual limit found while specifying:* `freed` (in the report and in the TUI) counts the bytes
+of a file as freed when no other link of its inode is among the entries analyzed, but the scan
+does not keep `st_nlink`: a hard link outside the trees analyzed (another root never scanned,
+or a path excluded) is not seen, and the bytes are not freed. To fix with the exact per-inode
+accounting of the planner (phase 6).
 
 ## 3. Prospective: Changes of Technical Stack
 
@@ -1869,7 +2159,8 @@ per-file overhead of the interpreter becomes visible.
 **Still open:** the web UI (phase 5b) is to be written in Svelte (decision 9), whose build tools
 come from npm, not Debian: building the static files at development time and shipping only
 the result in the `.deb` keeps the runtime Debian-only; to be confirmed when phase 5b starts.
-The TUI (phase 5a) has its own open questions, listed after the status of phase 4 in 2.10.
+The open questions of the TUI (phase 5a) are settled in its specification (2.10, after the
+status of phase 4), to be confirmed by the developer.
 
 ## 5. Proposed Next Batches
 
@@ -1886,8 +2177,9 @@ The TUI (phase 5a) has its own open questions, listed after the status of phase 
 3. **Batch 3 onwards:** the phases of the roadmap (2.10), one phase per batch, each starting by
    its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2), phases 1, 2 and 3 on
    2026-11-29, phase 4 on 2026-11-29 (status in 2.10; phase 3 still needs its measurements on
-   the real disks). Next: phase 5a (the TUI), starting with its specification (step 5a.0) in
-   a session of its own, then one session per step (2.10, after the status of phase 4).
+   the real disks). Phase 5a (the TUI) specified on 2026-11-29 (step 5a.0, in 2.10 after the
+   status of phase 4). Next: step 5a.1 (the browsing layer, without Textual), then one session
+   per step, from 5a.2 on once both devcontainer images are rebuilt with `python3-textual`.
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 
