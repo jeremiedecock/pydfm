@@ -17,9 +17,20 @@
   developer. Its section 4 records the developer's decisions (contents-only duplicates,
   user-approved or reversible actions, central catalog in `~` remembering unplugged disks,
   three analysis levels, an independent core library with CLI/JSON first, a single `pydfm`
-  command, **native Debian 13: Python 3.13 and Debian packages only, no PyPI**). New code must
+  command, **native Debian 13: Python 3.13, and Debian 13 packages provide every requirement
+  at the version required, so that nothing is ever required from PyPI**). New code must
   therefore run with `/usr/bin/python3` (3.13) and the `python3-*` packages of Debian 13. Read
   it before any change and keep it up to date (mark items done, add findings).
+- **Installation: only the developer's procedure, here and on the developer's machine
+  (security).** The README puts first the classic installations, for other users and
+  developers: pipx or pip from PyPI, and an editable `pip install -e . --group dev`. The
+  developer and the agent never use them: pydfm is installed only with Debian 13 packages,
+  nothing downloaded from PyPI (README, "With Debian 13 packages only, without root"):
+  `/usr/bin/python3 -m venv --system-site-packages DIR`, then
+  `DIR/bin/pip install --no-index --no-build-isolation .` (`-e .` for an editable
+  installation). Never run `pip` without `--no-index`, not even to try a classic procedure:
+  the CI runs them (job `classic`). Here, such a venv goes to a scratch directory (the `run`
+  skill), never to the shared home directory.
 - **Git:** never commit, push, stage or stash: the developer commits. Read-only commands
   (`status`, `diff`, `log`, `show`) are fine. `/git-commit-message` proposes a message.
 
@@ -34,7 +45,8 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
   dormant from 2017 (version `3.0.dev3`) to 2026, now being revived as version `4.0`
   (`4.0.dev0`; phases 0 to 4 of `PLAN.md` done: safety net and modernization, a correct
   read-only analyzer, the catalog and incremental scans, scale and speed (whose measurements on
-  the developer's real disks remain to be made), then similarity and containment). Published on PyPI as `pydfm`,
+  the developer's real disks remain to be made), then similarity and containment). Published on PyPI as `pydfm`
+  (only the 3.0 development versions of 2016 so far; release procedure in `docs/developer.rst`),
   source on GitHub
   (`jeremiedecock/pydfm`, branch `master`). MIT license.
 - Pure Python ≥ 3.13, standard library only at runtime.
@@ -58,13 +70,13 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 | `src/pydfm/__init__.py` | `__version__`, the single source of the version (read by `pyproject.toml` and `docs/conf.py`). |
 | `benchmarks/calibrate.py` | Measurements to run on the host, on each real disk: cold reads by size class and number of readers, and `pydfm scan` times (to calibrate `PROFILES`). |
 | `tests/` | The test suite (see below); `tests/data/` holds the hand-made trees `test1` … `test6` and the files of the hash tests. |
-| `pyproject.toml` | Packaging (setuptools, `src/` layout, `pydfm` entry point) and the configuration of pytest, coverage, black, isort, mypy (strict) and pylint. |
+| `pyproject.toml` | Packaging (setuptools, `src/` layout, `pydfm` entry point), the `dev` dependency group (the development tools, each `~=` its Debian 13 version) and the configuration of pytest, coverage, black, isort, mypy (strict) and pylint. |
 | `justfile` | Development recipes (`just` lists them). |
 | `debian/` | Debian packaging (dh-python + pybuild-plugin-pyproject, native format `4.0~dev0`); the tests run during the build, scale tests excluded. |
 | `.devcontainer/` | The development container: `debian:trixie`, Debian packages only, plus the reference duplicate finders and benchmark tools. |
-| `.github/workflows/ci.yml` | CI: lint, mypy, tests and `.deb` build in `debian:trixie` (and `debian:testing`, non-blocking). |
-| `docs/` | Sphinx skeleton (introduction from the README, developer notes); not built anywhere yet. |
-| `man/pydfm.1` | The man page, installed by the `.deb`. |
+| `.github/workflows/ci.yml` | CI. Job `check`, in `debian:trixie` (and `debian:testing`, non-blocking), Debian packages only: lint, mypy, tests, `.deb` build, the installation with Debian 13 packages and `pip install --dry-run --no-index --group dev` (Debian 13 satisfies every requirement). Job `classic`, on GitHub's Ubuntu runner with python.org's Python 3.13 (and 3.14, non-blocking), everything from PyPI: the user installation, then the editable one with the dev group and `just check`. |
+| `docs/` | Sphinx skeleton (introduction from the README, developer notes: contributing, release procedure); not built anywhere yet. |
+| `man/pydfm.1` | The man page, installed by the `.deb` (copied by hand in the installation with Debian 13 packages only, see the README). |
 
 ## How It Works
 
@@ -186,13 +198,16 @@ when it is a terminal. Only `scan` and `forget` write, and only to the catalog; 
 
 ## Running and Testing
 
-- Everything runs with Debian's `/usr/bin/python3` (3.13) and Debian packages. Never
-  `pip install` anything (no `--user`, no `-e`): the home directory is shared with other
-  devcontainers, and decision 8 excludes PyPI.
+- Everything runs with Debian's `/usr/bin/python3` (3.13) and Debian packages. Never install
+  anything into the home directory, shared with other devcontainers (no `pip install --user`,
+  no pip cache: `--no-cache-dir`), nor run `pip` without `--no-index`: the only installation
+  is the developer's procedure (see General Guidelines), into a scratch venv.
 - Run from the source tree: `just run scan <dir>` (i.e. `PYTHONPATH=src python3 -m pydfm`),
   always with a scratch catalog (`--catalog`, or `XDG_DATA_HOME` and `XDG_CONFIG_HOME` set to
   scratch directories): the default one is in the shared home directory.
-- Checks (the CI runs `just lint`, `just mypy`, `just test` and `just deb`):
+- Checks (the CI job `check` runs `just lint`, `just mypy`, `just test`, `just deb`, then the
+  installation with Debian 13 packages and its `--no-index` check of the dev group; the job
+  `classic` runs the classic installations, then `just check` with the dev group from PyPI):
   - `just test` (pytest, about 30 s), `just test-quick` (without the scale tests),
     `just coverage`;
   - `just lint` (isort and black checks, pylint), `just format` (isort and black), `just mypy`

@@ -1,4 +1,11 @@
-# Lint, type-check, test and package pydfm with Debian's own packages (PLAN.md, decision 8).
+# Two jobs, one per way of getting pydfm's dependencies (PLAN.md, decision 8 and 2.8):
+# - check: Debian's own packages only. Lint, type-check, test and package pydfm, then install
+#   it with Debian 13 packages only, without root, as README.rst documents, and check that
+#   Debian 13 satisfies every requirement of pyproject.toml (pip --no-index: nothing is ever
+#   downloaded from PyPI there);
+# - classic: the classic installations of README.rst, with python.org's Python on GitHub's
+#   Ubuntu runner and everything from PyPI: a user installation, then an editable one with the
+#   dev group, which runs the same checks.
 #
 # GitHub has no Debian runner: the checks run in a Debian container started by hand rather
 # than in a `container:` job, because the bind-mount tests need two things a container job
@@ -7,8 +14,9 @@
 # forbid mount and unshare). The tests run as a non-root user: root ignores the permissions
 # that the tests of unreadable files and directories rely on.
 #
-# debian:testing previews the next Debian release (and its Python, decision 10); it may break
-# for reasons unrelated to pydfm, hence non-blocking.
+# debian:testing and Python 3.14 preview the next Debian release (and its Python, decision
+# 10); they may break for reasons unrelated to pydfm (e.g. development tools held at the
+# versions of Debian 13), hence non-blocking.
 
 name: CI
 
@@ -35,7 +43,7 @@ jobs:
         apt-get install -y --no-install-recommends \
           black debhelper dh-python dpkg-dev git isort just mount mypy pybuild-plugin-pyproject \
           pylint python3 python3-all python3-hypothesis python3-pytest python3-pytest-cov \
-          python3-setuptools util-linux
+          python3-setuptools python3-venv util-linux
         useradd --create-home ci
         cp -a /src /home/ci/pydfm
         chown -R ci:ci /home/ci/pydfm
@@ -45,6 +53,14 @@ jobs:
           just mypy
           just test -ra
           just deb
+          # Installation with Debian 13 packages only (README.rst); --no-index: a dependency
+          # missing from Debian fails the job instead of being downloaded from PyPI.
+          python3 -m venv --system-site-packages ~/.local/lib/pydfm
+          ~/.local/lib/pydfm/bin/pip install --no-index --no-build-isolation .
+          mkdir -p ~/.local/bin && ln -sf ~/.local/lib/pydfm/bin/pydfm ~/.local/bin/
+          ~/.local/bin/pydfm --version
+          # The Debian packages satisfy every requirement of the dev group (pyproject.toml).
+          ~/.local/lib/pydfm/bin/pip install --dry-run --no-index --group dev
         '
     steps:
       - uses: actions/checkout@v4
@@ -61,3 +77,43 @@ jobs:
           --env CI_SCRIPT
           "${{ matrix.image }}"
           bash -c "$CI_SCRIPT"
+
+  classic:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.13", "3.14"]
+    continue-on-error: ${{ matrix.python == '3.14' }}
+    env:
+      HYPOTHESIS_PROFILE: ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Allow unprivileged user namespaces (bind-mount tests)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install just
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends just
+
+      # The installation without pipx of README.rst (what pipx runs), from the checkout.
+      - name: Install for a user (pip and PyPI)
+        run: |
+          python3 -m venv ~/.local/lib/pydfm
+          ~/.local/lib/pydfm/bin/pip install .
+          mkdir -p ~/.local/bin && ln -sf ~/.local/lib/pydfm/bin/pydfm ~/.local/bin/
+          ~/.local/bin/pydfm --version
+
+      - name: Install for development (editable, dev group from PyPI)
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -e . --group dev
+
+      - name: Lint, type-check and test with the dev group
+        run: |
+          source .venv/bin/activate
+          just check

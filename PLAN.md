@@ -610,7 +610,7 @@ Guiding principles, in this order:
   - Python ≥ 3.13 (decision 10), type hints everywhere checked by `mypy`, formatting with
     `black` and `isort`, linting with `pylint`, tests with `pytest`, `pytest-cov` and
     `hypothesis`: all packaged in Debian 13 (`ruff`, used by the other apps, is not: it would
-    need pip, excluded by decision 8; careful anyway with automatic import removal, see H5);
+    come from PyPI, excluded by decision 8; careful anyway with automatic import removal, see H5);
   - a `justfile` with the same recipe names as the other apps where they apply (`lint`,
     `mypy`, `test`, `coverage`...);
   - its own `.devcontainer/` built on `debian:trixie` with the system `python3` (3.13) and the
@@ -625,8 +625,8 @@ Guiding principles, in this order:
     user namespaces through AppArmor, so the bind-mount tests need
     `sysctl kernel.apparmor_restrict_unprivileged_userns=0` in the job, or they stay
     skipped);
-  - packaging as a `.deb` with `dh-python` and `pybuild-plugin-pyproject` (decision 8: the
-    installation path for users), replacing the obsolete `misc/debian/` and
+  - packaging as a `.deb` with `dh-python` and `pybuild-plugin-pyproject` (decision 8: one of
+    the two installation paths for users, 2.8), replacing the obsolete `misc/debian/` and
     `debian8-dist.sh`; `misc/tools/check` removed (or fixed, G4); the Tk GUI removed once the
     CLI replaces it.
 
@@ -1175,10 +1175,51 @@ Fixes F1–F9, G1 and the output part of C5.
   `blake3` (SHA-256 instead), `ortools` (HiGHS or CBC instead), `imagehash` (a dHash is a few
   lines with Pillow + numpy), `datasketch` (not needed), `duckdb` (not needed). Code and
   tests target Debian's versions, which are frozen for the whole Debian 13 cycle.
-- **Installation:** a `.deb` built from the repository with `dh-python` +
-  `pybuild-plugin-pyproject` (`apt install ./pydfm_4.0_all.deb` pulls the dependencies);
-  developers run from the source tree with the system interpreter. (`pip` on Debian refuses to
-  install into the system environment anyway, PEP 668.)
+- **Installation: four procedures, nothing ever required from PyPI** (decision 8, as
+  clarified). The README puts first the classic ones, for other users: `pipx install` (or pip in
+  a virtual environment) from the Git repository until 4.0 is on PyPI (PyPI only has the
+  3.0 development versions of 2016), and, for other developers, an editable installation from
+  a clone with the development tools (`pip install -e . --group dev`); both take the build
+  backend and the dependencies from PyPI. **The developer, on their machine, and this
+  development environment use only the installation with Debian 13 packages** (the developer's
+  choice, for security: no code from PyPI): Debian's `pip` in a virtual environment,
+  `python3 -m venv --system-site-packages`, then `pip install --no-index --no-build-isolation .`
+  (`-e .` for an editable installation). `--no-index` keeps pip away from PyPI (a dependency
+  that Debian does not provide fails the installation instead of being downloaded, and pip
+  skips its own version check); the build uses Debian's setuptools (a plain `pip install .`
+  fetches it from PyPI for its isolated build); the system site packages make the `python3-*`
+  packages installed with apt visible. `pip install --user` would need
+  `--break-system-packages` (Debian's Python is externally managed, PEP 668). pipx does not fit
+  this procedure: Debian's pipx 1.7.1 reinstalls pip from the index in its shared environment,
+  on purpose ("no unexpected patches from the OS vendor"), and upgrades it regularly. Last, the
+  alternative system-wide installation: a `.deb` built from the repository with `dh-python` +
+  `pybuild-plugin-pyproject` (`apt install ./pydfm_4.0_all.deb` pulls the dependencies).
+  Checked on 2026-11-30 with Debian 13's pip 25.1.1 and setuptools 78.1.1 (editable included),
+  no code change needed.
+- **Versions of the requirements:** each one is `~=` the exact version packaged in Debian 13,
+  i.e. that version or a later patch release of the same minor version (`black~=25.1.0`,
+  `pylint~=3.3.4`...), so that an installation from PyPI gets the versions the code is checked
+  with. Not `==`: a Debian stable update bringing a new patch version would break the
+  developer's installation, the transitive dependencies would stay free anyway, and pydfm is a
+  library too (decision 9). The build backend only has a lower bound (`setuptools>=77`; Debian
+  13 has 78.1.1). The versions are updated with each Debian release (the CI on `debian:testing`
+  fails once its versions leave the ranges). The development tools form the `dev` dependency
+  group (PEP 735: `pip install --group` needs pip 25.1, Debian 13's).
+- **CI:** job `check`, Debian packages only (`debian:trixie`): lint, mypy, tests, `.deb`, the
+  installation with Debian 13 packages, and `pip install --dry-run --no-index --group dev`,
+  which fails if Debian 13 does not satisfy a requirement (transitive ones included); job
+  `classic`, everything from PyPI (GitHub's Ubuntu runner, python.org's Python 3.13, and 3.14
+  non-blocking): the user installation, then the editable one with the dev group and
+  `just check`.
+- **Publication on PyPI:** by hand, from the developer's machine, with the Debian packages
+  `python3-build` and `twine` (`python3 -m build --no-isolation` in a clean clone of the release
+  tag, `twine upload` with a token restricted to the project); publishing from the CI (trusted
+  publishing, no token stored anywhere) is documented for later. Both in `docs/developer.rst`.
+- **Consequences:** a dependency stays optional where it can (imported only by the feature that
+  needs it, with an `apt install` hint, as the TUI of 5a does), since installing it takes root
+  in the developer's procedure even when pydfm does not; the static files of the web UI (5b)
+  must be package data of the wheel, not only installed by `debian/`. Developers run from the
+  source tree with the system interpreter (`just`).
 - **Running in a Podman container: not retained** (it was the only way to keep PyPI and
   Python 3.14). With a plain bind mount (`-v /data:/data:ro`), there is no performance cost:
   same kernel, same page cache, the user-namespace mapping is applied by the kernel at access
@@ -2123,7 +2164,13 @@ per-file overhead of the interpreter becomes visible.
    allowed PyPI for reputable and actively maintained libraries; it was revised once running
    pydfm in a Podman container was ruled out (2.8): pydfm must install natively on Debian 13.
    Consequences in 2.8 (SHA-256 instead of BLAKE3, HiGHS or CBC instead of CP-SAT, a `.deb`
-   package, development tools from Debian too).
+   package, development tools from Debian too). **Clarified on 2026-11-30:** the rule is that
+   Debian 13 suffices, not that PyPI is forbidden to everyone. Every requirement (runtime, build,
+   development) is available as a Debian 13 package at the version required (`~=` that version,
+   checked by the CI with `pip --no-index`). Other users may install pydfm the classic way, from
+   PyPI (pipx, pip, an editable installation for developers: first in the README); the
+   developer, on their machine, and this development environment use only the installation with
+   Debian 13 packages, without root and with nothing from PyPI (2.8).
 9. **CLI + JSON first, maybe a TUI, then a Svelte web UI; the business core is an independent
    Python library.** Adopted: a `pydfm` library (scan, catalog, analysis, plans, without any UI
    dependency) with a documented API returning plain data, and thin front-ends on top (CLI,

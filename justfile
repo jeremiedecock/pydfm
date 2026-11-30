@@ -5,9 +5,10 @@
 ## VARIABLES ##################################################################
 ###############################################################################
 
-# Debian's Python (3.13 on Debian 13) and its python3-* packages: never a pip-installed tool
-# (PLAN.md, decision 8). Override with `PYTHON=/usr/bin/python3.14 just test`, for instance.
-PYTHON := env("PYTHON", "/usr/bin/python3")
+# Debian's Python (3.13 on Debian 13) and its python3-* packages (PLAN.md, decision 8), or the
+# Python of the active virtual environment (an editable installation with the dev group, see
+# the README). Override with `PYTHON=/usr/bin/python3.14 just test`, for instance.
+PYTHON := env("PYTHON", if env("VIRTUAL_ENV", "") != "" { env("VIRTUAL_ENV", "") + "/bin/python" } else { "/usr/bin/python3" })
 
 # Source directories checked by the formatters and linters
 SOURCES := "src tests"

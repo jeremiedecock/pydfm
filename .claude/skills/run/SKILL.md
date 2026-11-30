@@ -7,7 +7,9 @@ description: Use when pydfm must be run, tested, linted, packaged or checked end
 
 pydfm is a command line tool and a library: there is no server to start. Everything runs with
 Debian's `/usr/bin/python3` and Debian packages, from the source tree, without installing
-anything (never `pip install`, see `CLAUDE.md`).
+anything. The only installation allowed here is the developer's, with Debian 13 packages only
+(see "Check an installation" below and `CLAUDE.md`): never the classic ones of the README,
+never `pip` without `--no-index`.
 
 ## Never on real data
 
@@ -78,6 +80,24 @@ directory, runs `dpkg-buildpackage -us -uc -b` there (the tests run during the b
 copies the `.deb` to `dist/`. Extra arguments go to `dpkg-buildpackage` (e.g. `just deb -d`
 when a build dependency is missing from the container). Inspect it with
 `dpkg-deb -c dist/*.deb`; installing it needs root (ask the developer).
+
+## Check an installation
+
+The installation with Debian 13 packages only (README), with Debian's Python (`python3` may be
+another one in the PATH), from a copy of the tree (`pip` builds in the source directory) into
+a scratch directory, never the shared home:
+
+```bash
+work="$(mktemp -d)" && cp -a . "$work/src"
+/usr/bin/python3 -m venv --system-site-packages "$work/venv"
+(cd "$work/src" && "$work/venv/bin/pip" install --no-cache-dir --no-index --no-build-isolation .)
+"$work/venv/bin/pydfm" --version
+# Debian 13 satisfies every requirement of the dev group (as the CI checks):
+(cd "$work/src" && "$work/venv/bin/pip" install --dry-run --no-cache-dir --no-index --group dev)
+```
+
+The classic installations of the README (pipx, pip and PyPI, editable with the dev group)
+download from PyPI: only the CI runs them (job `classic`).
 
 ## Clean up
 

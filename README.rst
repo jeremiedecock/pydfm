@@ -30,14 +30,84 @@ PyDuplicateFileManager is written in Python and released under the MIT license.
 Dependencies
 ============
 
-Linux and Python 3.13 or later (the standard library only). The target platform is Debian 13
-with its system Python; Windows and macOS are not supported.
+Linux and Python 3.13 or later; pydfm itself uses the standard library only. Its build backend
+and development tools are required at the versions packaged in Debian 13 (``~=``), so that
+Debian 13 provides everything without PyPI. Windows and macOS are not supported.
 
 
 Installation
 ============
 
-Build the Debian package from the source tree, then install it::
+With pipx
+---------
+
+pipx_ installs a command-line application in a virtual environment of its own (add
+``--python python3.13`` if the default ``python3`` is older)::
+
+    pipx install git+https://github.com/jeremiedecock/pydfm.git
+
+``pipx reinstall pydfm`` updates it to the latest commit (the version number only changes with
+releases) and ``pipx uninstall pydfm`` removes it. pydfm 4.0 is not on PyPI yet: ``pipx install
+pydfm`` would install a development version of 2016.
+
+Without pipx, the same with ``pip`` in a virtual environment of your own, whose command is
+linked into ``~/.local/bin`` (to update pydfm, run the second command again with
+``--force-reinstall``)::
+
+    python3 -m venv ~/.local/lib/pydfm
+    ~/.local/lib/pydfm/bin/pip install git+https://github.com/jeremiedecock/pydfm.git
+    mkdir -p ~/.local/bin && ln -sf ~/.local/lib/pydfm/bin/pydfm ~/.local/bin/
+
+From the source tree, for development
+-------------------------------------
+
+An editable installation runs the source tree itself, so that a change of the code takes
+effect at once; the ``dev`` dependency group adds the development tools (``--group`` needs
+``pip`` 25.1 or later: ``.venv/bin/pip install --upgrade pip`` otherwise)::
+
+    git clone https://github.com/jeremiedecock/pydfm.git
+    cd pydfm
+    python3 -m venv .venv
+    .venv/bin/pip install -e . --group dev
+
+Then, in the virtual environment (``source .venv/bin/activate``), ``just`` runs the checks
+(see Development_).
+
+Alternative installations
+-------------------------
+
+With Debian 13 packages only, without root
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Nothing is downloaded from PyPI: Debian's ``pip`` installs pydfm from the source tree in a
+virtual environment that uses the Debian packages, then its command is linked into
+``~/.local/bin`` and its man page copied into ``~/.local/share/man``::
+
+    python3 -m venv --system-site-packages ~/.local/lib/pydfm
+    ~/.local/lib/pydfm/bin/pip install --no-index --no-build-isolation .
+    mkdir -p ~/.local/bin && ln -sf ~/.local/lib/pydfm/bin/pydfm ~/.local/bin/
+    install -D -m 644 man/pydfm.1 ~/.local/share/man/man1/pydfm.1
+
+This needs the packages ``python3-venv`` and ``python3-setuptools`` (to be installed once by
+the administrator if they are missing). ``--no-index`` keeps ``pip`` away from PyPI: a
+dependency that Debian does not provide makes the installation fail instead of being
+downloaded. ``--no-build-isolation`` builds pydfm with Debian's ``setuptools``, which ``pip``
+would otherwise fetch from PyPI. ``--system-site-packages`` lets pydfm use the Python packages
+installed with ``apt``. (``pip install --user`` would need ``--break-system-packages``: Debian's
+Python is externally managed, PEP 668.) Debian's default ``~/.profile`` puts ``~/.local/bin``
+in the ``PATH`` at login when that directory exists.
+
+To update pydfm, run the ``pip install`` line again from the updated source tree; with ``-e``
+before the ``.`` (an editable installation), the changes of the source tree take effect at
+once. To uninstall it, remove ``~/.local/lib/pydfm``, ``~/.local/bin/pydfm`` and
+``~/.local/share/man/man1/pydfm.1`` (the catalog, in ``~/.local/share/pydfm``, stays). After an
+upgrade to a Debian release with another Python version, remove ``~/.local/lib/pydfm`` and run
+the first two commands again.
+
+As a Debian package
+~~~~~~~~~~~~~~~~~~~
+
+Build the Debian package from the source tree, then install it as root::
 
     dpkg-buildpackage -us -uc -b
     sudo apt install ../pydfm_4.0~dev0_all.deb
@@ -45,6 +115,8 @@ Build the Debian package from the source tree, then install it::
 The build needs the packages ``debhelper``, ``dh-python``, ``pybuild-plugin-pyproject``,
 ``python3-all``, ``python3-setuptools``, ``python3-pytest`` and ``python3-hypothesis``.
 ``just deb`` builds it in a temporary copy of the tree instead.
+
+.. _pipx: https://pipx.pypa.io/
 
 
 Usage
@@ -173,10 +245,13 @@ only a special file of the same type). The report says whether the names differ 
 Development
 ===========
 
-The development tools are Debian packages too (``black``, ``isort``, ``mypy``, ``pylint``,
-``python3-pytest``, ``python3-pytest-cov``, ``python3-hypothesis``, ``just``); the
-``.devcontainer/`` directory describes a ``debian:trixie`` development container providing
-them. From the source tree::
+The development tools (``black``, ``isort``, ``mypy``, ``pylint``, ``pytest``, ``pytest-cov``,
+``hypothesis``) come either from the ``dev`` dependency group, in the virtual environment of an
+editable installation (see Installation), or from the Debian 13 packages of the same versions
+(``black``, ``isort``, ``mypy``, ``pylint``, ``python3-pytest``, ``python3-pytest-cov``,
+``python3-hypothesis``); ``just`` comes from your distribution. The ``.devcontainer/``
+directory describes a ``debian:trixie`` development container providing them all. From the
+source tree (in the virtual environment, if any)::
 
     just              # list the recipes
     just test         # run the tests (just coverage: with a coverage report)

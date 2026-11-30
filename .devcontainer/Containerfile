@@ -29,6 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # pydfm's runtime, its development tools (formatters, linters, tests) and what builds its
 # .deb package, for the MVP (phases 0-4 of PLAN.md) and the TUI (phase 5a: python3-textual).
 # The web UI dependencies (python3-fastapi, python3-uvicorn) will be added with phase 5b.
+# python3-venv runs its installation with Debian 13 packages only (README.rst, CLAUDE.md).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     black \
     coinor-cbc \
@@ -52,6 +53,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-scipy \
     python3-setuptools \
     python3-textual \
+    python3-venv \
     python3-xxhash \
     && rm -rf /var/lib/apt/lists/*
 
