@@ -3,11 +3,12 @@
 It reads a forest with ``lstat`` (roots are followed, nothing below them) and computes the
 structural truth of PLAN.md, section 2.3: the content class of every entry under the relation
 C (same contents, names ignored, 2.3.1), the collapsed size of each class (2.3.4), what
-deleting a directory would lose (2.3.5) and the contents shared by two directories (2.3.6).
-It holds every content in memory and compares whole trees: only for test trees of a few dozen
-entries.
+deleting a directory would lose (2.3.5), the contents shared by two directories (2.3.6), and
+the entries that the rules of 2.3.10 ignore or make atomic units. It holds every content in
+memory and compares whole trees: only for test trees of a few dozen entries.
 """
 
+import fnmatch
 import os
 import stat
 from collections import Counter, defaultdict
@@ -19,6 +20,9 @@ type Key = tuple[object, ...]
 """Content class: equal keys if and only if C-equal entries."""
 
 LEAF_KINDS = frozenset({"file", "symlink", "fifo", "socket", "other"})
+
+BUILTIN_ATOMIC = ("*.git", ".hg", ".svn", ".bzr")
+"""The atomic rules always in effect (PLAN.md 2.3.10)."""
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,19 @@ class Node:  # pylint: disable=too-many-instance-attributes
     """Unreadable, or a directory with an incomplete entry in its subtree: equal to nothing."""
     size: int
     """Bytes of regular file content in the subtree."""
+    layout: Key = ()
+    """Layout class (relation N of 2.3.1: :attr:`key` with the names of the entries, recursively;
+    not the entry's own name)."""
+
+    @property
+    def name(self) -> str:
+        """The name of the entry."""
+        return os.path.basename(self.path)
+
+    @property
+    def unreadable(self) -> bool:
+        """Whether the entry itself could not be read (a directory: not listed)."""
+        return self.incomplete and not self.children
 
 
 class Forest:
@@ -55,12 +72,15 @@ class Forest:
                 self.roots.append(path)
                 self._scan(path, os.stat(base / path), None)
 
-    def _scan(self, path: str, status: os.stat_result, parent: str | None) -> Node:
+    def _scan(  # pylint: disable=too-many-locals
+        self, path: str, status: os.stat_result, parent: str | None
+    ) -> Node:
         full_path = self.base / path
         identity = (status.st_dev, status.st_ino)
         children: tuple[str, ...] = ()
         incomplete = False
         size = 0
+        layout: Key | None = None
         if stat.S_ISDIR(status.st_mode):
             kind = "dir"
             self.nodes[path] = Node(path, kind, (), identity, parent, (), False, 0)  # Preorder.
@@ -75,6 +95,7 @@ class Forest:
                 incomplete = any(node.incomplete for node in nodes)
                 size = sum(node.size for node in nodes)
                 key = ("dir", tuple(sorted((node.key for node in nodes), key=repr)))
+                layout = ("dir", tuple((node.name, node.layout) for node in nodes))
         elif stat.S_ISREG(status.st_mode):
             kind = "file"
             try:
@@ -98,10 +119,47 @@ class Forest:
             kind = "other"
             key = ("other", stat.S_IFMT(status.st_mode), status.st_rdev)
         if incomplete:
-            key = ("incomplete", path)  # Unique: equal to nothing.
-        node = Node(path, kind, key, identity, parent, children, incomplete, size)
+            key = layout = ("incomplete", path)  # Unique: equal to nothing.
+        node = Node(path, kind, key, identity, parent, children, incomplete, size, layout or key)
         self.nodes[path] = node
         return node
+
+    def rules(
+        self, ignore: Sequence[str] = (), atomic: Sequence[str] = ()
+    ) -> tuple[set[str], set[str]]:
+        """The ignored entries and the atomic units under the rules ``ignore`` and ``atomic``
+        (the latter added to :data:`BUILTIN_ATOMIC`), by path (PLAN.md 2.3.10).
+
+        An entry is ignored when it matches an ignore rule or is below an entry that does
+        (never inside a unit, where the rules do not apply), or when it is a directory holding
+        entries, all of them ignored (as listed: an unreadable directory is not). A unit is an
+        entry matching an atomic rule, neither ignored nor inside another unit. A root is
+        never ignored (its own name and path are not matched), but is a unit when its name
+        matches.
+        """
+        ignored: set[str] = set()
+        units: set[str] = set()
+        in_units: set[str] = set()
+        atomic = (*BUILTIN_ATOMIC, *atomic)
+        for node in self.nodes.values():  # Preorder: parents first.
+            path, parent = node.path, node.parent
+            full_path = os.path.join(self.base, path)
+            is_dir = node.kind == "dir"
+            if parent in units or parent in in_units:
+                in_units.add(path)
+            elif parent in ignored or (
+                parent is not None
+                and any(rule_matches(rule, full_path, node.name, is_dir) for rule in ignore)
+            ):
+                ignored.add(path)
+            elif any(rule_matches(rule, full_path, node.name, is_dir) for rule in atomic):
+                units.add(path)
+        for node in reversed(self.nodes.values()):  # Children first.
+            if node.parent is None or node.path in units or node.path in in_units:
+                continue
+            if node.children and all(child in ignored for child in node.children):
+                ignored.add(node.path)  # A directory holding only ignored entries.
+        return ignored, units
 
     def unique_nodes(self) -> list[Node]:
         """The nodes, one per identity (aliases removed, the first path in preorder kept)."""
@@ -196,3 +254,17 @@ class Forest:
 def inside(path: str, directory: str) -> bool:
     """Whether ``path`` is ``directory`` or below it."""
     return path == directory or path.startswith(directory + os.sep)
+
+
+def rule_matches(rule: str, path: str, name: str, is_dir: bool) -> bool:
+    """Whether the entry ``name`` at the absolute ``path`` matches the pattern ``rule`` (PLAN.md
+    2.3.10): shell wildcards (``*`` matches ``/`` too) against the name when ``rule`` has no
+    ``/`` but a trailing one, against the absolute path otherwise (``~`` expanded); a trailing
+    ``/`` restricts the rule to directories."""
+    if rule.endswith("/"):
+        if not is_dir:
+            return False
+        rule = rule.rstrip("/")
+    if "/" in rule:
+        return fnmatch.fnmatchcase(path, os.path.abspath(os.path.expanduser(rule)))
+    return fnmatch.fnmatchcase(name, rule)

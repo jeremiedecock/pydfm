@@ -1105,6 +1105,64 @@ section 4):
    nothing is lost, but the checkout is modified); kept paths cover the exceptions.
 6. `CACHEDIR.TAG` is part of phase 4b, as its last, optional step (4b.4).
 
+**Status of step 4b.1 (done, 2026-11-30).** The tests of phase 4b, all `xfail` (strict, reason
+"phase 4b") until 4b.2 and 4b.3 make them pass: 259 tests and 20 `xfail`, about 55 s.
+- *Oracle* (`oracle.py`): the layout key (relation N) of every entry; `Forest.rules()`, the
+  ignored entries and the units by brute force (definitions above), with `rule_matches()`.
+- *Properties* (`test_oracle.py`, on trees named `a`, `b`, `c`, `d` and `.git`, with
+  unreadable directories, symbolic links, special files, up to two hard links anywhere, the
+  rules `a`, `b/`, `/*/c/c` and the atomic rule `d/`):
+  `test_ignored_entries_are_analyzed_as_if_deleted` compares the analysis with the rules to the
+  analysis of the same trees rewritten without their ignored entries (hard links kept), the
+  ignored entries possibly vanishing or changing during the scan: groups, labels, sizes,
+  flags, hard links, similar pairs, containment, classes, redundant directories, issues of the
+  entries not ignored, partial, `where` of every entry (`ignored` for the ignored ones), `diff`
+  of two roots, and the members labelled; `test_atomic_units_are_reported_whole`: no group,
+  hard link or similar pair only inside units, the members inside units and the units flagged,
+  no redundant directory inside or being a unit, and every unit of a redundant directory either
+  has an identical unit outside it or is listed among its contents found nowhere else. Their
+  harness was checked on 400 examples each (without rules, the rewritten trees give the same
+  analysis; the disturbances touch only ignored entries).
+- *Regression tests* (`test_rules.py`): the two motivating cases (a project and its copy with
+  Python, mypy and pytest caches; two synthetic clones whose `.git` differ by their index and
+  reflogs, reproducing the groups found inside `.git` and `c1` almost redundant), the patterns
+  (directories only, absolute paths, whole names), directories holding only ignored entries,
+  ignored entries never copies, never partial (unreadable, vanished, changed), never read,
+  excluded and ignored, `exclude` with a trailing `/`, hard links into ignored entries, roots,
+  the rules not applying inside units, redundancy with an identical unit only, copies inside a
+  unit, flagged members, bare repositories and submodule `.git` files, configured atomic rules;
+  `test_project_with_its_repository_can_be_a_duplicate` passes already (decision 5). Their
+  expectations were checked against an emulation (the ignored entries deleted beforehand):
+  only the assertions specific to the rules differ.
+- *Interface expected of 4b.2* (`support.run_analysis`, to adapt there if the API differs):
+  `ignore=` and `atomic=` pattern lists for `Catalog.scan()` and `Catalog.analyze()`, as
+  `exclude=`; `Member.ignored`, `Member.ignored_bytes`, `Member.inside_unit`, `Member.unit`,
+  `Analysis.ignored_totals` (items with `pattern`, `entries`, `bytes`), `Location.state`
+  `ignored`. They are read with `getattr()` until they exist (replace them by the attributes).
+- *Choices made by the tests where 2.3.10 is silent* (to confirm):
+  - the count of a label and the totals of a rule are the top-most entries matching a rule
+    (none below another one, an entry matching several rules counted for the first one), with
+    the bytes of every regular file at or below them; every rule in effect has its total, even
+    `(0, 0)`;
+  - the size of a group is that of the compared contents (its members may differ by their
+    ignored bytes, given apart): the recoverable bytes follow;
+  - a root's own name and path are not matched by the ignore rules (as for `exclude`), so
+    nothing below it is ignored because of it;
+  - a directory holding only ignored entries is judged on its listing: an unreadable directory
+    is never ignored for that reason;
+  - a hard link inside an ignored entry appears neither in the hard links nor in `where`, but
+    keeps the data: the oracle property compares the redundant directories only where the
+    deletion frees something on both sides;
+  - the issues of ignored entries may be listed or not, but never make the run partial;
+  - a trailing `/` restricts `exclude` to directories too, which needs the kind of an excluded
+    entry without its `lstat` (the type given by the listing, or a `stat`);
+  - a unit can be listed among the contents found nowhere else of an almost redundant
+    directory (when it is at most 5 % of its bytes); the units of a similar pair are not
+    constrained (only the entries strictly inside units are left out).
+- *Left to 4b.3:* the options, `[rules]`, the text and JSON reports (the count of the groups
+  hidden inside units), an analysis with other rules than its scan, the catalog recording the
+  rules of each scan; the 5 % cost criterion is to be measured with `test_scale.py` in 4b.2.
+
 ### 2.4 Performance: I/O Strategy, Parallelism and Memory (P1)
 
 #### 2.4.1 Strategy per Storage Type
@@ -2449,8 +2507,9 @@ status of phase 4), to be confirmed by the developer.
    2026-11-29, phase 4 on 2026-11-29 (status in 2.10; phase 3 still needs its measurements on
    the real disks). Phase 5a (the TUI) specified on 2026-11-29 (step 5a.0, in 2.10 after the
    status of phase 4). Phase 4b (ignored entries and atomic units, 2.3.10) specified and
-   decided on 2026-11-30, before phase 5a (decision 14). Next: phase 4b, one session per step
-   (from 4b.1, its tests), then step 5a.1 (the browsing layer, without Textual) and one session
+   decided on 2026-11-30, before phase 5a (decision 14); its step 4b.1 (the tests) done the
+   same day (status at the end of 2.3.10). Next: step 4b.2 (the analysis), one session per
+   step, then step 5a.1 (the browsing layer, without Textual) and one session
    per step, from 5a.2 on once both devcontainer images are rebuilt with `python3-textual`.
 
 ## Appendix: Reproduction Campaign (2026-11-28)

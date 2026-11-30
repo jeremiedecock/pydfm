@@ -3,18 +3,22 @@
 Hypothesis generates random forests that are written to disk, analyzed, and checked against
 :mod:`oracle`. The properties that the current version violates are marked ``xfail``, with an
 explicit ``@example`` reproducing the defect so that they fail on every run (strict xfail); the
-examples of the defects fixed are kept as explicit examples.
+examples of the defects fixed are kept as explicit examples. The properties of the ignored
+entries and of the atomic units (PLAN.md 2.3.10) are ``xfail`` until phase 4b implements them.
 """
 
 import contextlib
+import dataclasses
 import os
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
 import pytest
+import support
+from conftest import TreeBuilder
 from hypothesis import example, given
 from hypothesis import strategies as st
 from oracle import Forest, Node, inside
@@ -25,9 +29,11 @@ from support import (
     Socket,
     Symlink,
     Unreadable,
+    make_socket,
     make_tree,
     restore_permissions,
     run_analysis,
+    skip_if_root,
 )
 
 import pydfm.devices
@@ -446,6 +452,340 @@ def test_catalog_analysis_is_the_analysis_of_the_scan(scenario: Scenario) -> Non
     ]
 
 
+# IGNORED ENTRIES AND ATOMIC UNITS (PLAN.md 2.3.10) ##########################
+
+PHASE_4B = pytest.mark.xfail(
+    reason="ignored entries and atomic units (PLAN.md 2.3.10, phase 4b)", strict=True
+)
+
+RULE_NAMES = st.sampled_from(["a", "b", "c", "d", ".git"])
+"""Names that the rules below match (``.git``: a built-in atomic unit)."""
+IGNORE_RULES = ("a", "b/", "/*/c/c")
+"""A name, a name of directories, and a path (``*`` matches ``/``: an entry ``c`` in a
+directory ``c``, anywhere)."""
+
+
+def rule_directories(entries: st.SearchStrategy[Entry], min_size: int) -> st.SearchStrategy[Entry]:
+    """Directories holding ``entries``, named by :data:`RULE_NAMES`."""
+    return st.dictionaries(RULE_NAMES, entries, min_size=min_size, max_size=4)
+
+
+RULE_ENTRIES = st.recursive(
+    st.one_of(CONTENTS, st.builds(Symlink, RULE_NAMES), st.just(Fifo()), st.just(Socket())),
+    lambda inner: st.one_of(
+        rule_directories(inner, 0),
+        rule_directories(inner, 1),
+        st.builds(Unreadable, rule_directories(inner, 0)),
+    ),
+    max_leaves=12,
+)
+RULE_ROOTS = st.dictionaries(RULE_NAMES, RULE_ENTRIES, min_size=1, max_size=4)
+IGNORE_SETS = st.lists(st.sampled_from(IGNORE_RULES), min_size=1, unique=True).map(tuple)
+ATOMIC_SETS = st.sampled_from([(), ("d/",)])
+
+
+@dataclass(frozen=True)
+class RulesScenario:
+    """Roots ``r0``, ``r1``..., hard links between their files, and the rules of 2.3.10."""
+
+    roots: tuple[Mapping[str, Entry], ...]
+    ignore: tuple[str, ...] = ()
+    atomic: tuple[str, ...] = ()
+    """Atomic rules, added to the built-in ones."""
+    links: tuple[tuple[str, str], ...] = ()
+    """Hard links made once the roots are written, as ``(directory, file)`` paths relative to
+    the base directory: the ``i``-th one is ``directory/e{i}``."""
+    disturb: bool = False
+    """Whether the ignored entries inside ignored directories change while the scan lists them:
+    a file (not hard-linked) vanishes, a directory changes the times of its parent."""
+
+
+def _readable(path: str, entry: Entry, found_dirs: list[str], found_files: list[str]) -> None:
+    """Collect the directories and the regular files at or below ``path``, outside the
+    unreadable directories."""
+    if isinstance(entry, bytes | str):
+        found_files.append(path)
+    elif isinstance(entry, Mapping):
+        found_dirs.append(path)
+        for name, child in entry.items():
+            _readable(f"{path}/{name}", child, found_dirs, found_files)
+
+
+@st.composite
+def rules_scenarios(
+    draw: st.DrawFn,
+    ignore: st.SearchStrategy[tuple[str, ...]],
+    atomic: st.SearchStrategy[tuple[str, ...]],
+) -> RulesScenario:
+    """Scenarios of 1 to 4 roots (the last one possibly a copy of the first one), with up to two
+    hard links anywhere, under the rules drawn from ``ignore`` and ``atomic``."""
+    roots = tuple(draw(st.lists(RULE_ROOTS, min_size=1, max_size=3)))
+    if draw(st.booleans()):
+        roots += (roots[0],)  # More duplicated directories, and identical units.
+    folders: list[str] = []
+    files: list[str] = []
+    for number, spec in enumerate(roots):
+        _readable(f"r{number}", spec, folders, files)
+    links: tuple[tuple[str, str], ...] = ()
+    if files:
+        pairs = st.tuples(st.sampled_from(folders), st.sampled_from(files))
+        links = tuple(draw(st.lists(pairs, max_size=2)))
+    return RulesScenario(roots, draw(ignore), draw(atomic), links, draw(st.booleans()))
+
+
+@contextlib.contextmanager
+def materialized_rules(scenario: RulesScenario) -> Iterator[tuple[Path, list[str]]]:
+    """Write ``scenario`` in a temporary directory, yield it and the roots to analyze."""
+    with tempfile.TemporaryDirectory(prefix="pydfm-oracle-") as tmp:
+        base = Path(tmp).resolve()  # The rules match the real paths.
+        unreadable: list[Path] = []
+        try:
+            roots = []
+            for number, spec in enumerate(scenario.roots):
+                unreadable.extend(make_tree(base / f"r{number}", spec))
+                roots.append(f"r{number}")
+            for number, (directory, target) in enumerate(scenario.links):
+                os.link(base / target, base / directory / f"e{number}")
+            yield base, roots
+        finally:
+            restore_permissions(unreadable)
+
+
+def write_without(forest: Forest, dropped: set[str], base: Path) -> list[Path]:
+    """Write the entries of ``forest`` but ``dropped`` (and what is below them) in ``base``.
+
+    Hard links stay hard links (the first path written of each inode is the file, the others
+    are links to it); an unreadable directory becomes an empty unreadable directory. Return
+    the directories made unreadable, deepest first (see :func:`support.restore_permissions`).
+    """
+    first_paths: dict[tuple[int, int], Path] = {}
+    unreadable: list[Path] = []
+    for node in forest.nodes.values():  # Preorder: parents first.
+        if any(inside(node.path, top) for top in dropped):
+            continue
+        path = base / node.path
+        match node.kind:
+            case "dir":
+                path.mkdir()
+                if node.unreadable:
+                    unreadable.append(path)
+            case "file" if node.identity in first_paths:
+                os.link(first_paths[node.identity], path)
+            case "file":
+                content = node.key[1]
+                assert isinstance(content, bytes), node
+                path.write_bytes(content)
+                first_paths[node.identity] = path
+            case "symlink":
+                target = node.key[1]
+                assert isinstance(target, bytes), node
+                os.symlink(os.fsdecode(target), path)
+            case "fifo":
+                os.mkfifo(path)
+            case "socket":
+                make_socket(path)
+            case _:
+                raise ValueError(f"cannot write {node}")
+    unreadable.reverse()  # Deepest first.
+    for path in unreadable:
+        path.chmod(0)
+    return unreadable
+
+
+@contextlib.contextmanager
+def disturbing(base: Path, forest: Forest, ignored: set[str]) -> Iterator[None]:
+    """Change the ignored entries inside ignored directories while the scan lists them (see
+    :attr:`RulesScenario.disturb`): never anything else, nor a hard link of anything else."""
+
+    def disturb(path: str) -> None:
+        node = forest.nodes.get(os.path.relpath(path, base))
+        if node is None or node.path not in ignored or node.parent not in ignored:
+            return
+        if node.kind == "dir":
+            parent = base / node.parent
+            times = os.lstat(parent)
+            os.utime(parent, ns=(times.st_atime_ns, times.st_mtime_ns + 10**9))
+        elif os.lstat(path).st_nlink == 1:
+            os.unlink(path)
+
+    hooks = dataclasses.replace(support.HOOKS, before_stat=disturb)
+    with mock.patch.object(support, "HOOKS", hooks):
+        yield
+
+
+@dataclass(frozen=True)
+class RulesOutcome:
+    """The analysis of a :class:`RulesScenario`, and of the same trees without the entries
+    that its rules ignore."""
+
+    actual: Result
+    """The analysis of the trees with the rules."""
+    expected: Result
+    """The analysis of the trees whose ignored entries were deleted beforehand (with the same
+    atomic rules, without ignore rules)."""
+    forest: Forest
+    """The trees, as written (before any disturbance)."""
+    pruned: Forest
+    """The trees without their ignored entries."""
+    ignored: set[str]
+    units: set[str]
+
+
+def analyze_with_rules(scenario: RulesScenario) -> RulesOutcome:
+    """Analyze ``scenario`` with its rules, and without its ignored entries."""
+    with materialized_rules(scenario) as (base, roots):
+        forest = Forest(base, roots)
+        ignored, units = forest.rules(scenario.ignore, scenario.atomic)
+        with tempfile.TemporaryDirectory(prefix="pydfm-oracle-") as tmp:
+            pruned_base = Path(tmp).resolve()
+            unreadable = write_without(forest, ignored, pruned_base)
+            try:
+                expected = run_analysis(pruned_base, roots, atomic=scenario.atomic)
+                pruned = Forest(pruned_base, roots)
+            finally:
+                restore_permissions(unreadable)
+        with disturbing(base, forest, ignored) if scenario.disturb else contextlib.nullcontext():
+            actual = run_analysis(base, roots, ignore=scenario.ignore, atomic=scenario.atomic)
+    return RulesOutcome(actual, expected, forest, pruned, ignored, units)
+
+
+def partition(identities: Mapping[str, int], paths: Sequence[str]) -> dict[str, str]:
+    """The classes of ``identities`` over ``paths``: each path mapped to the first path of its
+    class."""
+    first: dict[int, str] = {}
+    return {path: first.setdefault(identities[path], path) for path in sorted(paths)}
+
+
+def check_as_if_deleted(outcome: RulesOutcome) -> None:  # pylint: disable=too-many-locals
+    """Every result about the entries not ignored is that of the analysis of the same trees
+    with the ignored entries deleted beforehand, the physical figures aside (sizes including
+    ignored bytes, bytes freed: a directory whose deletion frees nothing on one side is left
+    out of the comparison of the redundant directories)."""
+    actual, expected, ignored = outcome.actual, outcome.expected, outcome.ignored
+    assert actual.dir_groups == expected.dir_groups
+    assert actual.file_groups == expected.file_groups
+    assert actual.labels == expected.labels
+    assert actual.sizes == expected.sizes
+    assert actual.inside_units == expected.inside_units
+    assert actual.unit_members == expected.unit_members
+    assert actual.hard_links == expected.hard_links
+    assert actual.likeness == expected.likeness
+    folders = sorted(expected.dir_identities)
+    assert {path: actual.lost_contents[path] for path in folders} == expected.lost_contents
+    assert partition(actual.dir_identities, folders) == partition(expected.dir_identities, folders)
+
+    def freeing(result: Result) -> dict[str, frozenset[str]]:
+        return {
+            path: unique
+            for path, unique in result.redundant.items()
+            if actual.freed.get(path) and expected.freed.get(path)
+        }
+
+    assert freeing(actual) == freeing(expected)
+    assert [error for error in actual.errors if error.split(": ", 1)[0] not in ignored] == (
+        expected.errors
+    )
+    assert actual.partial == expected.partial
+    for path in outcome.pruned.nodes:
+        assert actual.where(path) == expected.where(path), path
+    for path in ignored:
+        assert actual.where(path)[0] == "ignored", path
+    if "r1" in outcome.pruned.nodes:
+        assert actual.diff("r0", "r1") == expected.diff("r0", "r1")
+    # The members of the groups holding ignored entries are labelled.
+    members = actual.claimed_paths()
+    holding = {member for member in members if any(inside(p, member) for p in ignored)}
+    assert set(actual.ignored) == holding
+
+
+IGNORED_GENERATED = RulesScenario(  # The first motivating case of 2.3.10, in miniature.
+    ({"b": b"x", "c": {"a": b"xy", "b": b"y"}, "d": {"a": b"x"}}, {"b": b"x", "c": {"b": b"y"}}),
+    ignore=("a",),
+)
+IGNORED_DIRECTORIES = RulesScenario(  # "b/" ignores the directory r0/b, not the file r2/b.
+    ({"b": {"c": b"x"}, "c": b"y"}, {"c": b"y"}, {"b": b"x", "c": b"y"}), ignore=("b/",)
+)
+IGNORED_PATHS = RulesScenario(  # "/*/c/c": r0/c/c is ignored, r1/c is not.
+    ({"c": {"c": b"x", "b": b"y"}}, {"c": {"b": b"y"}, "a": {"c": b"x"}}), ignore=("/*/c/c",)
+)
+IGNORED_HARD_LINK = RulesScenario(  # r1/e0 is the other link of an ignored file.
+    ({"a": {"b": b"x"}, "b": b"y"}, {"b": b"y"}), ignore=("a",), links=(("r1", "r0/a/b"),)
+)
+IGNORED_UNREADABLE = RulesScenario(({"a": Unreadable({"b": b"x"}), "b": b"y"}, {"b": b"y"}), ("a",))
+IGNORED_DISTURBED = RulesScenario(
+    ({"a": {"b": b"x", "c": {"d": b"y"}}, "b": b"y"}, {"b": b"y"}), ("a",), disturb=True
+)
+IGNORED_INSIDE_UNIT = RulesScenario(  # The rules do not apply inside a unit.
+    ({".git": {"a": b"x", "b": b"y"}}, {".git": {"b": b"y"}}), ignore=("a",)
+)
+
+
+@PHASE_4B
+@given(rules_scenarios(IGNORE_SETS, ATOMIC_SETS))
+@example(IGNORED_GENERATED)
+@example(IGNORED_DIRECTORIES)
+@example(IGNORED_PATHS)
+@example(IGNORED_HARD_LINK)
+@example(IGNORED_UNREADABLE)
+@example(IGNORED_DISTURBED)
+@example(IGNORED_INSIDE_UNIT)
+def test_ignored_entries_are_analyzed_as_if_deleted(scenario: RulesScenario) -> None:
+    """The oracle property of the ignored entries (2.3.10), on trees with ignored entries
+    anywhere, unreadable, changed or vanished during the scan, hard-linked to entries not
+    ignored, or directories holding nothing else."""
+    check_as_if_deleted(analyze_with_rules(scenario))
+
+
+def check_units(result: Result, forest: Forest, units: set[str]) -> None:
+    """Nothing strictly inside a unit is reported by itself, the members inside a unit and the
+    members that are units are flagged, and a directory holding a unit is redundant only if
+    an identical unit (relation N) exists outside it, or if the unit is listed among its
+    contents found nowhere else (2.3.10)."""
+
+    def within(path: str) -> bool:
+        return any(inside(path, unit) and path != unit for unit in units)
+
+    members = result.claimed_paths()
+    for group in result.groups:
+        assert not all(map(within, group)), f"only inside units: {sorted(group)}"
+    assert result.inside_units == {member for member in members if within(member)}
+    assert result.unit_members == members & units
+    for links in result.hard_links:
+        assert not all(map(within, links)), f"only inside units: {sorted(links)}"
+    for pair in result.likeness:
+        assert not any(map(within, pair)), f"inside a unit: {sorted(pair)}"
+    for directory, unique in result.redundant.items():
+        assert directory not in units and not within(directory), directory
+        assert not any(map(within, unique)), f"{directory}: {sorted(unique)}"
+        for unit in units:
+            if inside(unit, directory):
+                layout = forest.nodes[unit].layout
+                assert unit in unique or any(
+                    forest.nodes[other].layout == layout and not inside(other, directory)
+                    for other in units
+                ), f"{directory}: {unit} has no identical unit outside"
+
+
+UNITS_INSIDE = RulesScenario(  # r0/.git/a == r1/.git/a: only inside units.
+    ({".git": {"a": {"a": b"x"}, "b": b"y"}}, {".git": {"a": {"a": b"x"}, "b": b"x"}})
+)
+UNITS_SCATTERED = RulesScenario(  # The contents of r0/a/.git exist, but no identical unit.
+    ({"a": {".git": {"a": b"x", "b": b"y"}}}, {"a": b"x", "b": b"y"})
+)
+
+
+@PHASE_4B
+@given(rules_scenarios(st.just(()), ATOMIC_SETS))
+@example(UNITS_INSIDE)
+@example(UNITS_SCATTERED)
+def test_atomic_units_are_reported_whole(scenario: RulesScenario) -> None:
+    with materialized_rules(scenario) as (base, roots):
+        result = run_analysis(base, roots, atomic=scenario.atomic)
+        forest = Forest(base, roots)
+    _, units = forest.rules((), scenario.atomic)
+    check_units(result, forest, units)
+
+
 # THE ORACLE ITSELF ##########################################################
 
 
@@ -480,3 +820,53 @@ def test_oracle_marks_unreadable_entries_incomplete() -> None:
     _, forest = analyze_both(scenario)
     assert forest.nodes["r0/a"].incomplete and forest.nodes["r0"].incomplete
     assert forest.nodes["r0"].key == ("incomplete", "r0")
+
+
+def test_oracle_rules(tree: TreeBuilder) -> None:
+    """The ignored entries and the atomic units according to the oracle (2.3.10)."""
+    base = tree(
+        {
+            "r0": {
+                "a": b"x",  # Matches "a".
+                "b": b"y",  # A file: "b/" only matches directories.
+                "c": {"c": b"x", "b": {"d": b"y"}},  # Matches "/*/c/c" and "b/": nothing else.
+                "d": {},  # Empty in the first place: not ignored.
+                ".git": {"a": b"x", "b": {"c": b"x"}},  # A unit: the rules do not apply inside.
+                "x.git": b"gitdir: ../.git/modules/x\n",  # A unit too (a file).
+            },
+            "r1": {"a": b"x"},  # A root is never ignored, even holding only ignored entries.
+            "r2.git": {"a": {".git": {}}},  # A root can be a unit (no unit inside a unit).
+        }
+    ).resolve()
+    forest = Forest(base, ["r0", "r1", "r2.git"])
+    ignored, units = forest.rules(IGNORE_RULES)
+    assert ignored == {"r0/a", "r0/c", "r0/c/c", "r0/c/b", "r0/c/b/d", "r1/a"}
+    assert units == {"r0/.git", "r0/x.git", "r2.git"}
+    assert forest.rules((), ("d/",)) == (set(), {"r0/.git", "r0/x.git", "r2.git", "r0/d"})
+    # Layouts: the names of the entries, recursively, not the entry's own name.
+    assert forest.nodes["r0/.git/b"].layout == ("dir", (("c", ("file", b"x")),))
+    assert forest.nodes["r0/.git/b"].key == ("dir", (("file", b"x"),))
+    assert forest.nodes["r2.git"].layout == ("dir", (("a", ("dir", ((".git", ("dir", ())),))),))
+
+
+@skip_if_root
+def test_oracle_writes_trees_without_ignored_entries() -> None:
+    scenario = RulesScenario(
+        ({"a": {"b": b"x"}, "b": b"y", "c": Unreadable({"d": b"x"})}, {"a": b"y"}),
+        ignore=("a",),
+        links=(("r1", "r0/a/b"), ("r0", "r0/a/b")),
+    )
+    with materialized_rules(scenario) as (base, roots):
+        forest = Forest(base, roots)
+        ignored, _ = forest.rules(scenario.ignore)
+        with tempfile.TemporaryDirectory(prefix="pydfm-oracle-") as tmp:
+            unreadable = write_without(forest, ignored, Path(tmp))
+            try:
+                pruned = Forest(Path(tmp), roots)
+            finally:
+                restore_permissions(unreadable)
+    assert ignored == {"r0/a", "r0/a/b", "r1/a"}
+    assert sorted(pruned.nodes) == ["r0", "r0/b", "r0/c", "r0/e1", "r1", "r1/e0"]
+    assert pruned.nodes["r1/e0"].key == ("file", b"x")
+    assert pruned.nodes["r1/e0"].identity == pruned.nodes["r0/e1"].identity  # Still links.
+    assert pruned.nodes["r0/c"].unreadable
