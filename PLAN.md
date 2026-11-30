@@ -348,7 +348,9 @@ Numbers from the benchmarks are in section 2.9.
   patterns (`.git`, caches, Trash...), no "one file system": everything is read.
   **Fixed in phases 1 and 2:** one file system by default (phase 1); `scan --exclude PATTERN`
   (names, or absolute paths; never stat'ed, their directories incomplete), `report
-  --min-size`, and both in the configuration file (phase 2).
+  --min-size`, and both in the configuration file (phase 2). Comparing trees regardless of
+  their generated files needs another notion, the ignored entries of 2.3.10 (phase 4b): an
+  excluded entry is unknown, so that its directories are never duplicates.
 - **E9 (P2) — Nothing is incremental.** *[code]* Each run starts from scratch (D1), although
   most of a personal archive does not change between two analyses.
   **Fixed in phase 2:** metadata rescans against the catalog; only new, changed and racy files
@@ -523,7 +525,8 @@ Guiding principles, in this order:
   unreadable, vanished, changed during scan, excluded). A directory whose subtree is not fully
   known is *incomplete*: it is never reported as a duplicate of anything; at most "identical on
   their readable part", in a separate section. The report lists all errors, and the exit status
-  says when the analysis is partial.
+  says when the analysis is partial. One exception (2.3.10, phase 4b): the entries that the user
+  declares irrelevant (ignored entries) poison nothing.
 - **I3 — Typed, exact directory identities (fixes A5, A6, A10).** A directory is identified by
   the sorted list of its children's *typed* records (type tag and content class; target for
   symlinks; type for special files): exact canonical ids in memory (2.3.3), and, when a digest
@@ -578,7 +581,8 @@ Guiding principles, in this order:
   reversible or space-sharing actions: move to the freedesktop Trash or to a quarantine
   directory, reflink deduplication with `FIDEDUPERANGE` on btrfs/XFS (the kernel compares the
   data itself), hard links on explicit request (they change the semantics of later edits).
-  Roots get roles: *reference* (never modified) or *candidate*. Dry run by default.
+  Roots get roles: *reference* (never modified) or *candidate*. Dry run by default. Atomic
+  units (version-control directories..., 2.3.10) are never acted upon partially.
 - **I9 — Robust runs (fixes C1, C6, C8, F6, H4).** Every per-entry error is recorded and the
   scan continues; once the catalog exists (phase 2), progress is checkpointed into it, so Ctrl-C
   or a crash loses at most a few seconds of work; no `assert` for runtime checks; `logging`
@@ -802,6 +806,8 @@ reported with the list of their few unique files. **Trap:** redundancy is evalua
 directory at a time: if D1 and D2 are copies, both are fully redundant, but deleting both loses
 everything. The report shows the witnesses ("redundant thanks to X, Y"), and any multiple
 deletion goes through the planner (2.3.7), which updates the copy counts after each choice.
+Ignored entries are no contents and no copies, and an atomic unit is one content (2.3.10,
+phase 4b).
 
 #### 2.3.6 Similar Directories at Scale
 
@@ -865,6 +871,8 @@ solution, or `scipy.optimize.milp`) and COIN-OR CBC (`python3-pulp` + `coinor-cb
 compared on the dense-sprawl instances in phase 6 (CBC was not tested; published MILP
 benchmarks rank it behind HiGHS). Whatever produced the plan, **the
 independent verifier of I8 is authoritative**, and a plan is never applied automatically.
+Atomic units enter the model as single contents and are never candidates; cleaning plans of
+ignored entries need no solver (2.3.10).
 
 #### 2.3.8 Near-Duplicate Media (P3, optional, never a deletion criterion)
 
@@ -895,6 +903,207 @@ duplicates.
   is only proven quickly up to a few hundred candidates, and beyond that CP-SAT still improves
   on greedy (10.6 % at 1,000 folders) without a proof. None of the surveyed duplicate finders
   uses a solver: they all use rules.
+
+#### 2.3.10 Ignored Entries, Atomic Units and Cleaning (decided on 2026-11-30)
+
+Three proposals of the developer (2026-11-30), challenged and specified here, then adopted by
+the developer the same day with the answers proposed (the decisions at the end, and decision
+14 of section 4); nothing is implemented yet (phase 4b, and phase 6 for the actions). Two cases
+motivate them, both checked on scratch trees (2026-11-30):
+
+- **Generated files.** Two copies of one Python project, one of them also holding
+  `__pycache__/`, `.mypy_cache/` and `.pytest_cache/`, are not duplicated directories, whereas
+  the developer wants them reported as identical. `--exclude` does not help: an excluded entry
+  is unknown (I2), so its directory is incomplete and never a duplicate (the report says so).
+- **Version-control directories.** Two clones of one repository made a second apart
+  (`git clone --no-local`, twice) have identical working trees and packs, but their
+  `.git/index` and reflogs (`.git/logs/`) differ, and later fetches add packs of their own: two
+  clones are never byte-identical, rightly so (one may hold unpushed commits, stashes, local
+  branches). Yet today's report lists `c1/.git/objects` and `c2/.git/objects`, `.git/hooks`,
+  `.git/refs` as duplicated directories, and even `c1/.git/logs/refs/heads` and
+  `c1/.git/logs/refs/remotes/origin` inside one repository: exact claims, but deleting any of
+  them (phase 6) would corrupt a repository.
+
+Hence two new notions besides the excluded entries, both distinct from the volatile places of
+A12 (Trash, caches, `/tmp`, snapshots: compared and reported, but never the copy kept):
+
+| | Excluded (phase 2) | Ignored (new) | Atomic unit (new) |
+|---|---|---|---|
+| Walked; files read | no; no | yes; no | yes; yes |
+| Compared | no: unknown | no: as if deleted | yes, as one content |
+| Its files count as copies of files elsewhere | no | never | yes |
+| Makes its directories incomplete | yes | no | only if incomplete itself |
+| Reported | listed as excluded | totals per rule | as a whole; inside it, only copies of files outside |
+| Acted upon (phase 6) | never | with its ancestors, or by a cleaning plan | only whole, an identical unit surviving |
+
+**Patterns.** Both new lists use the syntax of `exclude`: `fnmatch` wildcards, a pattern
+without `/` matching the name of any entry, one with a `/` its absolute path (`~` expanded; `*`
+matches `/` too, so that `*/docs/_build/` matches that directory in every copy of a project);
+plus, for the three lists, a trailing `/` restricting a pattern to directories (`build/` must
+not match a script named `build`; `exclude` currently reads `build/` as the path `$PWD/build`).
+Shell wildcards rather than the regular expressions first suggested: they are the syntax of
+`exclude` and `.gitignore`, and match whole names (an unanchored `\.pyc` also matches
+`x.pyc.orig`, and `.git` matches `.github` and `digit`). A root is never ignored (as for
+`exclude`), but is a unit when its name matches. Each distinct name is matched once (names
+repeat: `__init__.py`, `IMG_0001.JPG`), and paths only when there are path patterns.
+
+**Configuration and command line.** A new table of the configuration file:
+
+    [rules]
+    ignore = ["__pycache__/", "*.py[co]", ".mypy_cache/", ".pytest_cache/", ".ruff_cache/"]
+    ignore_cache_tags = false        # true: directories with a valid CACHEDIR.TAG are ignored
+    atomic = ["*.photoslibrary/"]    # added to the built-in *.git, .hg, .svn and .bzr
+
+`--ignore PATTERN` adds a rule and `--no-ignore` drops them all (the configuration's too), on
+`scan`, `report`, `similar`, `diff`, `where` and `tui`; `--atomic PATTERN` adds a unit rule.
+Nothing is ignored by default: the exact analysis stays the default (priority #1), and the
+README and the man page give a recommended list (the Python caches above; OS litter:
+`.DS_Store`, `Thumbs.db`, `desktop.ini`, `.directory`). Every report, text and JSON, states
+the rules in effect.
+
+**Ignored entries.**
+- *Definition.* An entry is ignored when it matches an ignore rule or lies below one that does
+  (never inside a unit: the rules do not apply there), or when it is a directory holding
+  entries, all of them ignored (a package directory left with its `__pycache__/` alone after a
+  branch switch, a folder left with its `Thumbs.db` alone). A directory empty in the first
+  place stays an empty item.
+- *Semantics, and the test oracle:* every result about the entries not ignored (classes,
+  groups, positions, containment, redundant directories, similar pairs, differences, `where`,
+  exit status) is the result of the analysis of the same trees **with the ignored entries
+  deleted beforehand**. Hence an ignored entry is no group member, no content, and never a copy
+  of anything (a picture copied into `docs/_build/` is no copy of its source: a rebuild or a
+  cleaning can remove it any time); and its status (unreadable, changed or vanished during the
+  scan, alias, mount point, excluded) never makes its directories incomplete nor the run
+  partial (caches are rewritten while they are scanned, and some belong to other users or to
+  containers). This is the one exception to I2: the user declared these entries irrelevant.
+- *Physical figures* are the exceptions to that oracle: the size of a directory includes its
+  ignored bytes (shown apart), so do the bytes freed by deleting it, and the per-inode
+  accounting counts the links inside ignored entries (such a link keeps the data alive).
+- *Labels:* a member of a group that holds ignored entries is labelled with their count and
+  bytes ("identical except ignored entries", like `names_differ`); recoverable bytes count the
+  compared contents only. The report gives the totals of ignored entries (count and bytes per
+  rule, the top directories); `diff` counts them without listing them; `where` on an ignored
+  entry says so.
+- *Reads:* in the `analysis` mode, the scan does not read the files that its rules ignore (an
+  inventory reads everything), and records its rules in the catalog. An analysis that does not
+  ignore some files their scan ignored sees them as never hashed (unverified when their size is
+  shared, a partial run, as for any file never hashed), and the report names the rules of that
+  scan.
+- *Excluded and ignored:* an excluded entry that matches an ignore rule does not make its
+  directories incomplete, its bytes being unknown: the fast way for huge generated trees
+  (`node_modules/`), neither walked nor compared.
+
+**Atomic units.**
+- *Definition.* A unit is an entry matching an atomic rule, neither ignored nor inside another
+  unit. Built in, always on: `*.git` (`.git` directories, the `.git` file of a submodule or a
+  worktree, which only means something where it is, e.g. `gitdir: ../.git/modules/lib`, and
+  bare repositories `NAME.git/`), `.hg`, `.svn` and `.bzr`; the configuration adds others
+  (photo libraries, database clusters, virtual machines).
+- *Comparison:* as usual (two units are a group only if identical), and the ignore rules do not
+  apply inside a unit (`logs/`, meant for application logs, must not hide the reflogs of
+  `.git/logs/`).
+- *Report:* nothing strictly inside a unit is listed by itself, in any section but the issues
+  (groups, hard links, empty items, redundant directories, similar pairs): a group whose
+  members are all inside units is only counted; in a group with members outside units, a
+  member inside one is shown as a copy, flagged; a unit itself can be a member, flagged.
+  `where` and `diff` show everything (explicit requests).
+- *Containment (2.3.5), similarity (2.3.6) and planning (2.3.7):* a unit is **one content**,
+  keyed by its layout class (relation N: inside a `.git` the names are data, refs and branches,
+  so decision 4's contents-only equality does not apply), of the size of the whole unit. The
+  entries inside it are no contents of their own, but count as copies of contents outside (a
+  video whose other copy is in a `.git/lfs/objects/` keeps it as long as the unit exists).
+  Hence a directory holding a unit is redundant only if an identical unit exists outside it:
+  `c1` above holds a content found nowhere else, `c1/.git`, whereas the files of its `.git`,
+  had they been scattered in other repositories, would have made it look redundant. Units and
+  the entries inside them are never redundant directories themselves; witnesses inside a unit
+  are shown as the unit.
+- *Actions (phase 6):* no action targets an entry inside a unit: no deletion, hard link,
+  reflink nor cleaning. A unit leaves only whole, and only when the verifier finds an identical
+  unit (relation N) outside the deleted set, which the containment above provides; a
+  version-control directory never alone, only with its parent directory (a `.git` without its
+  working tree is a broken checkout). Deleting a clone whose `.git` differs from its twin's is
+  refused; deleting an exact copy of a whole project, `.git` included, is allowed.
+- *The strict variant* ("never touch anything inside a `.git`", the developer's wording) is the
+  *kept* role of I8 (reference roots, keep paths of 2.3.7) applied by pattern: never deleted,
+  even with an ancestor, which it then makes undeletable (an exact copy of a whole project could
+  never be removed by pydfm). Decided (decision 1 below): atomic units for the version-control
+  directories, kept paths and patterns (phase 6) for what must never leave.
+- *Known limit:* references between units are invisible to a byte comparison:
+  `objects/info/alternates` (`git clone --shared` or `--reference`), worktrees (`.git` files
+  pointing into another repository's `.git/worktrees/`), submodules (`.git/modules/`). Deleting
+  a unit can break another one that points to it by path: phase 6 reads at least these small
+  files and refuses a plan when one of them points into the deleted set.
+- *Not answered:* whether two clones are equivalent (same refs and objects, nothing unpushed nor
+  stashed, clean working trees) is a question for Git, not for bytes. Possible later (phase 7),
+  read-only and with care: `git status` refreshes the index (a write into the scanned tree:
+  `--no-optional-locks`), and a repository's configuration can run commands (`core.fsmonitor`,
+  filters): plumbing commands only, with these options overridden.
+
+**Cleaning (phase 6).**
+- A cleaning plan (`pydfm plan` of phase 6) removes ignored entries only: the top-most entries
+  matching the rules asked, which must be ignore rules in effect (all of them by default), not
+  the directories ignored because they hold nothing else. Since ignored entries are never
+  copies, a cleaning can never remove the last copy of anything compared; the verifier checks
+  that each entry:
+  1. is neither inside nor holding a unit (a clone under `~/.cache/pre-commit/` is reported,
+     not removed), nor inside a kept path or a reference root;
+  2. was completely listed by the last scan (no unreadable directory, mount point or excluded
+     entry inside);
+  3. is unchanged since then (the re-check of I8, right before acting);
+  4. passes the sanity check of its rule, for the recommended ones: a `__pycache__/` holds only
+     `*.pyc` files whose source `../NAME.py` exists (an orphan `.pyc` may be the only remaining
+     form of a module: generated is not always regenerable); a tagged directory still holds a
+     valid `CACHEDIR.TAG`. Other rules are the user's responsibility, shown in the plan (count
+     and bytes per rule, top directories) and approved by batch (decision 3).
+- To the Trash or a quarantine directory, never a direct `unlink` (decision 3): the space is
+  only freed when the user empties them.
+- Until phase 6, the totals of the report are enough to clean with existing tools: `py3clean`
+  (in `python3-minimal`), `find . -name __pycache__ -prune -exec rm -r {} +`, `cargo clean`;
+  not `git clean -X`: what Git ignores is not disposable (`.env` files holding secrets, local
+  databases, `data/` directories are routinely ignored by Git).
+
+**`CACHEDIR.TAG` (step 4b.4, optional).** The Cache Directory Tagging Specification
+(https://bford.info/cachedir/): a directory holding a regular file `CACHEDIR.TAG` that starts
+with `Signature: 8a477f597d28d172789f06886806bc55` is a cache (GNU tar, borg and restic skip
+such directories with `--exclude-caches`). pytest (`.pytest_cache`), mypy (`.mypy_cache`) and
+cargo (`target/`) write one (checked here): the safe way to ignore `target/` or `build/`
+directories, which a name cannot tell apart from precious ones. With `ignore_cache_tags`, the
+scan reads the first 43 bytes of every `CACHEDIR.TAG` (I5) and records the flag of its
+directory (catalog schema version 3, with the rules of each scan).
+
+**Roadmap: phase 4b**, before step 5a.1 (so that the browsing layer and the TUI show the
+ignored entries and the units from the start); the phase 6 parts (actions on units, kept
+patterns, cleaning plans) go with phase 6:
+- *4b.1 Tests first:* the oracle property of ignored entries (on Hypothesis trees with ignored
+  entries anywhere, unreadable, changed, hard-linked or holding nothing else: the analysis with
+  the rules equals the analysis after deleting the ignored entries, physical figures aside);
+  the properties of units (nothing strictly inside a unit reported; a directory holding a unit
+  redundant only with an identical unit outside it); the two motivating cases as regression
+  tests.
+- *4b.2 Analysis:* the rules (generalizing `Excludes`), the masks over the `Tree` (preorder
+  intervals), classes and statuses, containment, groups and sections, similarity, `diff`,
+  `where`.
+- *4b.3 Interfaces:* `[rules]`, the options, the text and JSON reports, the scan skipping the
+  reads of ignored files, the catalog recording the rules of each scan (schema version 3), the
+  man page and the README.
+- *4b.4 (optional):* `CACHEDIR.TAG`.
+
+Exit criterion: the two motivating cases give the expected reports (one labelled group;
+nothing inside a `.git` reported by itself, and `c1` not redundant), the oracle properties
+hold, and the rules cost at most 5 % of the analysis time at 10⁷ entries.
+
+**Decisions** (the developer, 2026-11-30, adopting the answers proposed; decision 14 of
+section 4):
+1. Version-control directories are atomic units, not kept paths: an exact copy of a whole
+   project, `.git` included, can be deleted (phase 6); kept paths and patterns are for what
+   must never leave.
+2. A directory holding only ignored entries is ignored too.
+3. No built-in ignore list: a recommended one in the README and the man page.
+4. Phase 4b comes before step 5a.1.
+5. A directory holding a `.git` is not a unit: a unit protects the history, and the files of a
+   working tree are ordinary files (pydfm may propose to delete one that has a copy elsewhere:
+   nothing is lost, but the checkout is modified); kept paths cover the exceptions.
+6. `CACHEDIR.TAG` is part of phase 4b, as its last, optional step (4b.4).
 
 ### 2.4 Performance: I/O Strategy, Parallelism and Memory (P1)
 
@@ -1330,9 +1539,10 @@ priorities (integrity, then scale, then comfort).
 | **2. Catalog and incremental scans** (done) | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
+| **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; `CACHEDIR.TAG` as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
 | **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
-| **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer. | A12 | The verifier proves the "never the last copy" invariant on every plan. |
+| **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
 | **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
 
 The documentation (H3) is updated at the end of every phase; the README gets its usage section
@@ -2030,7 +2240,9 @@ undecodable bytes or wide characters, shown literally and escaped; copying and o
 when they must be (`copy_to_clipboard()` and `subprocess` replaced); the notice below 80 × 24.
 
 *Steps:*
-- *5a.1 Browsing layer and library changes*, as above (no Textual).
+- *5a.1 Browsing layer and library changes*, as above (no Textual), with what phase 4b adds
+  (2.3.10, decision 14): the ignored entries and the atomic units in the rows (their state and
+  flags), and the rules in effect in the overview.
 - *5a.2 Skeleton:* the `tui` subcommand, the app, its loading screen, the overview, quitting,
   the `PagedTable`; `python3-textual` in the CI (`ci.yml`); the tests of the command and of the
   load.
@@ -2202,6 +2414,17 @@ per-file overhead of the interpreter becomes visible.
     SHA-256 drops to 0.4–0.5 GB/s per core), xxh3 for the head + tail prefilter, never a 64-bit
     hash for identity; byte-by-byte comparison before any action whatever the algorithm. To
     check in batch 2: SHA-256 at the cold NVMe ceiling (deduced from MD5, not measured).
+14. **Ignored entries, atomic units and cleaning (2026-11-30).** The developer's three
+    proposals (entries whose absence or difference does not matter, generated files cleaned
+    automatically, version-control directories never touched) are adopted as challenged and
+    specified in 2.3.10, with the answers proposed there: *ignored* entries are analyzed as if
+    deleted beforehand (never copies, never poisoning; a directory holding only ignored entries
+    is ignored too; nothing ignored by default, a recommended list in the documentation);
+    version-control directories (`*.git`, `.hg`, `.svn`, `.bzr`, built in) are *atomic units*,
+    one content each and never acted upon partially, rather than never touched (kept paths and
+    patterns, phase 6, are for that), and a directory holding a `.git` is not a unit itself;
+    cleaning comes only as plans of phase 6, over ignored entries. Phase 4b comes before step
+    5a.1, with `CACHEDIR.TAG` as its last, optional step.
 
 **Still open:** the web UI (phase 5b) is to be written in Svelte (decision 9), whose build tools
 come from npm, not Debian: building the static files at development time and shipping only
@@ -2225,7 +2448,9 @@ status of phase 4), to be confirmed by the developer.
    its tests. Phase 0 done on 2026-11-29 (status at the end of 2.2), phases 1, 2 and 3 on
    2026-11-29, phase 4 on 2026-11-29 (status in 2.10; phase 3 still needs its measurements on
    the real disks). Phase 5a (the TUI) specified on 2026-11-29 (step 5a.0, in 2.10 after the
-   status of phase 4). Next: step 5a.1 (the browsing layer, without Textual), then one session
+   status of phase 4). Phase 4b (ignored entries and atomic units, 2.3.10) specified and
+   decided on 2026-11-30, before phase 5a (decision 14). Next: phase 4b, one session per step
+   (from 4b.1, its tests), then step 5a.1 (the browsing layer, without Textual) and one session
    per step, from 5a.2 on once both devcontainer images are rebuilt with `python3-textual`.
 
 ## Appendix: Reproduction Campaign (2026-11-28)
