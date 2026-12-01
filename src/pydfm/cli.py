@@ -194,7 +194,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="PATTERN",
         help="do not scan the entries whose name (or absolute path, for a pattern with a /) "
-        "matches PATTERN (shell wildcards); their directories are never duplicates (repeatable)",
+        "matches PATTERN (shell wildcards; a trailing / for directories only); their "
+        "directories are never duplicates (repeatable)",
     )
     scan.add_argument(
         "--mode",

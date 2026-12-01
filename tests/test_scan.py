@@ -1,13 +1,17 @@
 """Tests of the scan and of the reading of the files (module ``pydfm.scan``)."""
 
+import fnmatch
 import hashlib
 import os
+import re
 import time
 from pathlib import Path
 
 import pytest
 from conftest import TreeBuilder
-from support import DATA_DIR, Fifo, Symlink
+from hypothesis import given
+from hypothesis import strategies as st
+from support import DATA_DIR, Fifo, Symlink, skip_if_root
 
 from pydfm.contents import read_contents
 from pydfm.core import analyze_tree
@@ -19,6 +23,7 @@ from pydfm.scan import (
     Kind,
     Mount,
     Status,
+    name_fragment,
     parse_mountinfo,
     possible_aliases,
     read_digest,
@@ -259,6 +264,65 @@ def test_excludes_match_names_and_paths(monkeypatch: pytest.MonkeyPatch) -> None
     assert excludes.match("/elsewhere/.cache", ".cache") is None
     assert excludes.match("/data/build", "build") is None
     assert not Excludes()
+
+
+def test_trailing_slash_restricts_patterns_to_directories() -> None:
+    """PLAN.md 2.3.10: ``build/`` is a name pattern for directories (not the path
+    ``$PWD/build``), and does not match a script named ``build``."""
+    excludes = Excludes(["build/", "/data/*/cache/"])
+    assert excludes.match("/a/build", "build", is_dir=True) == "matches 'build/'"
+    assert excludes.match("/a/build", "build") is None
+    assert excludes.match("/data/p/cache", "cache", is_dir=True) == "matches '/data/*/cache/'"
+    assert excludes.match("/data/p/cache", "cache") is None
+
+
+@skip_if_root
+def test_entries_not_stated_have_the_kind_of_the_listing(tree: TreeBuilder) -> None:
+    """An excluded entry, or one whose ``lstat`` fails, is a directory when the listing says
+    so (for the patterns restricted to directories), of an unknown kind otherwise."""
+    base = tree({"P": {"cache.tmp": {"f": "f"}, "file.tmp": "t", "locked": {"sub": {}, "f": "f"}}})
+    locked = base / "P" / "locked"
+    locked.chmod(0o444)  # Listed, but its entries cannot be stat'ed.
+    try:
+        scanned = scan([base], excludes=Excludes(["*.tmp"]))
+    finally:
+        locked.chmod(0o755)
+    kinds = {name: Kind(kind) for name, kind in zip(scanned.name, scanned.kind)}
+    assert kinds["cache.tmp"] == kinds["sub"] == Kind.DIRECTORY
+    assert kinds["file.tmp"] == kinds["f"] == Kind.UNKNOWN
+    statuses = {name: Status(status) for name, status in zip(scanned.name, scanned.status)}
+    assert statuses["sub"] == statuses["f"] == Status.UNREADABLE
+
+
+@st.composite
+def matched_names(draw: st.DrawFn) -> tuple[str, list[str]]:
+    """A shell pattern, and names that it matches (or not)."""
+    pattern = draw(st.text("ab.*?[]!", max_size=7))
+    regex = re.compile(fnmatch.translate(pattern), re.DOTALL)
+    names = st.from_regex(regex, fullmatch=True) | st.text("ab.[]!*?", min_size=1, max_size=7)
+    valid = names.filter(lambda name: name and "/" not in name and "\0" not in name)
+    return pattern, draw(st.lists(valid, max_size=10))
+
+
+@given(matched_names())
+def test_name_fragments_are_in_every_name_matched(case: tuple[str, list[str]]) -> None:
+    """The fragment of a pattern filters the names joined by NUL before fnmatch: every name
+    matched holds it (PLAN.md 2.3.10)."""
+    pattern, names = case
+    fragment = name_fragment(pattern)
+    for name in names:
+        if fnmatch.fnmatchcase(name, pattern):
+            assert fragment is None or fragment in f"\0{name}\0", (pattern, name, fragment)
+
+
+def test_name_fragments() -> None:
+    assert name_fragment("*.git") == ".git\0"
+    assert name_fragment("__pycache__") == "\0__pycache__\0"
+    assert name_fragment("*.py[co]") == ".py"
+    assert name_fragment("IMG_*.JPG") == "\0IMG_"  # Both runs anchored: the first one.
+    assert name_fragment("a[]x]bcd*") == "bcd"  # The "]" right after "[" is in the set.
+    assert name_fragment("a[bc") == "bc\0"  # An unclosed "[" is a literal, left out.
+    assert name_fragment("*") is None and name_fragment("?[ab]") is None
 
 
 def test_excluded_entries_are_recorded_not_scanned(tree: TreeBuilder) -> None:

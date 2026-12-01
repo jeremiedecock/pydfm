@@ -62,6 +62,7 @@ from pydfm import __version__
 from pydfm.contents import MODES, Externals, read_contents
 from pydfm.core import Analysis, Location, analyze_tree, locate
 from pydfm.devices import DEFAULT_POLICY, Device, ReadPolicy, device_of
+from pydfm.rules import Rules
 from pydfm.scan import (
     HASH_NAME,
     NO_HOOKS,
@@ -406,6 +407,8 @@ class Catalog:
         inventory: Sequence[str] = (),
         policy: ReadPolicy = DEFAULT_POLICY,
         hooks: Hooks = NO_HOOKS,
+        ignore: Sequence[str] = (),
+        atomic: Sequence[str] = (),
     ) -> ScanResult:
         """Scan the trees at ``roots`` into the catalog (they are only read).
 
@@ -414,8 +417,10 @@ class Catalog:
         ``analysis`` otherwise. Only the files that are new, changed, or racy are read,
         unless ``rehash``. The entries matching the ``exclude`` patterns
         (:class:`~pydfm.scan.Excludes`) are not scanned. ``policy`` overrides what is found
-        of the devices. On an interruption (``KeyboardInterrupt``), the digests computed so
-        far stay in the catalog and the snapshots are left as they were.
+        of the devices. ``ignore`` and ``atomic``, the rules of the analyses to come
+        (:class:`~pydfm.rules.Rules`), are recorded with the scan. On an interruption
+        (``KeyboardInterrupt``), the digests computed so far stay in the catalog and the
+        snapshots are left as they were.
         """
         if self.readonly:
             raise CatalogError("the catalog is open read-only")
@@ -425,6 +430,8 @@ class Catalog:
         options = {
             "cross_mounts": cross_mounts,
             "exclude": list(exclude),
+            "ignore": list(ignore),
+            "atomic": list(atomic),
             "rehash": rehash,
             "mode": mode,
             "inventory": list(inventory),
@@ -517,18 +524,32 @@ class Catalog:
         every root of the catalog, as a tree whose files have their digests."""
         return self._load(paths)[0]
 
-    def analyze(self, paths: Sequence[str | os.PathLike[str]] | None = None) -> Analysis:
-        """The duplicates among ``paths`` (or the whole catalog), as of their scans."""
-        return analyze_tree(self.load(paths))
+    def analyze(
+        self,
+        paths: Sequence[str | os.PathLike[str]] | None = None,
+        *,
+        ignore: Sequence[str] = (),
+        atomic: Sequence[str] = (),
+    ) -> Analysis:
+        """The duplicates among ``paths`` (or the whole catalog), as of their scans, under the
+        rules ``ignore`` and ``atomic`` (:class:`~pydfm.rules.Rules`)."""
+        return analyze_tree(self.load(paths), Rules(tuple(ignore), tuple(atomic)))
 
-    def locate(self, paths: Sequence[str | os.PathLike[str]]) -> list[Location]:
-        """Every copy, in the whole catalog, of the contents of each path of ``paths``.
+    def locate(
+        self,
+        paths: Sequence[str | os.PathLike[str]],
+        *,
+        ignore: Sequence[str] = (),
+        atomic: Sequence[str] = (),
+    ) -> list[Location]:
+        """Every copy, in the whole catalog, of the contents of each path of ``paths`` (under
+        the rules ``ignore`` and ``atomic``).
 
         Raise :class:`CatalogError` for a path that the catalog does not know.
         """
         targets = self._find_all(paths)
         tree, indexes = self._load(None)
-        analysis = analyze_tree(tree)
+        analysis = analyze_tree(tree, Rules(tuple(ignore), tuple(atomic)))
         locations = []
         for path, (row, key) in zip(paths, targets):
             names = [os.fsdecode(name) for name in key.split(b"\0")] if key else []

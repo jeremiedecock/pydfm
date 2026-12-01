@@ -3,8 +3,7 @@
 Hypothesis generates random forests that are written to disk, analyzed, and checked against
 :mod:`oracle`. The properties that the current version violates are marked ``xfail``, with an
 explicit ``@example`` reproducing the defect so that they fail on every run (strict xfail); the
-examples of the defects fixed are kept as explicit examples. The properties of the ignored
-entries and of the atomic units (PLAN.md 2.3.10) are ``xfail`` until phase 4b implements them.
+examples of the defects fixed are kept as explicit examples.
 """
 
 import contextlib
@@ -454,10 +453,6 @@ def test_catalog_analysis_is_the_analysis_of_the_scan(scenario: Scenario) -> Non
 
 # IGNORED ENTRIES AND ATOMIC UNITS (PLAN.md 2.3.10) ##########################
 
-PHASE_4B = pytest.mark.xfail(
-    reason="ignored entries and atomic units (PLAN.md 2.3.10, phase 4b)", strict=True
-)
-
 RULE_NAMES = st.sampled_from(["a", "b", "c", "d", ".git"])
 """Names that the rules below match (``.git``: a built-in atomic unit)."""
 IGNORE_RULES = ("a", "b/", "/*/c/c")
@@ -720,7 +715,6 @@ IGNORED_INSIDE_UNIT = RulesScenario(  # The rules do not apply inside a unit.
 )
 
 
-@PHASE_4B
 @given(rules_scenarios(IGNORE_SETS, ATOMIC_SETS))
 @example(IGNORED_GENERATED)
 @example(IGNORED_DIRECTORIES)
@@ -740,7 +734,7 @@ def check_units(result: Result, forest: Forest, units: set[str]) -> None:
     """Nothing strictly inside a unit is reported by itself, the members inside a unit and the
     members that are units are flagged, and a directory holding a unit is redundant only if
     an identical unit (relation N) exists outside it, or if the unit is listed among its
-    contents found nowhere else (2.3.10)."""
+    contents found nowhere else (2.3.10), or an identical unit (one entry per content)."""
 
     def within(path: str) -> bool:
         return any(inside(path, unit) and path != unit for unit in units)
@@ -760,10 +754,11 @@ def check_units(result: Result, forest: Forest, units: set[str]) -> None:
         for unit in units:
             if inside(unit, directory):
                 layout = forest.nodes[unit].layout
-                assert unit in unique or any(
-                    forest.nodes[other].layout == layout and not inside(other, directory)
+                assert any(
+                    forest.nodes[other].layout == layout
+                    and (other in unique or not inside(other, directory))
                     for other in units
-                ), f"{directory}: {unit} has no identical unit outside"
+                ), f"{directory}: {unit} has no identical unit outside, nor listed"
 
 
 UNITS_INSIDE = RulesScenario(  # r0/.git/a == r1/.git/a: only inside units.
@@ -772,12 +767,15 @@ UNITS_INSIDE = RulesScenario(  # r0/.git/a == r1/.git/a: only inside units.
 UNITS_SCATTERED = RulesScenario(  # The contents of r0/a/.git exist, but no identical unit.
     ({"a": {".git": {"a": b"x", "b": b"y"}}}, {"a": b"x", "b": b"y"})
 )
+UNITS_TWICE = RulesScenario(  # r1 almost redundant: its two identical units are one content.
+    ({"a": {"a": b"x"}}, {"a": {".git": Fifo()}, "b": {".git": Fifo(), "a": b"x"}})
+)  # Found with 3,000 examples.
 
 
-@PHASE_4B
 @given(rules_scenarios(st.just(()), ATOMIC_SETS))
 @example(UNITS_INSIDE)
 @example(UNITS_SCATTERED)
+@example(UNITS_TWICE)
 def test_atomic_units_are_reported_whole(scenario: RulesScenario) -> None:
     with materialized_rules(scenario) as (base, roots):
         result = run_analysis(base, roots, atomic=scenario.atomic)

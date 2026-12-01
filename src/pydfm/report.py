@@ -267,7 +267,9 @@ def _redundant_lines(items: Sequence[Redundant]) -> list[str]:
             f"{quote(item.path)}: {format_size(item.size)} ({files}), {unique} found nowhere else:",
         ]
         for unique_item in item.unique[:UNIQUE_SHOWN]:
-            what = _KIND_NOTES.get(unique_item.kind, format_size(unique_item.size))
+            what = format_size(unique_item.size)
+            if not unique_item.unit:
+                what = _KIND_NOTES.get(unique_item.kind, what)
             lines.append(f"  only here: {quote(unique_item.path)} ({what})")
         if len(item.unique) > UNIQUE_SHOWN:
             lines.append(f"  + {len(item.unique) - UNIQUE_SHOWN} more found nowhere else")
@@ -389,6 +391,7 @@ _LOCATION_STATES = {
     "unverified": "some files never hashed (see the errors of pydfm report): only candidates with "
     "the same sizes and names",
     "not-compared": "symbolic links and special files are only compared within their directory",
+    "ignored": "ignored by the rules: never compared, never a copy",
 }
 
 

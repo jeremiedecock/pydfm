@@ -116,7 +116,8 @@ the configuration file (default: \fI$XDG_CONFIG_HOME/pydfm/config.toml\fR)
 .TP
 \fB\-\-exclude\fR \fIPATTERN\fR
 (scan) do not scan the entries whose name matches \fIPATTERN\fR, or whose absolute path
-matches it for a pattern holding a \fB/\fR (shell wildcards, \fB~\fR expanded); repeatable.
+matches it for a pattern holding a \fB/\fR (shell wildcards, \fB~\fR expanded); a trailing
+\fB/\fR restricts it to directories (\fBbuild/\fR); repeatable.
 Their directories are never reported as duplicates.
 .TP
 \fB\-\-cross\-mounts\fR

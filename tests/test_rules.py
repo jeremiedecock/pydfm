@@ -1,19 +1,27 @@
 """Ignored entries and atomic units (PLAN.md 2.3.10, phase 4b): the two motivating cases as
 regression tests, and the rules, through :class:`support.Result`.
 
-The tests that the current version fails are marked ``xfail`` (strict) until phase 4b
-implements what they check: remove the marker of each test that passes. The others guard
-what phase 4b must not change. The oracle properties are in ``test_oracle.py``.
+The test that the current version fails is marked ``xfail`` (strict) until step 4b.3
+implements what it checks (the scan skipping the reads of ignored files): remove its marker
+then. The oracle properties are in ``test_oracle.py``.
 """
 
+import fnmatch
 from collections.abc import Mapping
+from unittest import mock
 
 import pytest
 from conftest import TreeBuilder
+from hypothesis import given
+from hypothesis import strategies as st
 from support import Entry, HardLink, Unreadable, before_stat, record_content_reads, run_analysis
 
-PHASE_4B = pytest.mark.xfail(
-    reason="ignored entries and atomic units (PLAN.md 2.3.10, phase 4b)", strict=True
+from pydfm.catalog import Catalog
+from pydfm.rules import Masks, Rules
+from pydfm.scan import Kind, Tree
+
+PHASE_4B3 = pytest.mark.xfail(
+    reason="the scan skipping the reads of ignored files (PLAN.md 2.3.10, step 4b.3)", strict=True
 )
 
 
@@ -88,7 +96,6 @@ GENERATED: dict[str, Entry] = {
 """What Python, mypy and pytest add to :data:`PROJECT`."""
 
 
-@PHASE_4B
 def test_generated_files_are_ignored(tree: TreeBuilder) -> None:
     """The first motivating case of 2.3.10: two copies of a project, one of them also holding
     what Python, mypy and pytest generate, are one group with the rules, its member labelled
@@ -120,7 +127,6 @@ def test_generated_files_are_ignored(tree: TreeBuilder) -> None:
     assert result.where("c2/old_pkg")[0] == "ignored"  # Holding nothing else.
 
 
-@PHASE_4B
 def test_directory_patterns_match_directories_only(tree: TreeBuilder) -> None:
     base = tree(
         {
@@ -134,7 +140,6 @@ def test_directory_patterns_match_directories_only(tree: TreeBuilder) -> None:
     assert "c2" not in result.claimed_paths()
 
 
-@PHASE_4B
 def test_path_patterns_match_absolute_paths(tree: TreeBuilder) -> None:
     """A pattern with a ``/`` matches the absolute path, ``*`` matching ``/`` too."""
     docs: dict[str, Entry] = {"docs": {"index.rst": "Project\n=======\n"}}
@@ -153,7 +158,6 @@ def test_path_patterns_match_absolute_paths(tree: TreeBuilder) -> None:
     assert "c4" not in result.claimed_paths()
 
 
-@PHASE_4B
 def test_name_patterns_match_whole_names(tree: TreeBuilder) -> None:
     base = tree(
         {
@@ -167,7 +171,6 @@ def test_name_patterns_match_whole_names(tree: TreeBuilder) -> None:
     assert "c2" not in result.claimed_paths()
 
 
-@PHASE_4B
 def test_directory_holding_only_ignored_entries_is_ignored(tree: TreeBuilder) -> None:
     """Decision 2 of 2.3.10; a directory empty in the first place is not ignored."""
     old: dict[str, Entry] = {"Thumbs.db": b"\0" * 64, "sub": {"Thumbs.db": b"\1" * 64}}
@@ -185,7 +188,6 @@ def test_directory_holding_only_ignored_entries_is_ignored(tree: TreeBuilder) ->
     assert result.where("c1/old")[0] == result.where("c1/old/sub")[0] == "ignored"
 
 
-@PHASE_4B
 def test_ignored_entries_are_never_copies(tree: TreeBuilder) -> None:
     """A picture copied into docs/_build/ is no copy of its source: a rebuild or a cleaning can
     remove it any time."""
@@ -203,7 +205,6 @@ def test_ignored_entries_are_never_copies(tree: TreeBuilder) -> None:
     assert result.where("album/photo.jpg")[1] == frozenset()
 
 
-@PHASE_4B
 def test_ignored_entries_never_make_an_analysis_partial(
     tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -235,7 +236,7 @@ def test_ignored_entries_never_make_an_analysis_partial(
     assert not result.partial
 
 
-@PHASE_4B
+@PHASE_4B3
 def test_ignored_files_are_not_read(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
     """In the analysis mode, the scan does not read the files that its rules ignore (here, one
     of the size of two files compared)."""
@@ -251,7 +252,6 @@ def test_ignored_files_are_not_read(tree: TreeBuilder, monkeypatch: pytest.Monke
     assert reads and not [path for path in reads if "__pycache__" in path]
 
 
-@PHASE_4B
 def test_excluded_entries_that_are_ignored_do_not_make_an_analysis_partial(
     tree: TreeBuilder,
 ) -> None:
@@ -266,7 +266,6 @@ def test_excluded_entries_that_are_ignored_do_not_make_an_analysis_partial(
     assert not result.partial
 
 
-@PHASE_4B
 def test_exclude_directory_patterns_match_directories_only(tree: TreeBuilder) -> None:
     """A trailing ``/`` restricts an exclude pattern to directories, as for the rules (today,
     ``build/`` is read as the path ``$PWD/build``)."""
@@ -276,7 +275,6 @@ def test_exclude_directory_patterns_match_directories_only(tree: TreeBuilder) ->
     assert excluded == ["c1/build"]
 
 
-@PHASE_4B
 def test_hard_links_inside_ignored_entries_keep_the_data(tree: TreeBuilder) -> None:
     """Physical figures: a hard link inside an ignored entry is no copy and no hard link
     reported, but it keeps the data (deleting the other link frees nothing)."""
@@ -295,7 +293,6 @@ def test_hard_links_inside_ignored_entries_keep_the_data(tree: TreeBuilder) -> N
     assert "d" not in result.redundant  # Its contents exist elsewhere, but it frees nothing.
 
 
-@PHASE_4B
 def test_root_is_never_ignored(tree: TreeBuilder) -> None:
     """A root is never ignored: its own name is not matched, so what it holds is not ignored
     because of it."""
@@ -304,6 +301,58 @@ def test_root_is_never_ignored(tree: TreeBuilder) -> None:
     roots = ["a/__pycache__", "b/__pycache__"]
     result = run_analysis(base, roots, ignore=["__pycache__/"])
     assert result.dir_groups == [frozenset(roots)]
+
+
+def test_hard_links_of_ignored_files_are_compared(tree: TreeBuilder) -> None:
+    """A file first met in an ignored entry is compared through its other links: here never
+    hashed (a preview), as another file of its size, both unverified (the analysis of the
+    trees without the ignored entries)."""
+    base = tree(
+        {
+            "a": {"__pycache__": {"f": b"data"}},
+            "b": {"e": HardLink("a/__pycache__/f")},
+            "c": {"g": b"atad"},
+        }
+    ).resolve()
+    paths = [base / name for name in ("a", "b", "c")]
+    with Catalog(":memory:") as catalog:
+        catalog.scan(paths, mode="preview")
+        analysis = catalog.analyze(paths, ignore=["__pycache__/"])
+    assert analysis.stats.unverified_files == 2
+    not_hashed = [issue.path for issue in analysis.issues if issue.kind == "not-hashed"]
+    assert not_hashed == [str(base / "b"), str(base / "c")]
+
+
+@given(
+    st.dictionaries(st.text("ab.c_", min_size=1, max_size=4), st.booleans(), max_size=30),
+    st.lists(
+        st.sampled_from(["a", "*.b", "b/", "a*c", "[ab]?", "*", ".c", "_*_", "c?/"]),
+        min_size=1,
+        max_size=3,
+        unique=True,
+    ),
+)
+def test_names_are_matched_together_as_one_by_one(
+    entries: dict[str, bool], patterns: list[str]
+) -> None:
+    """The names of a tree are matched joined, by chunks (here of 3 names), as fnmatch matches
+    them one by one: the first rule matching each entry (a directory for a trailing "/")."""
+    tree = Tree()
+    root = tree.append(-1, "/r", Kind.DIRECTORY)
+    for name, is_dir in entries.items():
+        tree.append(root, name, Kind.DIRECTORY if is_dir else Kind.FILE)
+    tree.close(root)
+    with mock.patch("pydfm.rules._CHUNK", 3):
+        masks = Masks(tree, Rules(tuple(patterns)))
+    expected = {}
+    for index in range(1, len(tree)):
+        for number, pattern in enumerate(patterns):
+            body = pattern.rstrip("/")
+            is_dir = tree.kind[index] == Kind.DIRECTORY
+            if (is_dir or body == pattern) and fnmatch.fnmatchcase(tree.name[index], body):
+                expected[index] = number
+                break
+    assert dict(zip(masks.counted, masks.numbers)) == expected
 
 
 # ATOMIC UNITS #################################################################
@@ -351,7 +400,6 @@ def clone(index: bytes, reflog: str) -> dict[str, Entry]:
     }
 
 
-@PHASE_4B
 def test_clones_of_one_repository(tree: TreeBuilder) -> None:
     """The second motivating case of 2.3.10: two clones of one repository, whose .git differ:
     nothing inside a .git is reported by itself (not even ``logs/refs/heads`` and
@@ -374,7 +422,6 @@ def test_project_with_its_repository_can_be_a_duplicate(tree: TreeBuilder) -> No
     assert result.unit_members == frozenset()
 
 
-@PHASE_4B
 def test_ignore_rules_do_not_apply_inside_units(tree: TreeBuilder) -> None:
     """``logs/``, meant for the logs of an application, must not hide the reflogs of a
     ``.git/logs/``."""
@@ -398,7 +445,6 @@ def test_ignore_rules_do_not_apply_inside_units(tree: TreeBuilder) -> None:
     assert not result.claimed("c1", "c2")
 
 
-@PHASE_4B
 def test_directory_holding_a_unit_is_redundant_only_with_an_identical_unit(
     tree: TreeBuilder,
 ) -> None:
@@ -429,7 +475,6 @@ def test_directory_holding_a_unit_is_redundant_only_with_an_identical_unit(
     assert run_analysis(base, ["third"]).redundant.get("third/d") == frozenset()
 
 
-@PHASE_4B
 def test_units_in_groups_are_flagged(tree: TreeBuilder) -> None:
     """A group whose members are all inside units is not listed; in a group with members
     outside units, a member inside one is shown as a copy, flagged; a unit can be a member,
@@ -466,7 +511,6 @@ def test_units_in_groups_are_flagged(tree: TreeBuilder) -> None:
         assert not all(map(inside_a_unit, group)), sorted(group)
 
 
-@PHASE_4B
 def test_root_can_be_a_unit(tree: TreeBuilder) -> None:
     """A root whose name matches an atomic rule is a unit: nothing inside it is reported by
     itself."""
@@ -478,7 +522,6 @@ def test_root_can_be_a_unit(tree: TreeBuilder) -> None:
     assert result.groups == []
 
 
-@PHASE_4B
 def test_configured_atomic_rules(tree: TreeBuilder) -> None:
     """The atomic rules of the configuration add units to the built-in ones (here, photo
     libraries; a trailing ``/`` restricts a rule to directories)."""

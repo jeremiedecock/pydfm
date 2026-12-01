@@ -93,6 +93,20 @@ Phase 4 (similarity and containment):
 - Library API: ``pydfm.compare`` (``similar()``, ``compare()``), ``Analysis.redundant`` and
   ``Analysis.containment`` in ``pydfm.core``.
 
+Phase 4b (ignored entries and atomic units), in progress:
+
+- Version-control directories (``.git``, bare repositories ``NAME.git``, ``.hg``, ``.svn``,
+  ``.bzr``) are atomic units: one content each, compared whole (names included); nothing
+  inside them is reported by itself any more (the duplicates found only inside repositories
+  are counted, the copies inside one are flagged), they are never redundant directories, and
+  a directory holding one is redundant only if an identical one exists elsewhere.
+- ``scan --exclude`` patterns ending with ``/`` match directories only (``build/`` was read as
+  the path ``$PWD/build``).
+- Library API: ``pydfm.rules`` (``Rules``, ``Masks``); ``ignore`` and ``atomic`` patterns for
+  ``Catalog.analyze()``, ``Catalog.locate()`` and ``pydfm.core.analyze()``: the ignored
+  entries are analyzed as if they had been deleted (their count and bytes given apart), the
+  atomic patterns add units; the command line and the reports follow.
+
 0.1 (2010-02-16)
 ----------------
 

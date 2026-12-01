@@ -303,12 +303,10 @@ def run_analysis(  # pylint: disable=too-many-arguments,too-many-locals
     paths = [os.path.join(base, root) for root in roots]
     catalog = catalog_for(base)
     hooks = dataclasses.replace(HOOKS, clock=lambda: time.time_ns() + SETTLED_NS)
-    # Phase 4b.2 of PLAN.md: the rules are not in the API yet, hence untyped arguments.
-    rules: dict[str, Any] = (
-        {"ignore": list(ignore), "atomic": list(atomic)} if ignore or atomic else {}
+    catalog.scan(
+        paths, cross_mounts=cross_mounts, exclude=exclude, hooks=hooks, ignore=ignore, atomic=atomic
     )
-    catalog.scan(paths, cross_mounts=cross_mounts, exclude=exclude, hooks=hooks, **rules)
-    analysis = catalog.analyze(paths, **rules)
+    analysis = catalog.analyze(paths, ignore=ignore, atomic=atomic)
 
     def rel(path: str) -> str:
         return os.path.relpath(path, base)
@@ -320,17 +318,15 @@ def run_analysis(  # pylint: disable=too-many-arguments,too-many-locals
         names = "names-differ" if group.names_differ else "names-identical"
         return frozenset([names, *(["inside-duplicate"] if group.inside_duplicate else [])])
 
-    # Phase 4b.2: what the analysis says of the ignored entries and of the atomic units is not
-    # in the API yet: replace these getattr() by the attributes once they exist.
     def ignored(member: Member) -> tuple[int, int]:
-        return getattr(member, "ignored", 0), getattr(member, "ignored_bytes", 0)
+        return member.ignored, member.ignored_bytes
 
-    def flagged(flag: str) -> frozenset[str]:
+    def flagged(flag: Callable[[Member], bool]) -> frozenset[str]:
         return frozenset(
             rel(member.path)
             for group in analysis.groups
             for member in group.members
-            if getattr(member, flag, False)
+            if flag(member)
         )
 
     tree = analysis.tree
@@ -374,11 +370,10 @@ def run_analysis(  # pylint: disable=too-many-arguments,too-many-locals
             if ignored(member)[0]
         },
         ignored_totals={
-            total.pattern: (total.entries, total.bytes)
-            for total in getattr(analysis, "ignored_totals", ())
+            total.pattern: (total.entries, total.bytes) for total in analysis.ignored_totals
         },
-        inside_units=flagged("inside_unit"),
-        unit_members=flagged("unit"),
+        inside_units=flagged(lambda member: member.inside_unit),
+        unit_members=flagged(lambda member: member.unit),
         analysis=analysis,
     )
 

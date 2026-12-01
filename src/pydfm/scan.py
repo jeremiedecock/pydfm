@@ -22,8 +22,10 @@ are read, and how, is decided by :mod:`pydfm.contents`.
 Errors are recorded as :class:`Issue` objects and in the status of the entries, never fatal.
 An entry whose status is not :attr:`Status.OK` makes every directory holding it incomplete:
 the analysis never reports it as a duplicate of anything; so do the entries excluded by the
-user (:class:`Excludes`), which are recorded but never stat'ed nor entered. The scan never
-writes to the scanned trees: files and directories are opened with ``O_NOATIME`` when allowed.
+user (:class:`Excludes`, shell :class:`Patterns`), which are recorded but never stat'ed nor
+entered. An entry without status (excluded, or whose ``lstat`` failed) is a directory when
+its listing says so, of an unknown kind otherwise. The scan never writes to the scanned trees:
+files and directories are opened with ``O_NOATIME`` when allowed.
 """
 
 __all__ = [
@@ -37,6 +39,8 @@ __all__ = [
     "Issue",
     "Kind",
     "Mount",
+    "Pattern",
+    "Patterns",
     "Progress",
     "ReadCancelled",
     "Root",
@@ -44,6 +48,7 @@ __all__ = [
     "Status",
     "Tree",
     "files_to_hash",
+    "name_fragment",
     "normalize_pattern",
     "parse_mountinfo",
     "possible_aliases",
@@ -524,17 +529,139 @@ def possible_aliases(mounts: Sequence[Mount]) -> list[tuple[Mount, Mount]]:
     return pairs
 
 
-# EXCLUDES #####################################################################
+# PATTERNS AND EXCLUDES ########################################################
+
+
+@dataclass(frozen=True)
+class Pattern:
+    """A shell pattern of :class:`Patterns`, compiled."""
+
+    text: str
+    """As given."""
+    directories: bool
+    """Whether it matches directories only (a trailing ``/``)."""
+    path: bool
+    """Whether it matches the absolute path of an entry (it holds a ``/``), else its name."""
+    regex: re.Pattern[str]
+    """What the name, or the absolute path, must match in full."""
+    prefix: str = ""
+    """For a path pattern: the literal text before its first wildcard, with which every path
+    that it matches starts."""
+    fragment: str | None = None
+    """For a name pattern: a text that ``"\\0" + NAME + "\\0"`` holds for every name that it
+    matches (``None`` when it has no literal character): see :func:`name_fragment`."""
+
+
+class Patterns:
+    """Shell patterns matching the entries of a tree (excludes, and the rules of PLAN.md
+    2.3.10).
+
+    A pattern without ``/`` (a trailing one aside) is matched against the name of an entry, a
+    pattern with a ``/`` against its absolute path (made absolute and normalized, ``~``
+    expanded), with the shell wildcards of :mod:`fnmatch`: whole names or paths (``*.pyc``
+    does not match ``x.pyc.orig``), ``*`` also matching ``/`` in a path (``*/docs/_build``
+    matches that directory in every copy of a project). A trailing ``/`` restricts a pattern
+    to directories (``build/`` does not match a script named ``build``).
+    """
+
+    def __init__(self, patterns: Sequence[str] = ()) -> None:
+        self.patterns = tuple(patterns)
+        self.compiled = tuple(_compile(text) for text in self.patterns)
+        self._any_name = _union([pattern for pattern in self.compiled if not pattern.path])
+        self._any_path = _union([pattern for pattern in self.compiled if pattern.path])
+
+    def __bool__(self) -> bool:
+        return bool(self.patterns)
+
+    def __repr__(self) -> str:
+        return f"Patterns({self.patterns!r})"
+
+    @property
+    def has_paths(self) -> bool:
+        """Whether some patterns match paths (whose matching needs the paths of the entries)."""
+        return self._any_path is not None
+
+    def match(self, path: str, name: str, is_dir: bool = False) -> int | None:
+        """The number of the first pattern matching the entry ``name`` at the absolute ``path``
+        (a directory if ``is_dir``), ``None`` if none does."""
+        if not (
+            (self._any_name is not None and self._any_name.fullmatch(name))
+            or (self._any_path is not None and self._any_path.fullmatch(path))
+        ):
+            return None
+        for number, pattern in enumerate(self.compiled):
+            if (is_dir or not pattern.directories) and pattern.regex.fullmatch(
+                path if pattern.path else name
+            ):
+                return number
+        return None
+
+    def match_name(self, name: str, is_dir: bool = False) -> int | None:
+        """The number of the first name pattern (not a path pattern) matching the entry
+        ``name`` (a directory if ``is_dir``), ``None`` if none does."""
+        if self._any_name is None or not self._any_name.fullmatch(name):
+            return None
+        for number, pattern in enumerate(self.compiled):
+            if (
+                not pattern.path
+                and (is_dir or not pattern.directories)
+                and pattern.regex.fullmatch(name)
+            ):
+                return number
+        return None
+
+
+def _compile(text: str) -> Pattern:
+    body = text.rstrip("/")
+    directories = body != text
+    if "/" in body:
+        normalized = normalize_pattern(body)
+        prefix = re.split(r"[*?[]", normalized, maxsplit=1)[0]
+        return Pattern(text, directories, True, _regex(normalized), prefix=prefix)
+    return Pattern(text, directories, False, _regex(body), fragment=name_fragment(body))
+
+
+def name_fragment(pattern: str) -> str | None:
+    """A text that ``"\\0" + NAME + "\\0"`` holds for every ``NAME`` matching the shell pattern
+    ``pattern`` (``None`` if it has no literal character): its longest run of literal
+    characters, with a ``"\\0"`` on the side where the run starts or ends the pattern (``*.git``
+    gives ``".git\\0"``, ``__pycache__`` gives ``"\\0__pycache__\\0"``).
+
+    The names of a tree can then be searched together, joined by ``"\\0"``: a fast filter
+    before :meth:`Patterns.match`, whatever the number of distinct names.
+    """
+    if not pattern:
+        return "\0\0"  # Only the empty name, which no entry has.
+    runs: list[tuple[int, int]] = []
+    start = position = 0
+    while position < len(pattern):
+        char = pattern[position]
+        if char not in "*?[":
+            position += 1
+            continue
+        if start < position:
+            runs.append((start, position))
+        position += 1
+        if char == "[":  # A set of characters, up to its "]" ("[]...]" and "[!]...]" hold one).
+            close = position + (pattern[position : position + 1] == "!")
+            close = pattern.find("]", close + (pattern[close : close + 1] == "]"))
+            if close >= 0:  # Otherwise a literal "[" for fnmatch: left out all the same.
+                position = close + 1
+        start = position
+    if start < len(pattern):
+        runs.append((start, len(pattern)))
+    if not runs:
+        return None
+    length = len(pattern)
+    first, stop = max(runs, key=lambda run: run[1] - run[0] + (run[0] == 0) + (run[1] == length))
+    return "\0" * (first == 0) + pattern[first:stop] + "\0" * (stop == length)
 
 
 class Excludes:
     """The entries that the user does not want scanned.
 
-    A pattern without ``/`` is matched against the name of every entry, a pattern with a ``/``
-    against its absolute path (made absolute and normalized, ``~`` expanded), with the shell
-    wildcards of :mod:`fnmatch` (``*`` also matches ``/`` in a path). ``paths`` are excluded
-    exactly, for ``reason`` (the files of the catalog). The roots themselves are never
-    excluded.
+    The entries matching the ``patterns`` (:class:`Patterns`), and ``paths`` exactly, for
+    ``reason`` (the files of the catalog). The roots themselves are never excluded.
     """
 
     def __init__(
@@ -546,10 +673,7 @@ class Excludes:
         self.patterns = tuple(patterns)
         self.paths = frozenset(paths)
         self.reason = reason
-        self._names = [(p, _regex(p)) for p in self.patterns if "/" not in p]
-        self._paths = [(p, _regex(normalize_pattern(p))) for p in self.patterns if "/" in p]
-        self._any_name = _union(self._names)
-        self._any_path = _union(self._paths)
+        self._patterns = Patterns(self.patterns)
 
     def __bool__(self) -> bool:
         return bool(self.patterns or self.paths)
@@ -557,18 +681,13 @@ class Excludes:
     def __repr__(self) -> str:
         return f"Excludes({self.patterns!r}, {sorted(self.paths)!r})"
 
-    def match(self, path: str, name: str) -> str | None:
-        """Why the entry ``name`` at ``path`` is excluded, ``None`` if it is not."""
+    def match(self, path: str, name: str, is_dir: bool = False) -> str | None:
+        """Why the entry ``name`` at ``path`` (a directory if ``is_dir``) is excluded, ``None``
+        if it is not."""
         if path in self.paths:
             return self.reason
-        for text, union, patterns in (
-            (name, self._any_name, self._names),
-            (path, self._any_path, self._paths),
-        ):
-            if union is not None and union.fullmatch(text):
-                pattern = next(p for p, regex in patterns if regex.fullmatch(text))
-                return f"matches {pattern!r}"
-        return None
+        number = self._patterns.match(path, name, is_dir)
+        return None if number is None else f"matches {self.patterns[number]!r}"
 
 
 def normalize_pattern(pattern: str) -> str:
@@ -582,10 +701,10 @@ def _regex(pattern: str) -> re.Pattern[str]:
     return re.compile(fnmatch.translate(pattern), re.DOTALL)
 
 
-def _union(patterns: list[tuple[str, re.Pattern[str]]]) -> re.Pattern[str] | None:
+def _union(patterns: list[Pattern]) -> re.Pattern[str] | None:
     if not patterns:
         return None
-    return re.compile("|".join(f"(?:{regex.pattern})" for _, regex in patterns), re.DOTALL)
+    return re.compile("|".join(f"(?:{p.regex.pattern})" for p in patterns), re.DOTALL)
 
 
 NO_EXCLUDES = Excludes()
@@ -614,6 +733,15 @@ def _detail(error: OSError) -> str:
     return error.strerror or str(error)
 
 
+def _listed_as_directory(entry: "os.DirEntry[str]") -> bool:
+    """Whether the listing gives ``entry`` as a directory (its type in the directory, or an
+    ``lstat`` where the file system does not give it)."""
+    try:
+        return entry.is_dir(follow_symlinks=False)
+    except OSError:
+        return False
+
+
 def _kind_of(mode: int) -> Kind:
     if stat.S_ISDIR(mode):
         return Kind.DIRECTORY
@@ -634,6 +762,9 @@ class _Listed:
     target: bytes | None = None
     excluded: str | None = None
     """Why the entry is excluded (it is then not stat'ed)."""
+    directory: bool = False
+    """Whether the listing gives it as a directory: the kind of an entry without status
+    (excluded, or whose ``lstat`` failed), for the patterns restricted to directories."""
 
 
 @dataclass
@@ -704,7 +835,8 @@ class _Scanner:  # pylint: disable=too-many-instance-attributes,too-few-public-m
         tree = self.tree
         st = listed.st
         if st is None:
-            index = tree.append(parent, listed.name, Kind.UNKNOWN)
+            kind = Kind.DIRECTORY if listed.directory else Kind.UNKNOWN  # Not entered.
+            index = tree.append(parent, listed.name, kind)
             if listed.excluded is not None:
                 tree.set_status(index, Status.EXCLUDED, listed.excluded)
                 return index
@@ -754,7 +886,7 @@ class _Scanner:  # pylint: disable=too-many-instance-attributes,too-few-public-m
                 tree.set_status(index, Status.CHANGED, "replaced during the scan")
                 return
             with os.scandir(fd) as iterator:
-                entries = [self._stat(fd, path, entry.name) for entry in iterator]
+                entries = [self._stat(fd, path, entry) for entry in iterator]
         except OSError as error:
             tree.set_status(index, _status_of(error), _detail(error))
             return
@@ -766,15 +898,18 @@ class _Scanner:  # pylint: disable=too-many-instance-attributes,too-few-public-m
         if self.hooks.progress is not None:
             self.hooks.progress(Progress("scan", entries=len(tree)))
 
-    def _stat(self, fd: int, directory: str, name: str) -> _Listed:
-        if self.excludes and (reason := self.excludes.match(os.path.join(directory, name), name)):
-            return _Listed(name, None, excluded=reason)
+    def _stat(self, fd: int, directory: str, entry: "os.DirEntry[str]") -> _Listed:
+        name = entry.name
+        if self.excludes:
+            is_dir = _listed_as_directory(entry)
+            if reason := self.excludes.match(os.path.join(directory, name), name, is_dir):
+                return _Listed(name, None, excluded=reason, directory=is_dir)
         if self.hooks.before_stat is not None:
             self.hooks.before_stat(os.path.join(directory, name))
         try:
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except OSError as error:
-            return _Listed(name, None, error)
+            return _Listed(name, None, error, directory=_listed_as_directory(entry))
         if stat.S_ISLNK(st.st_mode):
             try:
                 return _Listed(name, st, target=os.readlink(os.fsencode(name), dir_fd=fd))
@@ -1005,12 +1140,12 @@ def read_partial(path: str, expected: FileState, block: int | None = None) -> by
     return _partial_digest(head + tail)
 
 
-def files_to_hash(tree: Tree) -> list[int]:
+def files_to_hash(tree: Tree, first: int = 0, stop: int | None = None) -> list[int]:
     """The entries whose content needs a class: the non-empty regular files that are OK,
-    one per inode (the first link)."""
+    one per inode (the first link); those of the range ``first`` to ``stop`` only, if given."""
     return [
         index
-        for index in range(len(tree))
+        for index in range(first, len(tree) if stop is None else stop)
         if tree.kind[index] == Kind.FILE
         and tree.status[index] == Status.OK
         and tree.first_link[index] == index

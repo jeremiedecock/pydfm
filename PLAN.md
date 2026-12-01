@@ -908,7 +908,8 @@ duplicates.
 
 Three proposals of the developer (2026-11-30), challenged and specified here, then adopted by
 the developer the same day with the answers proposed (the decisions at the end, and decision
-14 of section 4); nothing is implemented yet (phase 4b, and phase 6 for the actions). Two cases
+14 of section 4); the analysis is implemented (steps 4b.1 and 4b.2, statuses at the end), the
+interfaces are to come (step 4b.3), and the actions with phase 6. Two cases
 motivate them, both checked on scratch trees (2026-11-30):
 
 - **Generated files.** Two copies of one Python project, one of them also holding
@@ -1162,6 +1163,102 @@ section 4):
 - *Left to 4b.3:* the options, `[rules]`, the text and JSON reports (the count of the groups
   hidden inside units), an analysis with other rules than its scan, the catalog recording the
   rules of each scan; the 5 % cost criterion is to be measured with `test_scale.py` in 4b.2.
+
+**Status of step 4b.2 (done, 2026-12-01).** The analysis of the rules: the 17 regression
+tests of `test_rules.py` that 4b.1 marked `xfail` and the two oracle properties pass (each
+property also with 3,000 examples); `test_ignored_files_are_not_read` stays `xfail` until 4b.3
+(the scan skipping the reads). Exit criterion met for the cost: the recommended ignore rules
+cost 0 to 4 % of the analysis at 10⁷ entries (at most 5 %), and an analysis without ignore
+rules, the built-in units included, costs what it cost before.
+- *Code:*
+  - `scan.py`: `Patterns`, the matching of `Excludes` generalized (a name or an absolute path,
+    the first pattern matching, a trailing `/` for directories: also for `exclude`, where
+    `build/` was the path `$PWD/build`), and `name_fragment()`, a literal text that every
+    name matched holds (with NUL on the side of an anchored end); an entry without status
+    (excluded, or whose `lstat` failed) is a directory when its listing says so (`d_type`,
+    without `lstat`), of unknown kind otherwise; `files_to_hash()` over a range.
+  - `rules.py` (new): `Rules` (`ignore`, `atomic`, `BUILTIN_ATOMIC`), `IgnoredTotal`, `Masks`:
+    the ignored entries and the units of a `Tree` as ranges of the preorder (bytearrays
+    `ignored` and `inside`, the top-most ignored entries `tops`, the entries `counted` with
+    their rule and bytes, `units`; `ranges()` cuts the tree into plain, unit, inside-unit and
+    ignored ranges, which the loops walk around). The names are matched together: joined by
+    NUL by chunks of 65,536, searched in C (`str.find`) for the fragment of each name pattern,
+    the candidates then matched by `fnmatch` (a pattern without literal character matches every
+    name one by one); the paths are built only below the directories compatible with the
+    literal prefix of a path pattern. The directories holding only ignored entries, from the
+    bottom up (a heap of their parents).
+  - `core.py`: `analyze_tree(tree, rules)`; the ignored entries get a class of their own each
+    (numbered in bulk, after the others), the directories holding some are classified without
+    them; a unit is keyed `b"U"` + its layout class, its physical class apart too; the
+    containment counts the bytes freed of every entry but no content ignored or strictly
+    inside a unit, a unit being one content and a class first met inside a unit counted at
+    its first copy outside; members labelled (`Member.ignored`, `ignored_bytes`,
+    `inside_unit`, `unit`), groups and hard links only inside units counted
+    (`Analysis.groups_inside_units`) or dropped, empty items inside units not counted; units,
+    what they hold and ignored directories never redundant, witnesses inside a unit shown as
+    the unit (`Unique.unit`, `Redundant.ignored`, `ignored_bytes`); `where` on an ignored entry
+    says `ignored` (`Location.ignored`, `ignored_bytes` otherwise); the issues of ignored
+    entries dropped; the files compared computed once (`_compared_files`, two `files_to_hash`
+    before), with the first link not ignored of the files whose first link is
+    (`Classes.remap`); `Analysis.masks`, `rules`, `ignored_totals`.
+  - `compare.py`: `similar()` without pairs strictly inside units (their holders left out of
+    the inverted index), `compare()` walking without the ignored entries, `Side.ignored` and
+    `ignored_bytes`. `catalog.py`: `ignore=` and `atomic=` for `analyze()` and `locate()`, and
+    for `scan()`, which records them in the options of the scan (it reads as before until
+    4b.3). `report.py`: only the state `ignored` of `where`, and a unit found nowhere else
+    shown with its size (not as an empty directory); the `--exclude` help and the man page
+    give the trailing `/`.
+- *Tests:* 286 tests, 1 of them `xfail`, about 60 s. `support.py` reads the new attributes
+  directly. New: the fragment of a pattern is in every name matched (Hypothesis, names drawn
+  from the regular expression of the pattern), the names matched together as `fnmatch`
+  matches them one by one (Hypothesis, chunks of 3 names), the trailing `/` of excludes, the
+  kinds from the listing, a file first met in an ignored entry compared through its other
+  link (never hashed: unverified with a file of its size), `test_rules_at_scale`. The runs
+  with 3,000 examples found the check of the units of redundant directories too strict: two
+  identical units inside an almost redundant directory are one content, listed once (one
+  entry per content, as `check_redundant` requires); the check accepts an identical unit
+  listed (example `UNITS_TWICE`).
+- *Measured* (one thread, the synthetic trees of `test_scale.py`, two runs each): at
+  10.3·10⁶ entries, the analysis takes 53.3 s with this step as before it (53.3 s: matching
+  the built-in atomic rules, about 0.4 s, is offset by computing the files compared once); on
+  the tree holding 6,667 `__pycache__` directories and 667 `.git` units of
+  `test_rules_at_scale` (10.4·10⁶ entries), 52.9 s without ignore rules and 54.5 s with the
+  recommended ones (+2.0 % and +3.8 %; 53.6 s both in the run of the test itself, -0.0 %), of
+  which 0.71 s for the masks (the names joined, 0.2 s, and searched for 9 fragments, 0.45 s)
+  and 0.3 s for the other links of the ignored files; +2.5 % at 10⁶ entries. Before limiting
+  the counts of ignored entries to the directory members (two bisections per member), +4.5 %
+  at 10⁶.
+- *Choices made within the plan (to confirm):*
+  - a unit is compared by its layout (relation N) for the groups too ("two units are a group
+    only if identical": names are data inside a `.git`), and never equals an entry that is
+    not a unit: a copy of a repository under another name (`proj.git.bak`) is no group with
+    it, but its files are copies of those of the unit (it is fully redundant, the unit its
+    witness);
+  - the issues of the ignored entries are dropped from the analysis (neither listed nor
+    making it partial);
+  - the statistics of the entries scanned stay physical (directories, files, bytes, files
+    read), the empty items, unique and unverified files count the compared entries only; the
+    empty items inside units are not counted;
+  - a directory without compared bytes is never redundant (it would free only ignored
+    bytes);
+  - an excluded or unreadable directory is recorded as a directory (counted as one in the
+    statistics), from its listing.
+- *Left to 4b.3* (besides its list above): showing in the text and JSON reports what the
+  analysis now gives (the rules in effect, `Member.ignored` and `ignored_bytes` as "identical
+  except N ignored entries", the flags `inside_unit` and `unit`,
+  `Analysis.groups_inside_units`, `ignored_totals` with the top directories holding ignored
+  entries, still to compute from `Masks.counted`, the ignored bytes of the redundant
+  directories, of the sides of `similar` and `diff`, and of `where`); the built-in units are
+  already in effect, the text report only lacks their flags. The scan skipping the reads must
+  still read a file whose first link is ignored when another link is not (as
+  `_compared_files` does).
+- *Residual limits found:* a path pattern starting with a wildcard (`/*/...`) builds the path
+  of every entry (about 1 µs each); a pattern without literal character (`*`, `?`, `[ab]`) is
+  matched against every name one by one; when some ignored file is a first link, a pass over
+  the tree looks for its other links (about 0.03 µs per entry). Found on the way: an analysis
+  kept alive makes the next one about 18 % slower at 10⁷ entries (the garbage collector walks
+  its objects); the TUI (phase 5a), which may analyze again with other rules, should drop the
+  previous analysis first, or `gc.freeze()` it.
 
 ### 2.4 Performance: I/O Strategy, Parallelism and Memory (P1)
 
@@ -1597,7 +1694,7 @@ priorities (integrity, then scale, then comfort).
 | **2. Catalog and incremental scans** (done) | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
-| **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; `CACHEDIR.TAG` as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
+| **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; steps 4b.1 and 4b.2 done) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; `CACHEDIR.TAG` as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
 | **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
@@ -2508,9 +2605,10 @@ status of phase 4), to be confirmed by the developer.
    the real disks). Phase 5a (the TUI) specified on 2026-11-29 (step 5a.0, in 2.10 after the
    status of phase 4). Phase 4b (ignored entries and atomic units, 2.3.10) specified and
    decided on 2026-11-30, before phase 5a (decision 14); its step 4b.1 (the tests) done the
-   same day (status at the end of 2.3.10). Next: step 4b.2 (the analysis), one session per
-   step, then step 5a.1 (the browsing layer, without Textual) and one session
-   per step, from 5a.2 on once both devcontainer images are rebuilt with `python3-textual`.
+   same day, its step 4b.2 (the analysis) on 2026-12-01 (statuses at the end of 2.3.10).
+   Next: step 4b.3 (the interfaces), one session per step, then step 5a.1 (the browsing
+   layer, without Textual) and one session per step, from 5a.2 on once both devcontainer
+   images are rebuilt with `python3-textual`.
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 

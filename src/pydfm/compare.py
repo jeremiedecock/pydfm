@@ -66,13 +66,18 @@ class Side:
 
     path: str
     size: int
-    """Bytes of its regular files (those whose contents are not known included)."""
+    """Bytes of its regular files (those whose contents are not known included, the ignored
+    ones aside: :attr:`ignored_bytes`)."""
     files: int
     complete: bool
     """Whether all its entries are known (see the issues otherwise): what is said of it only
     holds for its known part."""
     mounted: bool = True
     """Whether its root is at its path now (see :attr:`pydfm.scan.Root.mounted`)."""
+    ignored: int = 0
+    """The ignored entries that it holds, never compared (see
+    :attr:`pydfm.core.Member.ignored`)."""
+    ignored_bytes: int = 0
 
 
 def _ratio(part: int, whole: int) -> float:
@@ -147,12 +152,15 @@ class _Measure:  # pylint: disable=too-few-public-methods
     def side(self, entry: int) -> Side:
         """The description of a directory."""
         tree = self.analysis.tree
+        ignored, ignored_bytes = self.analysis.masks.ignored_in(entry, tree.end[entry])
         return Side(
             path=tree.path(entry),
             size=self.size[entry],
             files=self.files[entry],
             complete=not self.analysis.classes.incomplete[entry],
             mounted=_mounted(self.analysis, entry),
+            ignored=ignored,
+            ignored_bytes=ignored_bytes,
         )
 
 
@@ -302,10 +310,14 @@ class _SimilarFinder:
         keys.sort()
         pairs: dict[tuple[int, int], int] = {}
         rejected: set[tuple[int, int]] = set()
+        inside = self.analysis.masks.inside  # No pair strictly inside a unit.
         for negative_size, class_id in keys:
             first = start[class_id]
-            holders = Counter(parent[entry] for entry in order[first : first + count[class_id]])
-            holders.pop(-1, None)
+            holders = Counter(
+                holder
+                for entry in order[first : first + count[class_id]]
+                if (holder := parent[entry]) >= 0 and not inside[holder]
+            )
             if not 2 <= len(holders) <= MAX_SHARING:
                 continue
             for pair in itertools.combinations(sorted(holders), 2):
@@ -490,6 +502,11 @@ class _Differ:  # pylint: disable=too-many-instance-attributes,too-few-public-me
     def _walkable(self, entry: int) -> bool:
         return self.tree.kind[entry] == Kind.DIRECTORY and self.tree.status[entry] == Status.OK
 
+    def _children(self, entry: int) -> list[int]:
+        """The entries of a directory, as if its ignored entries had been deleted."""
+        ignored = self.analysis.masks.ignored
+        return [child for child in self.tree.children(entry) if not ignored[child]]
+
     def _identical(self, entry_a: int, entry_b: int) -> bool:
         """Whether two entries have the same contents and names (relation N)."""
         classes = self.classes
@@ -510,8 +527,8 @@ class _Differ:  # pylint: disable=too-many-instance-attributes,too-few-public-me
         paired: list[tuple[int, int, str]],
     ) -> None:
         tree = self.tree
-        names_a = {tree.name[child]: child for child in tree.children(entry_a)}
-        names_b = {tree.name[child]: child for child in tree.children(entry_b)}
+        names_a = {tree.name[child]: child for child in self._children(entry_a)}
+        names_b = {tree.name[child]: child for child in self._children(entry_b)}
         for name in sorted(names_a.keys() | names_b.keys(), key=os.fsencode):
             child_a, child_b = names_a.get(name), names_b.get(name)
             child_path = os.path.join(path, name)
@@ -567,7 +584,9 @@ class _Differ:  # pylint: disable=too-many-instance-attributes,too-few-public-me
             found = []
             change = "only-a" if side == 0 else "only-b"
             only = True
-            children = sorted(tree.children(entry), key=lambda child: os.fsencode(tree.name[child]))
+            children = sorted(
+                self._children(entry), key=lambda child: os.fsencode(tree.name[child])
+            )
             for child in children:
                 child_path = os.path.join(path, tree.name[child])
                 child_found = self._resolve(side, child, child_path)

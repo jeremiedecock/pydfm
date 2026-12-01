@@ -4,12 +4,14 @@ Each test runs under a time limit far above what a linear algorithm needs at its
 hundredths of a second here) and far below what a quadratic one needs.
 
 ``test_analysis_at_scale`` analyzes a synthetic tree of ``PYDFM_SCALE_FILES`` files (10⁵ by
-default): ``PYDFM_SCALE_FILES=10000000 just test tests/test_scale.py -k at_scale -s`` is the
-10⁷-file test of PLAN.md (phases 3 and 4), about 2 minutes and 5 GiB of RAM here; it
-prints its times and memory.
+default): ``PYDFM_SCALE_FILES=10000000 just test tests/test_scale.py -k analysis_at_scale -s``
+is the 10⁷-file test of PLAN.md (phases 3 and 4), about 2 minutes and 5 GiB of RAM here; it
+prints its times and memory. ``test_rules_at_scale`` measures what the rules of PLAN.md
+2.3.10 cost on such a tree holding caches and repositories (phase 4b).
 """
 
 import contextlib
+import gc
 import os
 import random
 import resource
@@ -27,6 +29,7 @@ from pydfm.compare import similar
 from pydfm.contents import read_contents
 from pydfm.core import analyze_tree
 from pydfm.report import format_text, to_json
+from pydfm.rules import Masks, Rules
 from pydfm.scan import Kind, Tree
 
 pytestmark = pytest.mark.scale
@@ -109,12 +112,18 @@ def _rss() -> int:
     return 0
 
 
-def realistic_tree(files: int, per_directory: int = 30) -> Tree:
+def realistic_tree(  # pylint: disable=too-many-locals
+    files: int, per_directory: int = 30, generated: bool = False
+) -> Tree:
     """``files`` files with names of real lengths in directories of ``per_directory``: about
     10 % copies (some of whole directories, some of directories with a tenth of their files
     changed: similar directories); the files of a content met once have a unique size (never
     read) or share their size with others (told apart by their partial digests, some of them
-    hashed in full), the copies are hashed."""
+    hashed in full), the copies are hashed.
+
+    With ``generated``, one directory in 50 also holds a ``__pycache__`` of 3 files (of
+    unique sizes), and one in 500 a ``.git`` (a ``HEAD`` the same in all, a pack of its own):
+    about 0.3 % more entries."""
     rnd = random.Random(1)
     contents: list[int] = []
     for number in range(files - files % per_directory):
@@ -133,6 +142,8 @@ def realistic_tree(files: int, per_directory: int = 30) -> Tree:
     for number, content in enumerate(contents):
         if number % per_directory == 0:
             if directory >= 0:
+                if generated:
+                    _generated(tree, directory, number // per_directory - 1)
                 tree.close(directory)
             name = f"2019-07-14 holidays {number // per_directory:07}"
             directory = tree.append(root, name, Kind.DIRECTORY)
@@ -148,6 +159,66 @@ def realistic_tree(files: int, per_directory: int = 30) -> Tree:
     tree.close(directory)
     tree.close(root)
     return tree
+
+
+def _generated(tree: Tree, directory: int, number: int) -> None:
+    """Add the generated files of :func:`realistic_tree` to the directory ``directory``."""
+
+    def add(parent: int, name: str, size: int, digest: bytes | None = None) -> None:
+        index = tree.append(parent, name, Kind.FILE)
+        tree.ino[index], tree.size[index] = index, size
+        if digest is not None:  # Known: never read.
+            tree.partial[index], tree.digest[index] = digest[:16], digest
+
+    if number % 50 == 7:  # Not among the copies (24, 25, 48 and 49).
+        cache = tree.append(directory, "__pycache__", Kind.DIRECTORY)
+        for module in range(3):
+            add(cache, f"module{module}.cpython-313.pyc", 5_000_000 + 3 * number + module)
+        tree.close(cache)
+    if number % 500 == 13:
+        git = tree.append(directory, ".git", Kind.DIRECTORY)
+        add(git, "HEAD", 21, b"HEAD".ljust(32, b"\0"))
+        pack = tree.append(tree.append(git, "objects", Kind.DIRECTORY), "pack", Kind.DIRECTORY)
+        add(pack, "pack-4f1c.pack", 20_000_000 + number)
+        tree.close(pack)
+        tree.close(pack - 1)
+        tree.close(git)
+
+
+RECOMMENDED = ["__pycache__/", "*.py[co]", ".mypy_cache/", ".pytest_cache/", ".ruff_cache/"]
+"""The Python caches of the recommended list (PLAN.md 2.3.10)."""
+
+
+def test_rules_at_scale() -> None:
+    """What the rules cost (PLAN.md 2.3.10: at most 5 % of the analysis at 10⁷ entries): the
+    analysis of a tree holding caches and repositories, with and without ignore rules (the
+    atomic units are built in), and the masks alone. Each analysis is timed alone in memory
+    (the garbage collector slows down with the objects of another one)."""
+    files = int(os.environ.get("PYDFM_SCALE_FILES", N))
+    tree = realistic_tree(files, generated=True)
+    read_contents(tree, mounts=[])
+    rules = Rules(tuple(RECOMMENDED))
+    with time_limit(40 * len(tree) / 1e6 + 5):
+        start = time.perf_counter()
+        masks = Masks(tree, rules)
+        masked = time.perf_counter()
+        hidden = analyze_tree(tree).groups_inside_units
+        without = time.perf_counter() - masked
+        gc.collect()
+        start_ruled = time.perf_counter()
+        ruled = analyze_tree(tree, rules)
+        with_rules = time.perf_counter() - start_ruled
+    print(
+        f"\n{len(tree):,} entries: masks {masked - start:.2f} s, analysis without ignore rules "
+        f"{without:.1f} s, with them {with_rules:.1f} s ({(with_rules / without - 1) * 100:+.1f} %)"
+    )
+    directories = files // 30
+    assert len(masks.units) == len(range(13, directories, 500))
+    totals = {total.pattern: total.entries for total in ruled.ignored_totals}
+    assert totals["__pycache__/"] == len(range(7, directories, 50)) and not totals["*.py[co]"]
+    assert hidden == ruled.groups_inside_units == 1  # The HEAD files.
+    assert ruled.stats.unverified_files == 0 and not ruled.partial
+    assert with_rules < 1.2 * without + 1  # Loose: noise at small sizes.
 
 
 def test_analysis_at_scale() -> None:  # pylint: disable=too-many-locals
