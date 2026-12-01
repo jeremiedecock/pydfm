@@ -128,6 +128,28 @@ Phase 4b (ignored entries and atomic units):
   ``read_contents()``; ``scan(cache_tags=True)``, ``Tree.tagged`` and ``read_cache_tag()`` in
   ``pydfm.scan``.
 
+Phase 5a, step 5a.1 (the browsing layer of the TUI, without Textual):
+
+- ``pydfm.browse.Browser``: the queries of the views of the coming TUI (and web UI) over an
+  analysis, as plain data, paged: the figures of any entry (size, files, bytes not known, bytes
+  found nowhere else and freed by its deletion, ignored bytes, share of duplicated bytes,
+  copies, group, atomic units), the children of a directory sorted by any figure, the groups
+  of each section of the report filtered by size, names and directory, the redundant
+  directories, every copy of an entry, the issues, the similar directories and the
+  differences between two directories; under 0.1 s per query on the 10⁷-file synthetic tree.
+- Progress hooks with cancellation (a callback raising an exception) for the loading of a
+  catalog, the analysis, the browser, ``similar()`` and ``compare()``: phases ``load``,
+  ``analyze``, ``browse``, ``similar`` and ``compare``, by passes (``Progress.step`` and the
+  new ``Progress.total``).
+- ``pydfm where`` (``locate()``) finds the copies of an entry from the index of the classes
+  instead of scanning every entry.
+- Library API: the index of their entries in the tree analyzed (``entry``, ``entries``) in the
+  groups' members, hard links, redundant directories, their witnesses and contents found
+  nowhere else, copies, sides and entries of a comparison, and the directories holding ignored
+  entries (the JSON formats do not change); ``Containment`` figures for every entry;
+  ``pydfm.core.state_of()``, ``copy_of()`` and ``holds_same_data()``; ``Catalog.load()`` and
+  ``analyze()``, ``analyze_tree()``, ``similar()`` and ``compare()`` take ``hooks``.
+
 0.1 (2010-02-16)
 ----------------
 

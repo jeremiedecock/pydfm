@@ -11,6 +11,7 @@ prints its times and memory. ``test_rules_at_scale`` measures what the rules of 
 """
 
 import contextlib
+import functools
 import gc
 import os
 import random
@@ -18,13 +19,14 @@ import resource
 import signal
 import time
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import FrameType
 
 import pytest
 from conftest import TreeBuilder
 from support import run_analysis
 
+from pydfm.browse import ORDERS, PAGE, SECTIONS, Browser
 from pydfm.compare import similar
 from pydfm.contents import read_contents
 from pydfm.core import analyze_tree
@@ -219,6 +221,64 @@ def test_rules_at_scale() -> None:
     assert hidden == ruled.groups_inside_units == 1  # The HEAD files.
     assert ruled.stats.unverified_files == 0 and not ruled.partial
     assert with_rules < 1.2 * without + 1  # Loose: noise at small sizes.
+
+
+def test_browser_at_scale() -> None:  # pylint: disable=too-many-locals
+    """The browsing layer of the TUI over the analysis of ``PYDFM_SCALE_FILES`` files (PLAN.md
+    2.10, phase 5a): the time and memory of ``Browser()``, then of each query of a view
+    (at 10⁷ files, each under 90 ms for the exit criterion of 5a)."""
+    files = int(os.environ.get("PYDFM_SCALE_FILES", N))
+    tree = realistic_tree(files)
+    read_contents(tree, mounts=[])
+    analysis = analyze_tree(tree)
+    gc.collect()
+    before = _rss()
+    with time_limit(10 * len(tree) / 1e6 + 5):
+        start = time.perf_counter()
+        browser = Browser(analysis)
+        built = time.perf_counter() - start
+    added = (_rss() - before) / len(tree)
+    root = browser.roots()[0].entry
+    deep = root + 2  # The first file of the first directory.
+    under = browser.children(root, order="name").page.rows[24].entry  # A near copy.
+    last = (len(list(tree.children(root))) - 1) // PAGE * PAGE
+    queries: dict[str, Callable[[], object]] = {}
+    for order in ORDERS:
+        for offset, page in ((0, "first"), (PAGE, "2"), (last, "last")):
+            queries[f"children {order} {page}"] = functools.partial(
+                browser.children, root, order=order, offset=offset
+            )
+    for section in SECTIONS:
+        queries[f"groups {section}"] = functools.partial(browser.groups, section)
+        queries[f"groups {section} page 2"] = functools.partial(
+            browser.groups, section, offset=PAGE
+        )
+        queries[f"groups {section} filtered"] = functools.partial(
+            browser.groups, section, min_size=100_000, names="identical"
+        )
+        queries[f"groups {section} under"] = functools.partial(browser.groups, section, under=root)
+        queries[f"groups {section} under a directory"] = functools.partial(
+            browser.groups, section, under=under
+        )
+    queries["where file"] = functools.partial(browser.where, deep)
+    queries["where root"] = functools.partial(browser.where, root)
+    queries["redundant"] = browser.redundant
+    queries["redundant under"] = functools.partial(browser.redundant, under=root)
+    queries["group_of"] = functools.partial(browser.group_of, deep)
+    queries["entry_of"] = functools.partial(browser.entry_of, browser.path(deep))
+    timings = {}
+    for name, query in queries.items():
+        start = time.perf_counter()
+        query()
+        timings[name] = time.perf_counter() - start
+    slowest = sorted(timings.items(), key=lambda item: -item[1])
+    print(
+        f"\n{len(tree):,} entries: Browser() {built:.2f} s, +{added:.1f} B/entry; slowest "
+        "queries: " + ", ".join(f"{name} {seconds * 1e3:.1f} ms" for name, seconds in slowest[:8])
+    )
+    assert added < 100, "bytes of RAM per entry"  # About 13: 8 (sizes) + 4 (groups) + 1.
+    if files <= N:  # Margins: about 10 times what they take here.
+        assert built < 2 and slowest[0][1] < 0.1, slowest[:3]
 
 
 def test_analysis_at_scale() -> None:  # pylint: disable=too-many-locals

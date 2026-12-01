@@ -526,11 +526,12 @@ def rules_scenarios(
     ignore: st.SearchStrategy[tuple[str, ...]],
     atomic: st.SearchStrategy[tuple[str, ...]],
     cache_tags: st.SearchStrategy[bool] = st.just(False),
+    roots_drawn: st.SearchStrategy[Mapping[str, Entry]] = RULE_ROOTS,
 ) -> RulesScenario:
-    """Scenarios of 1 to 4 roots (the last one possibly a copy of the first one), with up to two
-    hard links anywhere, under the rules drawn from ``ignore``, ``atomic`` and
-    ``cache_tags``."""
-    roots = tuple(draw(st.lists(RULE_ROOTS, min_size=1, max_size=3)))
+    """Scenarios of 1 to 4 roots drawn from ``roots_drawn`` (the last one possibly a copy of the
+    first one), with up to two hard links anywhere, under the rules drawn from ``ignore``,
+    ``atomic`` and ``cache_tags``."""
+    roots = tuple(draw(st.lists(roots_drawn, min_size=1, max_size=3)))
     if draw(st.booleans()):
         roots += (roots[0],)  # More duplicated directories, and identical units.
     folders: list[str] = []

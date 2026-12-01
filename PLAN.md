@@ -1873,7 +1873,7 @@ priorities (integrity, then scale, then comfort).
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
 | **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; done on 2026-12-01, its optional step 4b.4 included) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; the cache directories of `CACHEDIR.TAG` (`ignore_cache_tags`) as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
-| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
+| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; step 5a.1 (the browsing layer) done on 2026-12-01. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
 | **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
@@ -2251,7 +2251,8 @@ the containment property of the oracle holds (no `xfail` left).
   - The containment, the class index and the measures are Python loops (about 0.5 µs per
     entry); `where` does not report the contents of a directory found nowhere else yet.
 
-**Phase 5a: the TUI (specified on 2026-11-29, step 5a.0; steps 5a.1 to 5a.6 to do).** What it
+**Phase 5a: the TUI (specified on 2026-11-29, step 5a.0; step 5a.1 done on 2026-12-01, its
+status after the steps; steps 5a.2 to 5a.6 to do).** What it
 shows is in 2.7; how it is built is specified below, in steps that each fit one session and end
 with all checks passing (`just lint`, `just mypy`, `just test`, `just deb`), this plan updated.
 
@@ -2595,6 +2596,113 @@ does not keep `st_nlink`: a hard link outside the trees analyzed (another root n
 or a path excluded) is not seen, and the bytes are not freed. To fix with the exact per-inode
 accounting of the planner (phase 6).
 
+**Status of step 5a.1 (done, 2026-12-01).** The browsing layer and the library changes, as
+specified above, with what phase 4b adds; no Textual import. 337 tests (23 new), about 85 s.
+- *Code:*
+  - `browse.py` (new): `Browser(analysis, hooks=)` and its queries as specified, with `Item`,
+    `Total`, `Listing`, `Page`, `Section`, `Where`, `PAGE`, `ORDERS`, `SECTIONS`, `NAMES`,
+    `CHANGES`. Built in O(N) (phase `browse`): the prefix sums of the sizes of the entries (the
+    size of any subtree in O(1)), the kinds as bytes (the files of a subtree counted in C), the
+    files not OK and the prefix sums of their sizes (`unknown`), the group of every content
+    class (`array("i")` over the classes), per section its groups, their sizes and names, and
+    its members sorted by entry with their groups (`under`), the redundant directory of each
+    entry concerned. `children()`: the first and the last `WINDOW` (2,000) rows of an order
+    selected with a heap (`nlargest`, `nsmallest` from the end: stable), the pages between them
+    from a sort kept for the last 8 directories; `groups()` filters in one pass over the
+    groups of the section (or over those with a member below `under`: a set of the groups of
+    the members in the range, or every group of the section when the range holds them all);
+    `where()` counts the files never hashed of the sizes of the entry from a counter of their
+    sizes and the sorted links through which they are compared (the subtree of the entry, not
+    every file never hashed); `similar()` and `compare()` kept for the last 4 keys; the
+    caches are per query, safe for a worker and the UI thread.
+  - `core.py`: the `entry` fields (keyword-only, `compare=False`) of `Member`, `Redundant`,
+    `Witness`, `Unique` and `Copy`, `HardLinks.entries`; `locate()` from
+    `ClassIndex.entries()`, its state, same data and copies shared with the browser
+    (`state_of()`, `holds_same_data()`, `copy_of()`); `Containment` gives the figures of every
+    entry: for a file, a symbolic link or a special file, `lost` 1 and `lost_bytes` its bytes
+    when it is a content of its own, `freed` its size when it is a file OK without another link
+    analyzed (the figures of the directories unchanged); the progress of `analyze_tree(hooks=)`
+    (phase `analyze`: every loop over the entries, the classes or the groups is a pass, 25 of
+    them without ignore rules).
+  - `scan.py`: `Progress.total`; `Steps` (passes reported at their start and every
+    `PROGRESS_STEP` items or so, the loops iterating `steps.range()` or `steps.each()`: without
+    hook, the plain iterables, nothing counted) and `NO_STEPS`; `files_to_hash(steps=)`.
+    `rules.py`: `Masks(steps=)` (the names searched, the candidates, the paths);
+    `IgnoredDirectory.entry`. `compare.py`: `Side.entry`, `DiffEntry.entry`, `similar(hooks=)`,
+    `compare(hooks=)`. `catalog.py`: `load(hooks=)` and `analyze(hooks=)` (phase `load`: the
+    nodes loaded, total unknown, then the digests counted).
+- *Tests:* `test_browse.py`: hand-made trees for every figure and flag (copies, hard links
+  inside and outside a directory, a symbolic link, empty items, an unreadable file and
+  directory, a preview, ignored entries and units, a root not mounted), the pages of a
+  directory of 450 children in every order and window, errors, paths and parents, the similar
+  pairs and comparisons kept, the entries of the objects of an analysis; two properties
+  (Hypothesis): on any trees with hard links (and an overlapping root), the figures equal the
+  oracle's (`Forest.entry_containment()`, new: per entry, hard links as copies), the sums of
+  the children, the pages in every order (with `WINDOW` 2,000 and 3) and their rests, the
+  sections and every filter against brute force, the redundant directories below each
+  directory, `where` against `locate` and `locate` against the brute-force copies, `group_of`;
+  in previews under rules (files never hashed, some first met in an ignored entry), `where`
+  counts the files never hashed as `locate` does, and the figures add up. The progress of
+  every phase (passes from 1, each starting at 0, at most `2 * PROGRESS_STEP` between reports,
+  within their totals; the results unchanged), and its cancellation in each phase (the
+  catalog, open read-only, byte for byte as it was). `test_scale.py`:
+  `test_browser_at_scale`. Three deliberate mutations (ties of the first pages, `freed` of a
+  linked file, the count of the files never hashed) are each caught.
+- *Measured* (10.3·10⁶ entries, one thread, four runs): `Browser()` 2.2 to 2.9 s, +14 to 18
+  bytes per entry (8 for the prefix sums, 4 per class, 1 for the kinds, 8 per member); every
+  query of `test_browser_at_scale` under 90 ms: the first page of the 333,333 children of the
+  root 55 to 76 ms (its children listed and their figures computed, by size or dup), the other
+  orders 22 to 26 ms, page 2 and the last page 25 to 27 ms (101 to 126 ms with the whole sort
+  first specified), the groups of a section filtered by size and names 31 ms (79 ms in two
+  passes in C, 47 ms in one in Python: kept), under the root 0 ms (428 ms before the
+  shortcut), `where`, `group_of`, `entry_of`, `redundant` a few ms. The hooks cost nothing
+  measurable (10⁶ entries: ±3 %). The latency of a cancellation, the longest time between two
+  reports of a phase: 0.3 s in the passes of Python loops, 0.9 s at worst in an operation in
+  C (the sort of the groups 0.9 s, the statistics of the entries 0.7 s, the sorts of the
+  classes and of the members 0.5 s), up to 1.3 s with a full collection of the garbage
+  collector (about 1 s at 10⁷ entries, during the passes allocating the most); with
+  `gc.disable()`, no such pause, and the analysis takes 55 s instead of 58 to 66 s.
+- *Choices made within the plan (to confirm):*
+  - `size` and `files` are physical (every regular file at or below the entry, every status, the
+    ignored ones included: the sums of the children, as in `ncdu`); `ignored` and
+    `ignored_bytes` (all the bytes of an ignored entry) are part of them; `unknown` leaves out
+    the ignored files; `dup` is computed over the bytes compared, `(size - ignored_bytes -
+    unknown - unique) / (size - ignored_bytes)`, 0 without bytes compared (an ignored entry);
+    an entry strictly inside a unit has no `unique` nor `lost` (no content of its own: the unit
+    is), its `freed` stays physical;
+  - the sizes of the subtrees from prefix sums (8 bytes per entry) rather than `classes.bytes`
+    and a dictionary of the incomplete subtrees: since phase 4b, `classes.bytes` leaves out the
+    ignored bytes, and the prefix sums are exact for every entry, whatever its state;
+  - the figures of the files (`unique`, `lost`, `freed`) come from `Containment`, extended to
+    every entry (no memory, the same loop), rather than from the browser;
+  - the first and the last pages of an order are selected with a heap (`WINDOW`), not taken
+    from the whole order sorted at the second page as specified: a sort of 333,333 children
+    takes 100 to 126 ms here (88 ms estimated), so only the pages between them sort, once;
+  - `groups(under=)`, `redundant(under=)`: the directory itself included (at or below it);
+    the names filter does not apply to the hard links (every set listed);
+  - `group_of()` of an ignored entry is none (never a copy), without climbing;
+  - `issues()` in the order of the report (the errors, the mount points, the entries
+    excluded, each by path);
+  - added to the specification: `Browser.path()`, `issue_kinds()` (the overview's "issues by
+    kind"), `Item.detail` (the line of the status in words), `Item.target` (` -> target`),
+    `Item.ignored`, `ignored_bytes`, `unit` and `inside_unit` (phase 4b), `Total.ignored_bytes`,
+    `IgnoredDirectory.entry` (the overview jumps to the directories holding ignored entries);
+  - progress: `entries` counts the items of the current pass (entries, classes, groups, pairs);
+    fewer than `PROGRESS_STEP` items of a known number are counted when the loop takes them
+    (reports at most every `2 * PROGRESS_STEP` items); the loading's total is not known (a
+    count of the nodes would cost a scan of them);
+  - `HardLinks.entries` and the `entry` fields are required keyword arguments (no default: an
+    object of an analysis always knows its entry); the JSON formats do not change.
+- *Residual limits:* a few operations in C report nothing while they run (the sorts of the
+  classes, of the groups and of the members, the statistics of the entries: up to 0.9 s at
+  10⁷ entries), nor the full collections of the garbage collector (about 1 s): quitting during
+  a load can wait 1.3 s instead of the second planned (5a.2 may freeze or disable the
+  collector while it loads, which also makes the analysis faster); `entry_of()` scans the
+  children along the path (12 ms in the root of 333,333 children); the pages in the middle of
+  the order of a directory of 333,333 children sort them once (about 0.1 s); `where()` with
+  files never hashed costs the subtree of the entry (the TUI runs it in a worker beyond 10⁵
+  entries, as planned).
+
 ## 3. Prospective: Changes of Technical Stack
 
 Reference point: the *corrected* Python version of section 2 (I/O funnel, device-aware
@@ -2784,9 +2892,9 @@ status of phase 4), to be confirmed by the developer.
    status of phase 4). Phase 4b (ignored entries and atomic units, 2.3.10) specified and
    decided on 2026-11-30, before phase 5a (decision 14); its step 4b.1 (the tests) done the
    same day, its steps 4b.2 (the analysis), 4b.3 (the interfaces) and 4b.4 (`CACHEDIR.TAG`) on
-   2026-12-01 (statuses at the end of 2.3.10). Next: step 5a.1 (the browsing layer, without
-   Textual), one session per step, from 5a.2 on once both devcontainer images are rebuilt with
-   `python3-textual`.
+   2026-12-01 (statuses at the end of 2.3.10). Step 5a.1 (the browsing layer, without Textual)
+   done on 2026-12-01 (status in 2.10, after the steps of phase 5a). Next: step 5a.2, one
+   session per step, once both devcontainer images are rebuilt with `python3-textual`.
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 

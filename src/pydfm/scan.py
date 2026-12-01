@@ -36,7 +36,10 @@ __all__ = [
     "CACHE_TAG",
     "CACHE_TAG_SIGNATURE",
     "HASH_NAME",
+    "NO_HOOKS",
+    "NO_STEPS",
     "PARTIAL_BLOCK",
+    "PROGRESS_STEP",
     "ContentError",
     "Digests",
     "Excludes",
@@ -50,6 +53,7 @@ __all__ = [
     "Progress",
     "ReadCancelled",
     "Root",
+    "Steps",
     "Stop",
     "Status",
     "Tree",
@@ -72,12 +76,13 @@ import errno
 import fnmatch
 import hashlib
 import io
+import itertools
 import os
 import re
 import stat
 import time
 from array import array
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence, Sized
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, NamedTuple, Protocol
@@ -230,23 +235,37 @@ class Root:  # pylint: disable=too-many-instance-attributes
 
 
 @dataclass(frozen=True)
-class Progress:
-    """Progress of a scan (phase ``scan``) or of the hashing of the files (phase ``read``)."""
+class Progress:  # pylint: disable=too-many-instance-attributes
+    """Progress of a scan (phase ``scan``), of the hashing of the files (``read``), of the
+    loading of snapshots from a catalog (``load``), of an analysis (``analyze``), of the making
+    of a :class:`~pydfm.browse.Browser` (``browse``), or of the computations of
+    :func:`~pydfm.compare.similar` (``similar``) and :func:`~pydfm.compare.compare`
+    (``compare``)."""
 
     phase: str
     entries: int
+    """The entries scanned or loaded so far (``scan``, ``read``, ``load``), or the work done in
+    the current pass of the other phases (entries, classes, groups or pairs: see
+    :attr:`total`)."""
     files_done: int = 0
     files_total: int = 0
     bytes_done: int = 0
     bytes_total: int = 0
     step: int = 1
     """Reads: 1 (small files whole, heads and tails of the others), 2 (the files whose head
-    and tail match another one, in full)."""
+    and tail match another one, in full); ``analyze``, ``browse``, ``similar`` and
+    ``compare``: the number of the pass (from 1)."""
+    total: int = 0
+    """The work of the current pass, when known (the total of :attr:`entries`), 0 otherwise."""
 
 
 @dataclass(frozen=True)
 class Hooks:
-    """Optional callbacks: progress reports, and injection points for the tests."""
+    """Optional callbacks: progress reports, and injection points for the tests.
+
+    The ``progress`` callback may raise an exception to cancel the computation that calls it:
+    the exception goes through (a scan then keeps the digests computed so far, see
+    :meth:`pydfm.catalog.Catalog.scan`; the analyses never write anything)."""
 
     progress: Callable[[Progress], None] | None = None
     before_stat: Callable[[str], None] | None = None
@@ -258,6 +277,84 @@ class Hooks:
 
 
 NO_HOOKS = Hooks()
+
+PROGRESS_STEP = 100_000
+"""The items (entries, classes, groups, pairs) of a pass handled between two progress reports
+of :class:`Steps` (at most twice as many)."""
+
+
+class Steps:
+    """The progress of a computation made of passes (phase ``phase``), reported to the
+    ``progress`` hook of ``hooks`` at the start of each pass (:meth:`start`) and every
+    :data:`PROGRESS_STEP` items of a pass or so, the items being counted by the loops of the
+    pass (:meth:`range`, :meth:`each`, :meth:`advance`): a callback can cancel the computation
+    by raising an exception.
+
+    Without a progress hook, nothing is counted: :meth:`range` and :meth:`each` return their
+    items as they are, so that the loops cost what they cost without progress.
+    """
+
+    def __init__(self, hooks: Hooks, phase: str) -> None:
+        self._progress = hooks.progress
+        self.phase = phase
+        self.step = 0
+        """The number of the current pass (0 before the first one, or without hook)."""
+        self._total = self._done = self._reported = 0
+
+    def start(self, total: int = 0) -> None:
+        """Start a new pass, of ``total`` items (0: not known)."""
+        if self._progress is None:
+            return
+        self.step += 1
+        self._total, self._done, self._reported = total, 0, 0
+        self._report()
+
+    def advance(self, count: int = 1) -> None:
+        """Count ``count`` more items done in the current pass."""
+        if self._progress is None:
+            return
+        self._done += count
+        if self._done - self._reported >= PROGRESS_STEP:
+            self._report()
+
+    def range(self, start: int, stop: int, step: int = 1) -> Iterable[int]:
+        """``range(start, stop, step)``, its items counted in the current pass (see
+        :meth:`each`)."""
+        return self.each(range(start, stop, step))
+
+    def each[T](self, items: Iterable[T]) -> Iterable[T]:
+        """``items``, counted in the current pass as they are handled: by slices of a sequence,
+        by chunks read ahead of any other iterable; fewer than :data:`PROGRESS_STEP` items (of
+        a known number) are counted at once, before they are handled (the reports then come
+        at most every ``2 * PROGRESS_STEP`` items)."""
+        if self._progress is None:
+            return items
+        if isinstance(items, Sized) and len(items) < PROGRESS_STEP:
+            self.advance(len(items))
+            return items
+        if isinstance(items, Sequence):
+            return itertools.chain.from_iterable(self._slices(items))
+        return itertools.chain.from_iterable(self._chunks(iter(items)))
+
+    def _slices[T](self, items: Sequence[T]) -> Iterator[Sequence[T]]:
+        for first in range(0, len(items), PROGRESS_STEP):
+            chunk = items[first : first + PROGRESS_STEP]
+            yield chunk
+            self.advance(len(chunk))  # Once the chunk handled: the next one is asked.
+
+    def _chunks[T](self, iterator: Iterator[T]) -> Iterator[list[T]]:
+        while chunk := list(itertools.islice(iterator, PROGRESS_STEP)):
+            yield chunk
+            self.advance(len(chunk))
+
+    def _report(self) -> None:
+        self._reported = self._done
+        if self._progress is not None:
+            self._progress(Progress(self.phase, self._done, step=self.step, total=self._total))
+
+
+NO_STEPS = Steps(NO_HOOKS, "")
+"""Steps reporting nothing (never changed: without hook, nothing is counted)."""
 
 
 def _new_array(typecode: str) -> "array[int]":
@@ -1225,12 +1322,15 @@ def read_cache_tag(path: str, expected: FileState) -> bool:
     return head == CACHE_TAG_SIGNATURE
 
 
-def files_to_hash(tree: Tree, first: int = 0, stop: int | None = None) -> list[int]:
+def files_to_hash(
+    tree: Tree, first: int = 0, stop: int | None = None, steps: Steps = NO_STEPS
+) -> list[int]:
     """The entries whose content needs a class: the non-empty regular files that are OK,
-    one per inode (the first link); those of the range ``first`` to ``stop`` only, if given."""
+    one per inode (the first link); those of the range ``first`` to ``stop`` only, if given
+    (the entries counted in the current pass of ``steps``)."""
     return [
         index
-        for index in range(first, len(tree) if stop is None else stop)
+        for index in steps.range(first, len(tree) if stop is None else stop)
         if tree.kind[index] == Kind.FILE
         and tree.status[index] == Status.OK
         and tree.first_link[index] == index

@@ -77,6 +77,7 @@ from pydfm.rules import IGNORED, NO_RULES, PLAIN, UNIT, Masks, Rules
 from pydfm.scan import (
     HASH_NAME,
     NO_HOOKS,
+    NO_STEPS,
     Excludes,
     Hooks,
     Issue,
@@ -85,6 +86,7 @@ from pydfm.scan import (
     Patterns,
     Root,
     Status,
+    Steps,
     Tree,
     files_to_hash,
     mount_of,
@@ -613,24 +615,36 @@ class Catalog:
 
     # ANALYSIS #################################################################
 
-    def load(self, paths: Sequence[str | os.PathLike[str]] | None = None) -> Tree:
+    def load(
+        self, paths: Sequence[str | os.PathLike[str]] | None = None, *, hooks: Hooks = NO_HOOKS
+    ) -> Tree:
         """The snapshots of ``paths`` (directories scanned, or inside a root scanned), or of
-        every root of the catalog, as a tree whose files have their digests."""
-        return self._load(paths)[0]
+        every root of the catalog, as a tree whose files have their digests.
 
-    def analyze(
+        The progress is reported to ``hooks`` (phase ``load``: the entries loaded, then the
+        digests counted), whose callback may raise to cancel the loading (nothing is written).
+        """
+        return self._load(paths, hooks)[0]
+
+    def analyze(  # pylint: disable=too-many-arguments
         self,
         paths: Sequence[str | os.PathLike[str]] | None = None,
         *,
         ignore: Sequence[str] = (),
         atomic: Sequence[str] = (),
         ignore_cache_tags: bool = False,
+        hooks: Hooks = NO_HOOKS,
     ) -> Analysis:
         """The duplicates among ``paths`` (or the whole catalog), as of their scans, under the
         rules ``ignore``, ``atomic`` and ``ignore_cache_tags`` (:class:`~pydfm.rules.Rules`:
-        the cache directories are known where the scans read the tags)."""
+        the cache directories are known where the scans read the tags).
+
+        The progress is reported to ``hooks`` (phases ``load``, then ``analyze``: see
+        :meth:`load` and :func:`~pydfm.core.analyze_tree`), whose callback may raise to cancel
+        the analysis (nothing is written).
+        """
         rules = Rules(tuple(ignore), tuple(atomic), ignore_cache_tags)
-        return analyze_tree(self.load(paths), rules)
+        return analyze_tree(self.load(paths, hooks=hooks), rules, hooks=hooks)
 
     def locate(
         self,
@@ -704,11 +718,12 @@ class Catalog:
         return None
 
     def _load(  # pylint: disable=too-many-locals
-        self, paths: Sequence[str | os.PathLike[str]] | None
+        self, paths: Sequence[str | os.PathLike[str]] | None, hooks: Hooks = NO_HOOKS
     ) -> tuple[Tree, dict[int, int]]:
-        """The tree of ``paths`` (or of every root), and the entry of every root loaded whole."""
+        """The tree of ``paths`` (or of every root), and the entry of every root loaded whole
+        (the progress reported to ``hooks``)."""
         rows = self._roots()
-        loader = _Loader(self._db)
+        loader = _Loader(self._db, Steps(hooks, "load"))
         tree = loader.tree
         mounts = read_mounts()
         if paths is None:
@@ -1348,8 +1363,11 @@ def _node_rows(
 class _Loader:
     """Builds a :class:`~pydfm.scan.Tree` from snapshots."""
 
-    def __init__(self, db: sqlite3.Connection) -> None:
+    def __init__(self, db: sqlite3.Connection, steps: Steps = NO_STEPS) -> None:
         self.db = db
+        self.steps = steps
+        """The entries loaded, counted in its first pass (the total is not known)."""
+        steps.start()
         self.tree = Tree()
         self.indexes: dict[int, int] = {}
         """The entry of every root loaded whole, by root id."""
@@ -1371,7 +1389,9 @@ class _Loader:
         )
         top = len(tree)
         stack: list[tuple[bytes, int]] = []  # The directories entered holding the next node.
-        for node_key, kind, status, *facts, extra, digest, detail, partial in cursor:
+        for node_key, kind, status, *facts, extra, digest, detail, partial in self.steps.each(
+            cursor
+        ):
             if node_key == key:
                 relative, parent, name = b"", -1, display
             else:
@@ -1458,7 +1478,8 @@ class _Loader:
     def finish(self) -> Tree:
         """The tree loaded."""
         tree = self.tree
-        hashed = [index for index in tree.digest if tree.kind[index] == Kind.FILE]
+        self.steps.start(len(tree.digest))
+        hashed = [index for index in self.steps.each(tree.digest) if tree.kind[index] == Kind.FILE]
         tree.read_files = len(hashed)
         tree.read_bytes = sum(tree.size[index] for index in hashed)
         return tree

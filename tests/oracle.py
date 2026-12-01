@@ -234,6 +234,37 @@ class Forest:
                 )
         return lost
 
+    def entry_containment(self) -> dict[str, tuple[int, int, int]]:
+        """For every entry (by path), what deleting it alone would lose and free (PLAN.md
+        2.3.5): the number of leaf classes all of whose copies are at or below it (see
+        :meth:`lost_contents`), their bytes (one copy each), and the bytes of the regular files
+        all of whose paths (hard links) are at or below it.
+
+        Every path counts, so that a hard link is a copy (the same data, kept by the other
+        link): for forests without aliases (each directory met once).
+        """
+        leaves: dict[Key, list[Node]] = defaultdict(list)
+        inodes: dict[tuple[int, int], list[Node]] = defaultdict(list)
+        for node in self.nodes.values():
+            if node.kind in LEAF_KINDS or not node.children:
+                leaves[node.key].append(node)
+            if node.kind == "file":
+                inodes[node.identity].append(node)
+        found = {}
+        for path in self.nodes:
+            lost = [
+                copies[0].size
+                for copies in leaves.values()
+                if all(inside(copy.path, path) for copy in copies)
+            ]
+            freed = sum(
+                links[0].size
+                for links in inodes.values()
+                if all(inside(link.path, path) for link in links)
+            )
+            found[path] = (len(lost), sum(lost), freed)
+        return found
+
     def leaves(self, path: str) -> list[Node]:
         """The leaf entries at or below ``path`` (see :meth:`lost_contents`)."""
         return [

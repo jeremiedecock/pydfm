@@ -78,9 +78,12 @@ __all__ = [
     "analyze",
     "analyze_tree",
     "compared_files",
+    "copy_of",
     "files_to_read",
     "issues_not_ignored",
     "locate",
+    "holds_same_data",
+    "state_of",
 ]
 
 import bisect
@@ -89,8 +92,8 @@ import os
 import struct
 from array import array
 from collections import defaultdict
-from collections.abc import Hashable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Hashable, Mapping, Sequence
+from dataclasses import dataclass, field
 
 from pydfm.contents import read_contents
 from pydfm.devices import DEFAULT_POLICY, ReadPolicy
@@ -106,7 +109,19 @@ from pydfm.rules import (
     Rules,
     roots_of,
 )
-from pydfm.scan import NO_HOOKS, Hooks, Issue, Kind, Root, Status, Tree, files_to_hash, scan
+from pydfm.scan import (
+    NO_HOOKS,
+    NO_STEPS,
+    Hooks,
+    Issue,
+    Kind,
+    Root,
+    Status,
+    Steps,
+    Tree,
+    files_to_hash,
+    scan,
+)
 
 
 @dataclass(frozen=True)
@@ -126,6 +141,8 @@ class Member:
     """Whether it is strictly inside an atomic unit: a copy, not to be acted upon by itself."""
     unit: bool = False
     """Whether it is an atomic unit itself."""
+    entry: int = field(compare=False, kw_only=True)
+    """Its index in :attr:`Analysis.tree` (the members compare by their paths)."""
 
 
 @dataclass(frozen=True)
@@ -166,6 +183,8 @@ class HardLinks:
     """``directory`` (hard-linked copies of a tree) or ``file`` (hard links)."""
     size: int
     paths: tuple[str, ...]
+    entries: tuple[int, ...] = field(compare=False, kw_only=True)
+    """The indices of the paths in :attr:`Analysis.tree`."""
 
 
 @dataclass(frozen=True)
@@ -216,6 +235,8 @@ class Witness:
     credited to one place only)."""
     mounted: bool = True
     """Whether its root is at its path now (see :attr:`pydfm.scan.Root.mounted`)."""
+    entry: int = field(compare=False, kw_only=True)
+    """Its index in :attr:`Analysis.tree`."""
 
 
 @dataclass(frozen=True)
@@ -228,6 +249,8 @@ class Unique:
     size: int
     unit: bool = False
     """Whether it is an atomic unit (one content, whatever it holds)."""
+    entry: int = field(compare=False, kw_only=True)
+    """Its index in :attr:`Analysis.tree`."""
 
 
 @dataclass(frozen=True)
@@ -257,6 +280,8 @@ class Redundant:  # pylint: disable=too-many-instance-attributes
     ignored: int = 0
     """The ignored entries that it holds (see :attr:`Member.ignored`)."""
     ignored_bytes: int = 0
+    entry: int = field(compare=False, kw_only=True)
+    """Its index in :attr:`Analysis.tree`."""
 
     @property
     def fully(self) -> bool:
@@ -359,18 +384,27 @@ def analyze(  # pylint: disable=too-many-arguments
     return analyze_tree(tree, rules)
 
 
-def analyze_tree(tree: Tree, rules: Rules = NO_RULES) -> Analysis:
-    """Analyze the entries of a scanned tree whose files have been read, under ``rules``."""
-    masks = Masks(tree, rules)
-    files, remap = compared_files(tree, masks)
-    classes = Classes(tree, masks, files, remap)
-    index = ClassIndex(classes.content, classes.count)
-    containment = Containment(tree, classes, index, masks)
-    finder = _GroupFinder(tree, classes, masks)
+def analyze_tree(tree: Tree, rules: Rules = NO_RULES, *, hooks: Hooks = NO_HOOKS) -> Analysis:
+    """Analyze the entries of a scanned tree whose files have been read, under ``rules``.
+
+    Its progress is reported to ``hooks`` (phase ``analyze``, by passes over the entries, the
+    classes or the groups: :class:`~pydfm.scan.Steps`), whose callback may raise to cancel it.
+    """
+    steps = Steps(hooks, "analyze")
+    masks = Masks(tree, rules, steps)
+    files, remap = compared_files(tree, masks, steps)
+    classes = Classes(tree, masks, files, remap, steps)
+    index = ClassIndex(classes.content, classes.count, steps)
+    containment = Containment(tree, classes, index, masks, steps)
+    finder = _GroupFinder(tree, classes, masks, steps)
     groups = finder.groups()
-    hashed = [index for index in tree.digest if tree.kind[index] == Kind.FILE]
+    steps.start(len(tree.digest))
+    hashed = [index for index in steps.each(tree.digest) if tree.kind[index] == Kind.FILE]
+    steps.start(len(files))
     unique = [
-        index for index in files if index not in tree.digest and index not in classes.unresolved
+        index
+        for index in steps.each(files)
+        if index not in tree.digest and index not in classes.unresolved
     ]
     stats = Stats(
         directories=tree.kind.count(Kind.DIRECTORY),
@@ -392,18 +426,23 @@ def analyze_tree(tree: Tree, rules: Rules = NO_RULES) -> Analysis:
         stats=stats,
         groups=tuple(groups),
         hard_links=tuple(finder.hard_links()),
-        issues=(*issues_not_ignored(tree, masks), *_unverified_issues(tree, classes, rules)),
+        issues=(
+            *issues_not_ignored(tree, masks),
+            *_unverified_issues(tree, classes, rules, steps),
+        ),
         hash_name=tree.hash_name,
         tree=tree,
         classes=classes,
         index=index,
         containment=containment,
         masks=masks,
-        redundant=tuple(_redundant(tree, classes, index, containment, finder.members, masks)),
+        redundant=tuple(
+            _redundant(tree, classes, index, containment, finder.members, masks, steps)
+        ),
         rules=rules,
         ignored_totals=masks.totals(),
         ignored_directories=tuple(
-            IgnoredDirectory(tree.path(directory), count, size)
+            IgnoredDirectory(tree.path(directory), count, size, entry=directory)
             for directory, count, size in masks.holders(tree)[:IGNORED_DIRECTORIES]
         ),
         groups_inside_units=finder.inside_units,
@@ -419,12 +458,15 @@ def issues_not_ignored(tree: Tree, masks: Masks) -> list[Issue]:
     return [issue for issue in tree.issues if issue.path not in hidden]
 
 
-def _unverified_issues(tree: Tree, classes: "Classes", rules: Rules) -> list[Issue]:
+def _unverified_issues(
+    tree: Tree, classes: "Classes", rules: Rules, steps: Steps = NO_STEPS
+) -> list[Issue]:
     """One issue per root holding unverified files (naming the other rules of its scan, if
     any: the files that they ignored were not read)."""
     tops = list(roots_of(tree))
     counts: dict[int, int] = defaultdict(int)
-    for index in classes.unresolved:  # The roots are disjoint ranges of entries.
+    steps.start(len(classes.unresolved))
+    for index in steps.each(classes.unresolved):  # The roots are disjoint ranges of entries.
         index = classes.remap.get(index, index)
         counts[tops[bisect.bisect_right(tops, index) - 1]] += 1
     scan_rules = {root.node: root.rules for root in tree.roots if root.node is not None}
@@ -468,15 +510,16 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
     is counted (no bytes, no files: the directories are classified without them), and the
     units are keyed apart (see :meth:`_make_unit`). ``files`` are the files compared, and
     ``remap`` the first link compared of the files whose first link is ignored (both computed
-    by :func:`compared_files` if not given).
+    by :func:`compared_files` if not given). Its passes are counted by ``steps``.
     """
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         tree: Tree,
         masks: Masks | None = None,
         files: Sequence[int] | None = None,
         remap: Mapping[int, int] | None = None,
+        steps: Steps = NO_STEPS,
     ) -> None:
         length = len(tree)
         self.content = _zeros("q", length)
@@ -495,21 +538,23 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
             files, remap = (
                 (files_to_hash(tree), {}) if masks is None else compared_files(tree, masks)
             )
-        self.unresolved = _unresolved(tree, files)
+        self.unresolved = _unresolved(tree, files, steps)
         """The files (first links) without a digest that may have a copy."""
         self.remap: Mapping[int, int] = remap or {}
         """The first link compared of the files whose first link is ignored."""
         self._parents = masks.parents if masks is not None else frozenset()
         self._ignored = masks.ignored if masks is not None else bytearray()
         self._table: dict[Hashable, int] = {}
+        steps.start(length)
         if masks is None:
-            for index in range(length - 1, -1, -1):  # Children before their parent.
+            for index in steps.range(length - 1, -1, -1):  # Children before their parent.
                 self._classify(tree, index)
             self.count = len(self._table)
             """The number of classes (they are numbered from 0)."""
         else:
-            self.count = self._classify_ranges(tree, masks)
-        for index in range(length):
+            self.count = self._classify_ranges(tree, masks, steps)
+        steps.start(length)
+        for index in steps.range(0, length):
             parent = tree.parent[index]
             if self.empty[index] and (parent < 0 or not self.empty[parent]):
                 self.top_empty[index] = tree.kind[index]
@@ -519,13 +564,14 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
                 self.top_empty[unit + 1 : end] = bytes(end - unit - 1)
         del self._table
 
-    def _classify_ranges(self, tree: Tree, masks: Masks) -> int:
+    def _classify_ranges(self, tree: Tree, masks: Masks, steps: Steps) -> int:
         """Classify the entries but the ignored ones, then give each of these a class of its
         own; return the number of classes."""
         for first, stop, kind in reversed(masks.ranges(len(tree))):
             if kind == IGNORED:
+                steps.advance(stop - first)
                 continue
-            for index in range(stop - 1, first - 1, -1):  # Children before their parent.
+            for index in steps.range(stop - 1, first - 1, -1):  # Children before their parent.
                 self._classify(tree, index)
             if kind == UNIT:
                 self._make_unit(tree, first)
@@ -633,15 +679,18 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
         self._set(index, self._unique())
 
 
-def compared_files(tree: Tree, masks: Masks) -> tuple[list[int], dict[int, int]]:
+def compared_files(
+    tree: Tree, masks: Masks, steps: Steps = NO_STEPS
+) -> tuple[list[int], dict[int, int]]:
     """The files compared (those of :func:`~pydfm.scan.files_to_hash` that are not ignored),
     and, for those whose first link is ignored while another link is not, the first link not
     ignored (by first link): their contents are compared, through that link."""
+    steps.start(len(tree))
     if not masks.tops:
-        return files_to_hash(tree), {}
+        return files_to_hash(tree, steps=steps), {}
     ranges = [(first, stop) for first, stop, what in masks.ranges(len(tree)) if what != IGNORED]
-    files = [index for first, stop in ranges for index in files_to_hash(tree, first, stop)]
-    remap = _remap(tree, masks, ranges)
+    files = [index for first, stop in ranges for index in files_to_hash(tree, first, stop, steps)]
+    remap = _remap(tree, masks, ranges, steps)
     if remap:
         files += [link for link in remap if tree.status[link] == Status.OK and tree.size[link]]
         files.sort()
@@ -668,39 +717,46 @@ def files_to_read(tree: Tree, masks: Masks, mode: str | Mapping[int, str]) -> li
     return chosen
 
 
-def _remap(tree: Tree, masks: Masks, ranges: Sequence[tuple[int, int]]) -> dict[int, int]:
+def _remap(
+    tree: Tree, masks: Masks, ranges: Sequence[tuple[int, int]], steps: Steps
+) -> dict[int, int]:
     """The first link in ``ranges`` (the entries not ignored) of the files whose first link
     is ignored, by first link."""
     kind, first_link, ignored = tree.kind, tree.first_link, masks.ignored
+    steps.start(len(tree))
     if not any(
         kind[index] == Kind.FILE and first_link[index] == index
         for top in masks.tops
-        for index in range(top, tree.end[top])
+        for index in steps.range(top, tree.end[top])
     ):
         return {}  # No file first met in an ignored entry.
+    steps.start(len(tree))
     remap: dict[int, int] = {}
     for first, stop in ranges:
-        for index in [index for index in range(first, stop) if first_link[index] != index]:
+        for index in [index for index in steps.range(first, stop) if first_link[index] != index]:
             if (link := first_link[index]) >= 0 and ignored[link]:  # Others: -1, not files.
                 remap.setdefault(link, index)
     return remap
 
 
-def _unresolved(tree: Tree, files: Sequence[int]) -> set[int]:
+def _unresolved(tree: Tree, files: Sequence[int], steps: Steps = NO_STEPS) -> set[int]:
     """The files (first links) of ``files`` without a digest whose uniqueness is not
     established: another file has the same size, and their partial digests do not tell them
     apart (one of them is missing, or they are equal)."""
-    sizes = {tree.size[index] for index in files if index not in tree.digest}
+    steps.start(len(files))
+    sizes = {tree.size[index] for index in steps.each(files) if index not in tree.digest}
     by_size: dict[int, list[int]] = defaultdict(list)
-    for index in files:
+    steps.start(len(files))
+    for index in steps.each(files):
         if tree.size[index] in sizes:
             by_size[tree.size[index]].append(index)
     unresolved = set()
-    for members in by_size.values():
+    steps.start(len(by_size) + len(files))  # The sizes, and the files of the shared ones.
+    for members in steps.each(by_size.values()):
         if len(members) < 2:
             continue
         partials: dict[bytes | None, int] = defaultdict(int)
-        for index in members:
+        for index in steps.each(members):
             partials[tree.partial.get(index)] += 1
         for index in members:
             partial = tree.partial.get(index)
@@ -718,10 +774,17 @@ class _GroupFinder:
     are all strictly inside units is only counted (:attr:`inside_units`).
     """
 
-    def __init__(self, tree: Tree, classes: Classes, masks: Masks | None = None) -> None:
+    def __init__(
+        self,
+        tree: Tree,
+        classes: Classes,
+        masks: Masks | None = None,
+        steps: Steps = NO_STEPS,
+    ) -> None:
         self.tree = tree
         self.classes = classes
         self.masks = masks
+        self.steps = steps
         self.inside_units = 0
         """The groups whose members are all strictly inside units (not listed)."""
         self.members: dict[int, list[int]] = defaultdict(list)
@@ -735,7 +798,8 @@ class _GroupFinder:
         first_of_class = array("q", [-1]) * classes.count
         copies = array("q", [0]) * classes.count
         distinct = bytearray(len(tree))
-        for index in range(len(tree)):
+        steps.start(len(tree))
+        for index in steps.range(0, len(tree)):
             if classes.incomplete[index] or classes.empty[index]:
                 continue
             kind = tree.kind[index]
@@ -753,7 +817,8 @@ class _GroupFinder:
             distinct[index] = 1
             copies[classes.content[index]] += 1
         del first_of_inode, first_of_class
-        for index in range(len(tree)):
+        steps.start(len(tree))
+        for index in steps.range(0, len(tree)):
             if distinct[index] and copies[classes.content[index]] > 1:
                 self.members[classes.content[index]].append(index)
 
@@ -780,7 +845,8 @@ class _GroupFinder:
         """The groups of duplicates, sorted."""
         tree, classes = self.tree, self.classes
         shown = {}
-        for class_id, members in self.members.items():
+        self.steps.start(len(self.members))
+        for class_id, members in self.steps.each(self.members.items()):
             if len(members) >= 2 and len(positions := self.positions(members)) >= 2:
                 shown[class_id] = positions
         duplicated_dirs = {
@@ -792,7 +858,8 @@ class _GroupFinder:
         # (files) or layouts (directories) of the entries of each class shown.
         inside = bytearray(len(tree))
         names: dict[int, set[object]] = defaultdict(set)
-        for index in range(len(tree)):
+        self.steps.start(len(tree))
+        for index in self.steps.range(0, len(tree)):
             parent = tree.parent[index]
             if parent >= 0 and (inside[parent] or classes.content[parent] in duplicated_dirs):
                 inside[index] = 1
@@ -802,7 +869,10 @@ class _GroupFinder:
                 else:
                     names[classes.content[index]].add(tree.name[index])
         found = []
+        # The groups and their members (each counted: about 4 µs of work per item).
+        self.steps.start(len(shown) + sum(map(len, shown.values())))
         for class_id, positions in shown.items():
+            self.steps.advance()
             if self._inside_units(positions):
                 self.inside_units += 1
                 continue
@@ -811,6 +881,7 @@ class _GroupFinder:
             )
             section = (not group.verified, group.inside_duplicate, group.kind != "directory")
             found.append(((*section, -group.recoverable, positions[0]), group))
+        self.steps.start()  # Before the sort, whose progress is not known.
         found.sort(key=lambda item: item[0])
         return [group for _, group in found]
 
@@ -826,7 +897,7 @@ class _GroupFinder:
             kind="directory" if tree.kind[first] == Kind.DIRECTORY else "file",
             size=self.classes.bytes[first],
             files=self.classes.files[first],
-            members=tuple(map(self._member, positions)),
+            members=tuple(map(self._member, self.steps.each(positions))),
             implied_copies=copies - len(positions),
             names_differ=names_differ,
             inside_duplicate=all(inside[member] for member in positions),
@@ -837,7 +908,7 @@ class _GroupFinder:
         tree, masks = self.tree, self.masks
         same_data = tuple(map(tree.path, self.same_data.get(member, ())))
         if masks is None:
-            return Member(tree.path(member), same_data)
+            return Member(tree.path(member), same_data, entry=member)
         ignored = ignored_bytes = 0
         if masks.counted and tree.end[member] > member + 1:  # Only a directory holds some.
             ignored, ignored_bytes = masks.ignored_in(member, tree.end[member])
@@ -848,27 +919,35 @@ class _GroupFinder:
             ignored_bytes=ignored_bytes,
             inside_unit=bool(masks.inside[member]),
             unit=member in masks.unit_set,
+            entry=member,
         )
 
     def hard_links(self) -> list[HardLinks]:
         """The hard-linked copies of directories, and the hard links of files outside them."""
-        tree = self.tree
+        tree, steps = self.tree, self.steps
         folded = bytearray(len(tree))
         for first, others in self.same_data.items():
             if tree.kind[first] == Kind.DIRECTORY:
                 for other in others:
                     folded[other] = 1
         under_folded = bytearray(len(tree))
-        for index in range(len(tree)):
+        steps.start(len(tree))
+        for index in steps.range(0, len(tree)):
             parent = tree.parent[index]
             if parent >= 0 and (under_folded[parent] or folded[parent]):
                 under_folded[index] = 1
         found = []
-        for first, others in self.same_data.items():
+        steps.start(len(self.same_data))
+        for first, others in steps.each(self.same_data.items()):
             entries = [first, *(other for other in others if not under_folded[other])]
             if len(entries) >= 2 and not under_folded[first] and not self._inside_units(entries):
                 kind = "directory" if tree.kind[first] == Kind.DIRECTORY else "file"
-                links = HardLinks(kind, self.classes.bytes[first], tuple(map(tree.path, entries)))
+                links = HardLinks(
+                    kind,
+                    self.classes.bytes[first],
+                    tuple(map(tree.path, entries)),
+                    entries=tuple(entries),
+                )
                 found.append((-links.size, first, links))
         found.sort(key=lambda item: item[:2])
         return [item[2] for item in found]
@@ -877,30 +956,44 @@ class _GroupFinder:
 # CONTAINMENT ##################################################################
 
 
-class ClassIndex:  # pylint: disable=too-few-public-methods
+class ClassIndex:
     """The entries of every content class that has several, in preorder (low level).
 
     The entries of the class ``c`` are ``order[start[c] : start[c] + count[c]]`` when
     ``count[c] > 1``; the classes of one entry are not in ``order``.
     """
 
-    def __init__(self, content: "array[int]", count: int) -> None:
+    def __init__(self, content: "array[int]", count: int, steps: Steps = NO_STEPS) -> None:
         self.count = _zeros("q", count)
         counts = self.count
-        for class_id in content:
+        steps.start(len(content))
+        for class_id in steps.each(content):
             counts[class_id] += 1
-        entries = [index for index, class_id in enumerate(content) if counts[class_id] > 1]
+        steps.start(len(content))
+        entries = [
+            index for index, class_id in enumerate(steps.each(content)) if counts[class_id] > 1
+        ]
         entries.sort(key=content.__getitem__)  # A stable sort: each class stays in preorder.
         self.order = array("q", entries)
         self.start = _zeros("q", count)
         self.several = array("q")
         """The classes that have several entries, in the order of ``order``."""
         start, several, previous = self.start, self.several, -1
-        for position, index in enumerate(entries):
+        steps.start(len(entries))
+        for position, index in enumerate(steps.each(entries)):
             if (class_id := content[index]) != previous:
                 start[class_id] = position
                 several.append(class_id)
                 previous = class_id
+
+    def entries(self, class_id: int) -> Sequence[int]:
+        """The entries of the class ``class_id``, in preorder, when it has several (none
+        otherwise)."""
+        count = self.count[class_id]
+        if count < 2:
+            return ()
+        start = self.start[class_id]
+        return self.order[start : start + count]
 
     def first_in(self, class_id: int, first: int, end: int) -> int | None:
         """The first entry of the class ``class_id`` in the range of entries ``first`` to
@@ -950,14 +1043,18 @@ def _common_ancestor(tree: Tree, first: int, last: int) -> int:
 
 
 class Containment:  # pylint: disable=too-few-public-methods
-    """What deleting each directory would lose (PLAN.md 2.3.5, low level).
+    """What deleting each entry would lose (PLAN.md 2.3.5, low level).
 
     The *contents* are the classes of the leaves: regular files (empty ones included),
     symbolic links, special files and directories without entries; an entry that is not OK,
     and a file never hashed (unverified), is a content of its own. For every directory,
     ``lost`` counts the contents all of whose copies are in its subtree (``lost_bytes``: their
     bytes, one copy each), and ``freed`` the bytes of the files all of whose hard links are in
-    its subtree. A hard link elsewhere keeps the data (it is a copy), but frees nothing.
+    its subtree. A hard link elsewhere keeps the data (it is a copy), but frees nothing. For
+    the other entries (files, symbolic links, special files), what deleting each one alone
+    would lose and free: ``lost`` is 1 and ``lost_bytes`` its bytes when it is a content of
+    its own (no other entry has its contents), ``freed`` the bytes of a regular file that is
+    OK and has no other hard link analyzed.
 
     Each content is counted at the lowest common ancestor of its copies (none when they are
     under different roots), then the counts are summed up the tree.
@@ -969,8 +1066,13 @@ class Containment:  # pylint: disable=too-few-public-methods
     outside units, at the common ancestor of all its copies).
     """
 
-    def __init__(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
-        self, tree: Tree, classes: Classes, index: ClassIndex, masks: Masks | None = None
+    def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
+        self,
+        tree: Tree,
+        classes: Classes,
+        index: ClassIndex,
+        masks: Masks | None = None,
+        steps: Steps = NO_STEPS,
     ) -> None:
         # One loop over the entries, with local names: it runs for every entry of the tree.
         length = len(tree)
@@ -990,10 +1092,11 @@ class Containment:  # pylint: disable=too-few-public-methods
         counted = bytearray(classes.count) if in_unit is not None else bytearray()
         """The classes first met inside a unit, counted at their first copy outside."""
         directories = []
+        steps.start(length)
         for first_entry, stop, what in ranges:
             silent = what in (INSIDE, IGNORED)  # Their bytes only: no content.
             plain = what == PLAIN  # Not a unit, which is one content.
-            for entry in range(first_entry, stop):
+            for entry in steps.range(first_entry, stop):
                 entry_kind = kind[entry]
                 if entry_kind == directory:
                     directories.append(entry)
@@ -1008,11 +1111,14 @@ class Containment:  # pylint: disable=too-few-public-methods
                     # Any link keeps the data (even one that changed during the scan): the
                     # bytes are freed only where all the links are.
                     first = first_link[entry]
-                    if first == entry:
-                        if status[entry] == ok and (at := parent[entry]) >= 0:
+                    if first == entry and status[entry] == ok:
+                        freed[entry] = size[entry]  # Unless another link comes.
+                        if (at := parent[entry]) >= 0:
                             freed[at] += size[entry]
-                    elif status[first] == ok:
-                        self._free_link(tree, first, entry, counted_at)
+                    elif first != entry:
+                        freed[first] = 0
+                        if status[first] == ok:
+                            self._free_link(tree, first, entry, counted_at)
                     if silent:
                         continue
                 elif silent:
@@ -1025,12 +1131,17 @@ class Containment:  # pylint: disable=too-few-public-methods
                             continue  # Counted at its first copy (outside units).
                         counted[class_id] = 1
                     at = _common_ancestor(tree, first, order[start[class_id] + count[class_id] - 1])
-                else:
-                    at = entry if entry_kind == directory else parent[entry]
+                elif entry_kind == directory:
+                    at = entry
+                else:  # A content of its own: deleting the entry alone loses it.
+                    lost[entry] = 1
+                    lost_bytes[entry] = bytes_[entry]
+                    at = parent[entry]
                 if at >= 0:
                     lost[at] += 1
                     lost_bytes[at] += bytes_[entry]
-        for entry in reversed(directories):
+        steps.start(len(directories))
+        for entry in steps.each(reversed(directories)):
             if (at := parent[entry]) >= 0:
                 lost[at] += lost[entry]
                 lost_bytes[at] += lost_bytes[entry]
@@ -1055,6 +1166,7 @@ def _redundant(  # pylint: disable=too-many-arguments,too-many-positional-argume
     containment: Containment,
     duplicated: Mapping[int, object],
     masks: Masks,
+    steps: Steps = NO_STEPS,
 ) -> list["Redundant"]:
     """The top-most directories whose contents all exist elsewhere, or almost all, that are
     not exact copies (``duplicated``: the classes with several distinct copies) and whose
@@ -1063,7 +1175,8 @@ def _redundant(  # pylint: disable=too-many-arguments,too-many-positional-argume
     """
     found = []
     skip_to = 0
-    for entry in range(len(tree)):
+    steps.start(len(tree))
+    for entry in steps.range(0, len(tree)):
         if entry < skip_to or tree.kind[entry] != Kind.DIRECTORY:
             continue
         if masks.ignored[entry] or entry in masks.unit_set:
@@ -1145,16 +1258,18 @@ def _redundant_item(  # pylint: disable=too-many-arguments,too-many-positional-a
                 KIND_NAMES[Kind(tree.kind[entry])],
                 -size,
                 unit=entry in masks.unit_set,
+                entry=entry,
             )
             for size, entry in unique
         ),
         witnesses=tuple(
-            Witness(tree.path(where), size, _root_of(tree, where) not in unmounted)
+            Witness(tree.path(where), size, _root_of(tree, where) not in unmounted, entry=where)
             for where, size in ranked[:WITNESSES]
         ),
         other_witnesses=max(0, len(ranked) - WITNESSES),
         ignored=ignored,
         ignored_bytes=ignored_bytes,
+        entry=top,
     )
 
 
@@ -1173,6 +1288,8 @@ class Copy:
     """Whether its name (file) or the names of its entries (directory) differ."""
     mounted: bool = True
     """Whether its root is at its path now (see :attr:`pydfm.scan.Root.mounted`)."""
+    entry: int = field(compare=False, kw_only=True)
+    """Its index in :attr:`Analysis.tree`."""
 
 
 @dataclass(frozen=True)
@@ -1222,12 +1339,59 @@ def _root_of(tree: Tree, index: int) -> int:
     return index
 
 
+def state_of(analysis: Analysis, index: int) -> str:
+    """What is known of the contents of the entry ``index`` (see :attr:`Location.state`)."""
+    classes = analysis.classes
+    if analysis.masks.ignored[index]:
+        return "ignored"
+    if classes.incomplete[index]:
+        return "incomplete"
+    if analysis.tree.kind[index] not in (Kind.DIRECTORY, Kind.FILE):
+        return "not-compared"
+    if classes.empty[index]:
+        return "empty"
+    return "unverified" if classes.unverified[index] else "ok"
+
+
+def holds_same_data(analysis: Analysis, index: int, other: int) -> bool:
+    """Whether the entry ``other``, of the contents of the entry ``index``, holds the same data
+    (a hard link of the file, or a hard-linked copy of the directory)."""
+    classes = analysis.classes
+    # Without bytes, the physical class of a directory says nothing (see _GroupFinder).
+    shares_data = analysis.tree.kind[index] == Kind.FILE or classes.bytes[index] > 0
+    return shares_data and classes.physical[other] == classes.physical[index]
+
+
+def _unmounted(analysis: Analysis) -> set[int]:
+    """The entries of the roots that are not at their paths now."""
+    return {root.node for root in analysis.roots if root.mounted is False and root.node is not None}
+
+
+def copy_of(
+    analysis: Analysis, index: int, other: int, unmounted: Collection[int] | None = None
+) -> Copy:
+    """The entry ``other``, of the contents of the entry ``index``, as one of its copies
+    (``unmounted``: the entries of the roots not at their paths now, found if not given)."""
+    tree = analysis.tree
+    names = tree.name if tree.kind[index] == Kind.FILE else analysis.classes.layout
+    if unmounted is None:
+        unmounted = _unmounted(analysis)
+    return Copy(
+        path=tree.path(other),
+        same_data=holds_same_data(analysis, index, other),
+        names_differ=names[other] != names[index],
+        mounted=_root_of(tree, other) not in unmounted,
+        entry=other,
+    )
+
+
 def locate(analysis: Analysis, index: int) -> Location:
     """Every copy of the contents of the entry ``index`` of ``analysis.tree``."""
     tree, classes, masks = analysis.tree, analysis.classes, analysis.masks
     kind = Kind(tree.kind[index])
     end = tree.end[index]
-    if masks.ignored[index]:
+    state = state_of(analysis, index)
+    if state == "ignored":
         return Location(
             path=tree.path(index),
             kind=KIND_NAMES[kind],
@@ -1237,27 +1401,12 @@ def locate(analysis: Analysis, index: int) -> Location:
             copies=(),
         )
     copies: tuple[Copy, ...] = ()
-    if classes.incomplete[index]:
-        state = "incomplete"
-    elif kind not in (Kind.DIRECTORY, Kind.FILE):
-        state = "not-compared"
-    elif classes.empty[index]:
-        state = "empty"
-    else:
-        state = "unverified" if classes.unverified[index] else "ok"
-        # Without bytes, the physical class of a directory says nothing (see _GroupFinder).
-        shares_data = kind == Kind.FILE or classes.bytes[index] > 0
-        names = tree.name if kind == Kind.FILE else classes.layout
-        unmounted = {root.node for root in analysis.roots if root.mounted is False}
+    if state in ("ok", "unverified"):
+        unmounted = _unmounted(analysis)
         copies = tuple(
-            Copy(
-                path=tree.path(other),
-                same_data=shares_data and classes.physical[other] == classes.physical[index],
-                names_differ=names[other] != names[index],
-                mounted=_root_of(tree, other) not in unmounted,
-            )
-            for other in range(len(tree))
-            if classes.content[other] == classes.content[index] and other != index
+            copy_of(analysis, index, other, unmounted)
+            for other in analysis.index.entries(classes.content[index])
+            if other != index
         )
     unverified = 0
     if classes.unresolved and state in ("ok", "unverified"):

@@ -43,9 +43,9 @@ import itertools
 import os
 from array import array
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from pydfm.scan import Kind, Patterns, Tree
+from pydfm.scan import NO_STEPS, Kind, Patterns, Steps, Tree
 
 BUILTIN_ATOMIC = ("*.git", ".hg", ".svn", ".bzr")
 """The atomic rules always in effect: the directories of Git (``.git``, and the bare
@@ -128,6 +128,8 @@ class IgnoredDirectory:
     :attr:`IgnoredTotal.entries`)."""
     bytes: int
     """The bytes of the regular files at or below them."""
+    entry: int = field(compare=False, kw_only=True)
+    """Its index in the tree analyzed."""
 
 
 PLAIN, UNIT, INSIDE, IGNORED = range(4)
@@ -148,11 +150,11 @@ def roots_of(tree: Tree) -> Iterator[int]:
 class Masks:  # pylint: disable=too-many-instance-attributes
     """The entries of ``tree`` that ``rules`` ignore or make atomic units (low level)."""
 
-    def __init__(self, tree: Tree, rules: Rules = NO_RULES) -> None:
+    def __init__(self, tree: Tree, rules: Rules = NO_RULES, steps: Steps = NO_STEPS) -> None:
         self.rules = rules
         self.end = end = tree.end
         length, parent = len(tree), tree.parent
-        counted, numbers, units = _select(tree, rules)
+        counted, numbers, units = _select(tree, rules, steps)
         self.ignored = bytearray(length)
         """1 for the ignored entries."""
         for entry in counted:
@@ -277,12 +279,12 @@ class Masks:  # pylint: disable=too-many-instance-attributes
         return None
 
 
-def _select(tree: Tree, rules: Rules) -> tuple[list[int], list[int], list[int]]:
+def _select(tree: Tree, rules: Rules, steps: Steps) -> tuple[list[int], list[int], list[int]]:
     """The top-most entries matching an ignore rule (the rules do not apply inside a unit)
     with the number of their first rule, and the units (nothing below an ignored entry is a
-    unit), in preorder."""
+    unit), in preorder (the work counted by ``steps``)."""
     ignore_hits, atomic_hits = _match(
-        tree, [(Patterns(rules.ignore), False), (Patterns(rules.atomic_patterns), True)]
+        tree, [(Patterns(rules.ignore), False), (Patterns(rules.atomic_patterns), True)], steps
     )
     if rules.ignore_cache_tags:  # The last rule; a root is never ignored.
         for directory in tree.tagged:
@@ -311,21 +313,23 @@ def _top_most(entries: Sequence[int], end: Sequence[int]) -> list[int]:
     return top_most
 
 
-def _match(tree: Tree, sets: Sequence[tuple[Patterns, bool]]) -> list[dict[int, int]]:
+def _match(tree: Tree, sets: Sequence[tuple[Patterns, bool]], steps: Steps) -> list[dict[int, int]]:
     """For each ``(patterns, roots)`` of ``sets``, the entries of ``tree`` that ``patterns``
     match, with the number of the first pattern matching each one; the roots only if
-    ``roots`` (by their base name and real path)."""
+    ``roots`` (by their base name and real path). Each search is a pass of ``steps``."""
     found: list[dict[int, int]] = [{} for _ in sets]
     name, kind, parent = tree.name, tree.kind, tree.parent
     directory = int(Kind.DIRECTORY)
-    candidates = _name_candidates(tree, [patterns for patterns, _ in sets])
+    candidates = _name_candidates(tree, [patterns for patterns, _ in sets], steps)
     for (patterns, roots), matches in zip(sets, found):
         if not patterns:
             continue
         if patterns.has_paths:
+            steps.start(len(tree))
             for root in roots_of(tree):
-                _match_paths(tree, root, patterns, matches)
-        for entry in candidates:
+                _match_paths(tree, root, patterns, matches, steps)
+        steps.start(len(candidates))
+        for entry in steps.each(candidates):
             if parent[entry] >= 0:
                 number = patterns.match_name(name[entry], kind[entry] == directory)
                 if number is not None:
@@ -340,7 +344,7 @@ def _match(tree: Tree, sets: Sequence[tuple[Patterns, bool]]) -> list[dict[int, 
     return found
 
 
-def _name_candidates(tree: Tree, sets: Sequence[Patterns]) -> Sequence[int]:
+def _name_candidates(tree: Tree, sets: Sequence[Patterns], steps: Steps) -> Sequence[int]:
     """The entries whose name the name patterns of ``sets`` may match: those holding the
     fragment of one of them (every entry when a pattern has no literal character)."""
     fragments: set[str] = set()
@@ -350,14 +354,19 @@ def _name_candidates(tree: Tree, sets: Sequence[Patterns]) -> Sequence[int]:
                 fragments.add(pattern.fragment)
             elif not pattern.path:
                 return range(len(tree))
-    return _candidates(tree.name, sorted(fragments)) if fragments else []
+    return _candidates(tree.name, sorted(fragments), steps) if fragments else []
 
 
-def _candidates(names: Sequence[str], fragments: Sequence[str]) -> list[int]:
+def _candidates(
+    names: Sequence[str], fragments: Sequence[str], steps: Steps = NO_STEPS
+) -> list[int]:
     """The indexes of the names ``NAME`` such that ``"\\0" + NAME + "\\0"`` holds one of
-    ``fragments``, in order: the names are joined, by chunks, and searched in C."""
+    ``fragments``, in order: the names are joined, by chunks, and searched in C (a pass of
+    ``steps``)."""
     found: list[int] = []
+    steps.start(len(names))
     for base in range(0, len(names), _CHUNK):
+        steps.advance(min(_CHUNK, len(names) - base))
         joined = "\0" + "\0".join(names[base : base + _CHUNK]) + "\0"
         positions = []
         for fragment in fragments:
@@ -376,10 +385,12 @@ def _candidates(names: Sequence[str], fragments: Sequence[str]) -> list[int]:
     return found
 
 
-def _match_paths(tree: Tree, root: int, patterns: Patterns, matches: dict[int, int]) -> None:
+def _match_paths(
+    tree: Tree, root: int, patterns: Patterns, matches: dict[int, int], steps: Steps
+) -> None:
     """Match the entries below ``root`` that the path patterns of ``patterns`` may match:
     those of the directories whose path is compatible with the literal prefix of one of them
-    (the paths built on the way)."""
+    (the paths built on the way, each entry counted by ``steps``)."""
     prefixes = [pattern.prefix for pattern in patterns.compiled if pattern.path]
     if not _compatible(tree.name[root], prefixes):
         return
@@ -387,6 +398,7 @@ def _match_paths(tree: Tree, root: int, patterns: Patterns, matches: dict[int, i
     paths = {root: name[root]}
     entry = root + 1
     while entry < end[root]:
+        steps.advance()
         path = os.path.join(paths[parent[entry]], name[entry])
         is_dir = kind[entry] == Kind.DIRECTORY
         if (number := patterns.match(path, name[entry], is_dir)) is not None:

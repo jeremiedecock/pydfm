@@ -39,11 +39,11 @@ import itertools
 import os
 from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from pydfm.core import KIND_NAMES, Analysis
-from pydfm.scan import Kind, Status
+from pydfm.scan import NO_HOOKS, NO_STEPS, Hooks, Kind, Status, Steps
 
 if TYPE_CHECKING:
     from array import array
@@ -61,7 +61,7 @@ size, so that the pairs sharing large files come first."""
 
 
 @dataclass(frozen=True)
-class Side:
+class Side:  # pylint: disable=too-many-instance-attributes
     """One of two directories compared."""
 
     path: str
@@ -78,6 +78,8 @@ class Side:
     """The ignored entries that it holds, never compared (see
     :attr:`pydfm.core.Member.ignored`)."""
     ignored_bytes: int = 0
+    entry: int = field(compare=False, kw_only=True)
+    """Its index in the tree analyzed (the sides compare by their paths)."""
 
 
 def _ratio(part: int, whole: int) -> float:
@@ -109,7 +111,7 @@ class Similar:
 class _Measure:  # pylint: disable=too-few-public-methods
     """The contents shared by two subtrees of an analysis."""
 
-    def __init__(self, analysis: Analysis) -> None:
+    def __init__(self, analysis: Analysis, steps: Steps = NO_STEPS) -> None:
         self.analysis = analysis
         tree, classes = analysis.tree, analysis.classes
         self.size: "array[int]" = classes.bytes[:]
@@ -121,14 +123,18 @@ class _Measure:  # pylint: disable=too-few-public-methods
             if tree.kind[entry] == Kind.DIRECTORY:
                 incomplete.append(entry)
             entry = classes.incomplete.find(1, entry + 1)
-        for entry in reversed(incomplete):  # Children before their parent.
+        steps.start(len(incomplete))
+        for entry in steps.each(reversed(incomplete)):  # Children before their parent.
             children = list(tree.children(entry))
             self.size[entry] = sum(self.size[child] for child in children)
             self.files[entry] = sum(self.files[child] for child in children)
 
-    def shared(self, first: int, second: int) -> tuple[int, int]:  # pylint: disable=too-many-locals
+    def shared(  # pylint: disable=too-many-locals
+        self, first: int, second: int, steps: Steps = NO_STEPS
+    ) -> tuple[int, int]:
         """The bytes and files in common between the subtrees of two disjoint entries: the
-        regular files whose contents are known, by content class."""
+        regular files whose contents are known, by content class (the entries of the smaller
+        subtree counted by ``steps``)."""
         tree, classes, index = self.analysis.tree, self.analysis.classes, self.analysis.index
         end, kind, status, size = tree.end, tree.kind, tree.status, tree.size
         content, unverified = classes.content, classes.unverified
@@ -138,7 +144,7 @@ class _Measure:  # pylint: disable=too-few-public-methods
         file, ok = int(Kind.FILE), int(Status.OK)
         counts = Counter(
             content[entry]
-            for entry in range(small, end[small])
+            for entry in steps.range(small, end[small])
             if kind[entry] == file and status[entry] == ok and size[entry] and not unverified[entry]
         )
         shared = files = 0
@@ -161,6 +167,7 @@ class _Measure:  # pylint: disable=too-few-public-methods
             mounted=_mounted(self.analysis, entry),
             ignored=ignored,
             ignored_bytes=ignored_bytes,
+            entry=entry,
         )
 
 
@@ -180,13 +187,16 @@ def similar(
     min_similarity: float = MIN_SIMILARITY,
     min_size: int = 0,
     limit: int | None = None,
+    hooks: Hooks = NO_HOOKS,
 ) -> list[Similar]:
     """The pairs of similar directories of ``analysis``, by decreasing bytes in common.
 
     A pair is kept when its similarity is at least ``min_similarity`` (0 to 1) and both
-    directories hold at least ``min_size`` bytes; ``limit`` keeps the first ones only.
+    directories hold at least ``min_size`` bytes; ``limit`` keeps the first ones only. The
+    progress is reported to ``hooks`` (phase ``similar``, by passes over the classes and the
+    pairs), whose callback may raise to cancel the search.
     """
-    finder = _SimilarFinder(analysis, min_similarity)
+    finder = _SimilarFinder(analysis, min_similarity, Steps(hooks, "similar"))
     found = finder.find()
     selected = []
     shown: set[tuple[int, int]] = set()
@@ -211,10 +221,11 @@ def similar(
 class _SimilarFinder:
     """Candidate pairs from an inverted index, measured exactly, then their ancestors."""
 
-    def __init__(self, analysis: Analysis, min_similarity: float) -> None:
+    def __init__(self, analysis: Analysis, min_similarity: float, steps: Steps) -> None:
         self.analysis = analysis
         self.threshold = min_similarity
-        self.measure = _Measure(analysis)
+        self.steps = steps
+        self.measure = _Measure(analysis, steps)
         self.measured: dict[tuple[int, int], tuple[int, int]] = {}
         """The bytes and files in common of every pair measured."""
 
@@ -226,20 +237,25 @@ class _SimilarFinder:
 
     def find(self) -> list[tuple[int, int]]:
         """The similar pairs (not under a similar pair of parents), sorted."""
-        size = self.measure.size
+        size, steps = self.measure.size, self.steps
         queue = []
-        for pair, shared in self._candidates().items():
+        candidates = self._candidates()
+        steps.start(len(candidates))
+        for pair, shared in steps.each(candidates.items()):
             # A pair whose smaller side is mostly in the other at the first level: the pair or
             # its ancestors may be similar.
             if shared >= self.threshold * min(size[pair[0]], size[pair[1]]):
                 self.measured[pair] = self.measure.shared(*pair)
                 queue.append(pair)
         queue.sort(reverse=True)  # Pop the first pairs first: deterministic.
+        steps.start()
         while queue:
+            steps.advance()
             queue.extend(self._climb(queue.pop()))
+        steps.start(len(self.measured))
         alike = {
             pair: similarity
-            for pair in self.measured
+            for pair in steps.each(self.measured)
             if (similarity := self.similarity(pair)) >= self.threshold
         }
         hidden = self._hidden(alike)
@@ -297,7 +313,8 @@ class _SimilarFinder:
         parent, order, start, count = tree.parent, index.order, index.start, index.count
         bytes_, kind = classes.bytes, tree.kind
         keys = []
-        for class_id in index.several:
+        self.steps.start(len(index.several))
+        for class_id in self.steps.each(index.several):
             entry = order[start[class_id]]
             if (
                 bytes_[entry] == 0
@@ -311,7 +328,8 @@ class _SimilarFinder:
         pairs: dict[tuple[int, int], int] = {}
         rejected: set[tuple[int, int]] = set()
         inside = self.analysis.masks.inside  # No pair strictly inside a unit.
-        for negative_size, class_id in keys:
+        self.steps.start(len(keys))
+        for negative_size, class_id in self.steps.each(keys):
             first = start[class_id]
             holders = Counter(
                 holder
@@ -373,6 +391,8 @@ class DiffEntry:
     """``directory``, ``file``, ``symlink``, ``special`` or ``unknown``."""
     size: int
     files: int
+    entry: int = field(compare=False, kw_only=True)
+    """Its index in the tree analyzed."""
 
 
 @dataclass(frozen=True)
@@ -430,16 +450,21 @@ class Comparison:  # pylint: disable=too-many-instance-attributes
         return any(difference.change == "unknown" for difference in self.differences)
 
 
-def compare(analysis: Analysis, first: int, second: int) -> Comparison:
+def compare(analysis: Analysis, first: int, second: int, *, hooks: Hooks = NO_HOOKS) -> Comparison:
     """What differs between the directories ``first`` and ``second`` of ``analysis.tree``
-    (neither inside the other)."""
+    (neither inside the other). The progress is reported to ``hooks`` (phase ``compare``: the
+    entries of both directories walked, then the incomplete directories, then the entries of
+    the smaller one), whose callback may raise to cancel the comparison."""
     tree = analysis.tree
     if first == second or tree.end[first] > second >= first or tree.end[second] > first >= second:
         raise ValueError("the directories compared overlap")
-    differ = _Differ(analysis, first, second)
+    steps = Steps(hooks, "compare")
+    steps.start(tree.end[first] - first + tree.end[second] - second)
+    differ = _Differ(analysis, first, second, steps)
     differ.run()
-    measure = _Measure(analysis)
-    shared, shared_files = measure.shared(first, second)
+    measure = _Measure(analysis, steps)
+    steps.start(min(tree.end[first] - first, tree.end[second] - second))
+    shared, shared_files = measure.shared(first, second, steps)
     return Comparison(
         a=measure.side(first),
         b=measure.side(second),
@@ -459,10 +484,11 @@ def _difference_order(difference: Difference) -> tuple[bytes, bytes, str]:
 class _Differ:  # pylint: disable=too-many-instance-attributes,too-few-public-methods
     """The walk of two directories by name, then the matching of what differs by contents."""
 
-    def __init__(self, analysis: Analysis, first: int, second: int) -> None:
+    def __init__(self, analysis: Analysis, first: int, second: int, steps: Steps) -> None:
         self.analysis = analysis
         self.tree = analysis.tree
         self.classes = analysis.classes
+        self.steps = steps
         self.roots = (first, second)
         self.identical = self.identical_files = 0
         self.differences: list[Difference] = []
@@ -531,6 +557,7 @@ class _Differ:  # pylint: disable=too-many-instance-attributes,too-few-public-me
         names_b = {tree.name[child]: child for child in self._children(entry_b)}
         for name in sorted(names_a.keys() | names_b.keys(), key=os.fsencode):
             child_a, child_b = names_a.get(name), names_b.get(name)
+            self.steps.advance((child_a is not None) + (child_b is not None))
             child_path = os.path.join(path, name)
             if child_a is None or child_b is None:
                 side, entry = (1, child_b) if child_a is None else (0, child_a)
@@ -547,7 +574,9 @@ class _Differ:  # pylint: disable=too-many-instance-attributes,too-few-public-me
     def _entry(self, entry: int, path: str) -> DiffEntry:
         tree, classes = self.tree, self.classes
         size = classes.bytes[entry] if tree.status[entry] == Status.OK else 0
-        return DiffEntry(path, KIND_NAMES[Kind(tree.kind[entry])], size, classes.files[entry])
+        return DiffEntry(
+            path, KIND_NAMES[Kind(tree.kind[entry])], size, classes.files[entry], entry=entry
+        )
 
     def _relative(self, side: int, entry: int) -> str:
         """The path of ``entry`` relative to the directory of ``side``."""
@@ -561,7 +590,9 @@ class _Differ:  # pylint: disable=too-many-instance-attributes,too-few-public-me
     def _resolve(  # pylint: disable=too-many-locals
         self, side: int, entry: int, path: str
     ) -> list[Difference]:
-        """What an entry without the same entry at the same path on the other side is."""
+        """What an entry without the same entry at the same path on the other side is (its
+        entries counted by the steps of the comparison, the entry itself being counted by its
+        caller)."""
         tree, classes = self.tree, self.classes
         status = tree.status[entry]
         if status != Status.OK or (tree.kind[entry] == Kind.FILE and classes.unverified[entry]):
@@ -588,6 +619,7 @@ class _Differ:  # pylint: disable=too-many-instance-attributes,too-few-public-me
                 self._children(entry), key=lambda child: os.fsencode(tree.name[child])
             )
             for child in children:
+                self.steps.advance()
                 child_path = os.path.join(path, tree.name[child])
                 child_found = self._resolve(side, child, child_path)
                 # Only in this side as a whole: one difference, for the child itself.
