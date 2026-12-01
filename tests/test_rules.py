@@ -21,6 +21,7 @@ from support import (
     Entry,
     HardLink,
     Unreadable,
+    before_read,
     before_stat,
     record_content_reads,
     run_analysis,
@@ -29,7 +30,7 @@ from support import (
 from pydfm.catalog import Catalog, _IgnoredFiles
 from pydfm.core import analyze
 from pydfm.report import format_text
-from pydfm.rules import Masks, Rules
+from pydfm.rules import IgnoredTotal, Masks, Rules
 from pydfm.scan import Hooks, Kind, Tree
 
 
@@ -455,31 +456,41 @@ def _build(tree: Tree, parent: int, spec: Spec) -> None:
             tree.close(directory)
 
 
+def _key(tree: Tree, root: int, index: int) -> bytes:
+    """The key of the entry ``index`` in a snapshot of ``root`` (its names joined by NUL)."""
+    names = []
+    while index != root:
+        names.append(tree.name[index])
+        index = tree.parent[index]
+    return "\0".join(reversed(names)).encode()
+
+
 @given(
     SPECS,
     st.sampled_from(["/r", "/q/d"]),
     st.lists(st.sampled_from(["a", "b/", "*.c", "/r/*/b", "*/d/x", "x"]), max_size=3, unique=True),
     st.lists(st.sampled_from(["d/", "x", "c*", "/r/b"]), max_size=2, unique=True),
+    st.data(),
 )
 def test_files_of_other_snapshots_are_ignored_as_masks_ignore_them(
-    spec: Spec, root_path: str, ignore: list[str], atomic: list[str]
+    spec: Spec, root_path: str, ignore: list[str], atomic: list[str], data: st.DataObject
 ) -> None:
     """The files of the other snapshots, known by their keys, are ignored by the rules of a scan
-    as :class:`Masks` ignores them in a tree (``catalog._IgnoredFiles``)."""
+    as :class:`Masks` ignores them in a tree (``catalog._IgnoredFiles``), the cache directories
+    included (any directory, the root too, may be tagged)."""
     tree = Tree()
     root = tree.append(-1, root_path, Kind.DIRECTORY)
     _build(tree, root, spec)
     tree.close(root)
-    rules = Rules(tuple(ignore), tuple(atomic))
+    directories = [index for index in range(len(tree)) if tree.kind[index] == Kind.DIRECTORY]
+    tree.tagged = set(data.draw(st.lists(st.sampled_from(directories), unique=True)))
+    tagged = {_key(tree, root, index) for index in tree.tagged}
+    rules = Rules(tuple(ignore), tuple(atomic), data.draw(st.booleans()))
     masks = Masks(tree, rules)
-    ignored = _IgnoredFiles(rules)
+    ignored = _IgnoredFiles(rules, lambda root_id, key: root_id == 1 and key in tagged)
     for index in range(len(tree)):
         if tree.kind[index] == Kind.FILE:
-            names, entry = [], index
-            while entry != root:
-                names.append(tree.name[entry])
-                entry = tree.parent[entry]
-            key = "\0".join(reversed(names)).encode()
+            key = _key(tree, root, index)
             assert ignored(1, root_path, key) == bool(masks.ignored[index]), tree.path(index)
 
 
@@ -675,6 +686,163 @@ def test_configured_atomic_rules(tree: TreeBuilder) -> None:
     assert not [path for path in result.claimed_paths() if path.startswith(libraries)]
     assert result.claimed("c/list.photoslibrary", "d/list.photoslibrary")
     assert result.unit_members == frozenset()
+
+
+# CACHE DIRECTORIES (CACHEDIR.TAG) ############################################
+
+CARGO_TAG = (
+    "Signature: 8a477f597d28d172789f06886806bc55\n"
+    "# This file is a cache directory tag created by cargo.\n"
+    "# For information about cache directory tags see https://bford.info/cachedir/\n"
+)
+CRATE: dict[str, Entry] = {
+    "Cargo.toml": '[package]\nname = "crate"\nversion = "0.1.0"\n',
+    "src": {"main.rs": 'fn main() {\n    println!("hello");\n}\n'},
+}
+ELF = b"\x7fELF" + bytes(60)
+TARGET: dict[str, Entry] = {
+    "target": {
+        "CACHEDIR.TAG": CARGO_TAG,
+        ".rustc_info.json": '{"rustc_fingerprint": 1}',
+        "debug": {"crate": ELF, "crate.d": "target/debug/crate: src/main.rs\n"},
+    }
+}
+"""What ``cargo build`` adds to :data:`CRATE`: a cache directory, tagged."""
+BUILD: dict[str, Entry] = {"build": {"notes.txt": "the only copy of these notes\n"}}
+"""A directory named like a cache, but not one (no tag)."""
+
+
+def test_cache_directories_are_ignored(tree: TreeBuilder) -> None:
+    """With the rule ``ignore_cache_tags``, a directory holding a valid ``CACHEDIR.TAG`` is
+    ignored, as an ignore pattern would ignore it: here a ``target/`` of cargo, while a
+    ``build/`` without tag is compared (its name cannot tell it from a precious one)."""
+    base = tree({"c1": CRATE, "c2": merged(CRATE, TARGET), "c3": merged(CRATE, BUILD)})
+    assert not run_analysis(base, ["c1", "c2"]).claimed("c1", "c2")  # Without the rule.
+    result = run_analysis(base, ["c1", "c2"], ignore_cache_tags=True)
+    group = frozenset({"c1", "c2"})
+    assert result.dir_groups == [group]
+    assert result.labels[group] == {"names-identical"}
+    assert result.sizes[group] == size_of(CRATE)
+    assert result.ignored == {"c2": (1, size_of(TARGET))}
+    assert result.ignored_totals == {None: (1, size_of(TARGET))}
+    assert result.where("c2/target")[0] == result.where("c2/target/CACHEDIR.TAG")[0] == "ignored"
+    assert not result.errors and not result.partial
+    assert "Rules: ignoring cache directories (CACHEDIR.TAG); atomic units" in result.report
+    assert "  cache directories (CACHEDIR.TAG): 1 entry of " in result.report
+    other = run_analysis(base, ["c1", "c3"], ignore_cache_tags=True)
+    assert not other.claimed("c1", "c3")
+    assert other.where("c3/build")[0] == "ok"
+
+
+def test_cache_directories_count_after_the_patterns(tree: TreeBuilder) -> None:
+    """The rule of the cache directories comes after the patterns: a tagged directory that a
+    pattern matches counts for the pattern (``.pytest_cache/`` holds a tag)."""
+    base = tree({"c1": merged(CRATE, TARGET, {".pytest_cache": PYTEST_CACHE}), "c2": CRATE})
+    result = run_analysis(base, ["c1", "c2"], ignore=[".pytest_cache/"], ignore_cache_tags=True)
+    assert result.claimed("c1", "c2")
+    assert result.ignored_totals == {
+        ".pytest_cache/": (1, size_of(PYTEST_CACHE)),
+        None: (1, size_of(TARGET)),
+    }
+
+
+def test_cache_tags_of_roots_and_units(tree: TreeBuilder) -> None:
+    """As for the patterns, a tagged root is not ignored, nor a tagged directory inside an atomic
+    unit (the rules do not apply there); a tagged unit is ignored (an ignore rule wins)."""
+    cache: dict[str, Entry] = {"CACHEDIR.TAG": CACHEDIR_TAG, "data.bin": "cached data\n"}
+    repository: dict[str, Entry] = {"HEAD": "ref: refs/heads/main\n", "cache": cache}
+    base = tree(
+        {
+            "a": cache,
+            "b": cache,
+            "r1": {".git": repository, "x.txt": "x\n"},
+            "r2": {".git": merged(repository, {"cache": {"more": "more\n"}}), "x.txt": "x\n"},
+            "r3": {"x.git": cache, "x.txt": "x\n"},
+            "r4": {"x.txt": "x\n"},
+        }
+    )
+    result = run_analysis(base, ["a", "b", "r1", "r2", "r3", "r4"], ignore_cache_tags=True)
+    assert result.claimed("a", "b")
+    assert result.where("r1/.git/cache")[0] == "ok"
+    assert not result.claimed("r1", "r2")  # Their units differ by their caches.
+    assert result.where("r3/x.git")[0] == "ignored"
+    assert result.claimed("r3", "r4")
+
+
+def test_cache_tags_are_read_with_the_rule_only(
+    tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the rule, a scan does not read the tags (here, of a unique size); with it, it
+    reads them, but not the files of the cache directories (here, one of the size of two files
+    compared)."""
+    spec: dict[str, Entry] = {
+        "c1": {
+            "data.bin": "same size\n",
+            "target": {"CACHEDIR.TAG": CACHEDIR_TAG, "o": "other!!!!\n"},
+        },
+        "c2": {"data.bin": "same size\n"},
+    }
+    reads = record_content_reads(monkeypatch)
+    base = tree({"without": spec, "with": spec}).resolve()
+    run_analysis(base, ["without/c1", "without/c2"])
+    run_analysis(base, ["with/c1", "with/c2"], ignore_cache_tags=True)
+    assert sorted(os.path.relpath(path, base) for path in reads) == [
+        "with/c1/data.bin",
+        "with/c1/target/CACHEDIR.TAG",
+        "with/c2/data.bin",
+        "without/c1/data.bin",
+        "without/c1/target/o",
+        "without/c2/data.bin",
+    ]
+
+
+def test_cache_tag_changed_during_the_scan(
+    tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tag that changes while it is read (I5) does not make its directory a cache: the tag is
+    ``changed``, its directories incomplete, the run partial."""
+    base = tree({"c1": merged(CRATE, TARGET), "c2": CRATE}).resolve()
+    tag = base / "c1" / "target" / "CACHEDIR.TAG"
+
+    def rewrite(path: str) -> None:
+        if path == str(tag):
+            time.sleep(0.05)  # The next clock tick.
+            tag.write_text(CARGO_TAG.upper())
+
+    before_read(monkeypatch, rewrite)
+    result = run_analysis(base, ["c1", "c2"], ignore_cache_tags=True)
+    assert not result.claimed("c1", "c2")
+    assert result.partial
+    assert result.errors == [
+        "c1/target/CACHEDIR.TAG: changed: changed between its listing and its reading"
+    ]
+
+
+def test_analysis_with_other_cache_rule_than_its_scan(tree: TreeBuilder) -> None:
+    """A scan without the rule does not read the tags: an analysis with the rule compares the
+    cache directories of its snapshots, and says so. A scan with the rule does not read the
+    files of the cache directories: an analysis without it sees them as never hashed
+    (unverified when their size is shared), naming the rules of the scan."""
+    base = tree({"c1": merged(CRATE, TARGET), "c2": merged(CRATE, {"bin": {"crate": ELF}})})
+    base = base.resolve()
+    paths = [base / "c1", base / "c2"]
+    elf = {str(base / "c1" / "target" / "debug" / "crate"), str(base / "c2" / "bin" / "crate")}
+    with Catalog(":memory:") as catalog:
+        catalog.scan(paths, hooks=Hooks(clock=settled))
+        analysis = catalog.analyze(paths, ignore_cache_tags=True)
+    assert [{member.path for member in group.members} for group in analysis.groups].count(elf)
+    assert analysis.ignored_totals == (IgnoredTotal(None, 0, 0),)
+    note = "scanned with other rules: ignoring nothing; CACHEDIR.TAG not read, its cache "
+    assert format_text(analysis).count(f"{note}directories are compared)\n") == 2
+    with Catalog(":memory:") as catalog:
+        catalog.scan(paths, ignore_cache_tags=True, hooks=Hooks(clock=settled))
+        same = catalog.analyze(paths, ignore_cache_tags=True)
+        other = catalog.analyze(paths)
+    assert not same.partial and same.ignored_totals == (IgnoredTotal(None, 1, size_of(TARGET)),)
+    assert other.partial and other.stats.unverified_files == 2
+    not_hashed = [issue.detail for issue in other.issues if issue.kind == "not-hashed"]
+    assert len(not_hashed) == 2
+    assert all("which ignored cache directories (CACHEDIR.TAG)" in text for text in not_hashed)
 
 
 def test_specifications_are_merged() -> None:

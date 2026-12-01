@@ -45,7 +45,8 @@ def test_full_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         '[scan]\nexclude = [".git", "*.tmp"]\ncross_mounts = true\nmode = "preview"\n'
         'inventory = ["~/backup", "/media/disk"]\n'
         '[report]\nmin_size = "1 MiB"\n'
-        '[rules]\nignore = ["__pycache__/", "*.py[co]"]\natomic = ["*.photoslibrary/"]\n'
+        '[rules]\nignore = ["__pycache__/", "*.py[co]"]\nignore_cache_tags = true\n'
+        'atomic = ["*.photoslibrary/"]\n'
     )
     assert load_config(str(path)) == Config(
         catalog="/home/u/catalog.sqlite",
@@ -55,6 +56,7 @@ def test_full_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         mode="preview",
         inventory=("/home/u/backup", "/media/disk"),
         ignore=("__pycache__/", "*.py[co]"),
+        ignore_cache_tags=True,
         atomic=("*.photoslibrary/",),
     )
 
@@ -72,6 +74,7 @@ def test_full_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         ("[report]\nmin_size = 'lots'", "invalid size"),
         ("[rules]\nignore = '*.pyc'", r"\[rules\] ignore must be a list of strings"),
         ("[rules]\natomic = [1]", r"\[rules\] atomic must be a list of strings"),
+        ("[rules]\nignore_cache_tags = 1", r"\[rules\] ignore_cache_tags must be true or false"),
         ("[rules]\nignored = []", r"unknown key in \[rules\]: ignored"),
         ("scan = 1", r"\[scan\] must be a table"),
         ("[scan", "cannot read the configuration file"),

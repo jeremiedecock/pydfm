@@ -17,10 +17,12 @@
 
     [rules]                              # PLAN.md 2.3.10, see pydfm.rules
     ignore = ["__pycache__/", "*.py[co]", ".mypy_cache/", ".pytest_cache/", ".ruff_cache/"]
+    ignore_cache_tags = false            # true: directories with a valid CACHEDIR.TAG too
     atomic = ["*.photoslibrary/"]        # added to the built-in *.git, .hg, .svn and .bzr
 
 The options of the command line take precedence (``--exclude``, ``--ignore`` and ``--atomic``
-add patterns to these, ``--no-ignore`` drops the ignore rules of the file).
+add patterns to these, ``--ignore-cache-tags`` sets ``ignore_cache_tags``, ``--no-ignore``
+drops the ignore rules of the file, ``ignore_cache_tags`` included).
 """
 
 __all__ = ["Config", "ConfigError", "default_config_path", "load_config", "parse_size"]
@@ -55,6 +57,8 @@ class Config:  # pylint: disable=too-many-instance-attributes
     """Directories whose roots are inventoried by default (backups, disks to unplug)."""
     ignore: tuple[str, ...] = ()
     """The ignore rules (:class:`~pydfm.rules.Rules`)."""
+    ignore_cache_tags: bool = False
+    """Whether the directories holding a valid ``CACHEDIR.TAG`` are ignored too."""
     atomic: tuple[str, ...] = ()
     """The atomic rules, added to the built-in ones (:class:`~pydfm.rules.Rules`)."""
 
@@ -144,7 +148,10 @@ def _parse(data: dict[str, Any]) -> Config:
     if mode is not None and mode not in MODES:
         raise ValueError(f"[scan] mode must be one of {', '.join(MODES)}")
     report = _table(data, "report", {"min_size"})
-    rules = _table(data, "rules", {"ignore", "atomic"})
+    rules = _table(data, "rules", {"ignore", "ignore_cache_tags", "atomic"})
+    ignore_cache_tags = rules.get("ignore_cache_tags", False)
+    if not isinstance(ignore_cache_tags, bool):
+        raise TypeError("[rules] ignore_cache_tags must be true or false")
     return Config(
         catalog=None if catalog is None else os.path.expanduser(catalog),
         exclude=exclude,
@@ -153,6 +160,7 @@ def _parse(data: dict[str, Any]) -> Config:
         mode=mode,
         inventory=tuple(os.path.expanduser(path) for path in _strings(scan, "scan", "inventory")),
         ignore=_strings(rules, "rules", "ignore"),
+        ignore_cache_tags=ignore_cache_tags,
         atomic=_strings(rules, "rules", "atomic"),
     )
 

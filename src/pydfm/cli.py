@@ -8,8 +8,8 @@ that may have a copy),
 ``report`` (the duplicates among what the catalog knows), ``similar`` (the pairs of similar
 directories), ``diff`` (what differs between two directories), ``where`` (every copy of some
 files or directories) and ``forget`` (remove roots from the catalog). The rules of PLAN.md
-2.3.10 (the ``[rules]`` of the configuration, ``--ignore``, ``--no-ignore`` and ``--atomic``)
-apply to all of them but ``forget``.
+2.3.10 (the ``[rules]`` of the configuration, ``--ignore``, ``--ignore-cache-tags``,
+``--no-ignore`` and ``--atomic``) apply to all of them but ``forget``.
 """
 
 __all__ = [
@@ -186,9 +186,18 @@ def build_parser() -> argparse.ArgumentParser:
         "rules of the configuration; repeatable)",
     )
     rules.add_argument(
+        "--ignore-cache-tags",
+        action="store_true",
+        help="analyze the directories holding a valid CACHEDIR.TAG file (caches, "
+        "https://bford.info/cachedir/) as if they had been deleted, as --ignore does; a scan "
+        "reads these files (their first 43 bytes) only with this rule (ignore_cache_tags in "
+        "the configuration)",
+    )
+    rules.add_argument(
         "--no-ignore",
         action="store_true",
-        help="drop the ignore rules of the configuration (those of --ignore still apply)",
+        help="drop the ignore rules of the configuration, ignore_cache_tags included (those of "
+        "--ignore and --ignore-cache-tags still apply)",
     )
     rules.add_argument(
         "--atomic",
@@ -351,7 +360,8 @@ def _catalog_path(args: argparse.Namespace, config: Config) -> str:
 def _rules(args: argparse.Namespace, config: Config) -> Rules:
     """The rules of the configuration and of the options."""
     ignore = () if args.no_ignore else config.ignore
-    return Rules((*ignore, *args.ignore), (*config.atomic, *args.atomic))
+    cache_tags = args.ignore_cache_tags or (config.ignore_cache_tags and not args.no_ignore)
+    return Rules((*ignore, *args.ignore), (*config.atomic, *args.atomic), cache_tags)
 
 
 def _write(output: str) -> None:
@@ -383,6 +393,7 @@ def _scan(args: argparse.Namespace, config: Config) -> int:
                 hooks=Hooks(progress=progress),
                 ignore=rules.ignore,
                 atomic=rules.atomic,
+                ignore_cache_tags=rules.ignore_cache_tags,
             )
         finally:
             progress.clear()
@@ -394,7 +405,12 @@ def _analyze(args: argparse.Namespace, config: Config, paths: Sequence[str] | No
     """The analysis of ``paths`` (or of the whole catalog) under the rules of the options."""
     rules = _rules(args, config)
     with Catalog(_catalog_path(args, config), readonly=True) as catalog:
-        return catalog.analyze(paths, ignore=rules.ignore, atomic=rules.atomic)
+        return catalog.analyze(
+            paths,
+            ignore=rules.ignore,
+            atomic=rules.atomic,
+            ignore_cache_tags=rules.ignore_cache_tags,
+        )
 
 
 def _report(args: argparse.Namespace, config: Config) -> int:
@@ -454,7 +470,12 @@ def _diff(args: argparse.Namespace, config: Config) -> int:
 def _where(args: argparse.Namespace, config: Config) -> int:
     rules = _rules(args, config)
     with Catalog(_catalog_path(args, config), readonly=True) as catalog:
-        locations = catalog.locate(args.paths, ignore=rules.ignore, atomic=rules.atomic)
+        locations = catalog.locate(
+            args.paths,
+            ignore=rules.ignore,
+            atomic=rules.atomic,
+            ignore_cache_tags=rules.ignore_cache_tags,
+        )
     if args.json:
         _write_json(locations_to_json(locations, rules=rules))
     else:

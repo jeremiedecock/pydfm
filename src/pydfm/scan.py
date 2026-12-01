@@ -26,9 +26,15 @@ user (:class:`Excludes`, shell :class:`Patterns`), which are recorded but never 
 entered. An entry without status (excluded, or whose ``lstat`` failed) is a directory when
 its listing says so, of an unknown kind otherwise. The scan never writes to the scanned trees:
 files and directories are opened with ``O_NOATIME`` when allowed.
+
+When asked (the rule ``ignore_cache_tags`` of PLAN.md 2.3.10), the scan also reads the first
+bytes of every regular file named :data:`CACHE_TAG` (:func:`read_cache_tag`, with the checks
+of I5): the directories holding a valid one are caches (:attr:`Tree.tagged`).
 """
 
 __all__ = [
+    "CACHE_TAG",
+    "CACHE_TAG_SIGNATURE",
     "HASH_NAME",
     "PARTIAL_BLOCK",
     "ContentError",
@@ -54,6 +60,7 @@ __all__ = [
     "possible_aliases",
     "partial_input",
     "partial_name",
+    "read_cache_tag",
     "read_digest",
     "read_digests",
     "read_mounts",
@@ -112,6 +119,14 @@ def partial_input(content: bytes) -> bytes:
 
 def _partial_digest(data: bytes) -> bytes:
     return hashlib.new(HASH_NAME, data).digest()[:PARTIAL_DIGEST_SIZE]
+
+
+CACHE_TAG = "CACHEDIR.TAG"
+"""The name of the file tagging a cache directory (the Cache Directory Tagging Specification,
+https://bford.info/cachedir/, written by pytest, mypy, ruff and cargo, among others)."""
+
+CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+"""What a valid :data:`CACHE_TAG` starts with (43 bytes, anything may follow)."""
 
 
 # File systems that can be mounted twice with different device numbers (network and FUSE
@@ -347,6 +362,9 @@ class Tree:  # pylint: disable=too-many-instance-attributes
     """The first directory entered on each device (``st_dev``)."""
     detail: dict[int, str] = field(default_factory=dict)
     """What happened to each entry whose status is not OK."""
+    tagged: set[int] = field(default_factory=set)
+    """The directories holding a valid :data:`CACHE_TAG` (known only when the scan read the
+    tags: :func:`scan` with ``cache_tags``)."""
 
     def __len__(self) -> int:
         return len(self.name)
@@ -785,11 +803,16 @@ class _Frame:
     ctime_ns: int
 
 
-class _Scanner:  # pylint: disable=too-many-instance-attributes,too-few-public-methods
+class _Scanner:  # pylint: disable=too-many-instance-attributes
     """The state of one :func:`scan`."""
 
-    def __init__(
-        self, mounts: list[Mount] | None, cross_mounts: bool, hooks: Hooks, excludes: Excludes
+    def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        mounts: list[Mount] | None,
+        cross_mounts: bool,
+        hooks: Hooks,
+        excludes: Excludes,
+        cache_tags: bool = False,
     ) -> None:
         self.tree = Tree()
         self.mounts = mounts
@@ -797,12 +820,16 @@ class _Scanner:  # pylint: disable=too-many-instance-attributes,too-few-public-m
         self.cross_mounts = cross_mounts
         self.hooks = hooks
         self.excludes = excludes
+        self.cache_tags = cache_tags
+        """Whether to read the :data:`CACHE_TAG` files (:attr:`Tree.tagged`)."""
         self.directories: dict[tuple[int, int], int] = {}
         """Directories entered, by ``(st_dev, st_ino)`` (aliases)."""
         self.inodes: dict[tuple[int, int], int] = {}
         """Regular files, by ``(st_dev, st_ino)``: their first entry (hard links)."""
         self.crossed: list[str] = []
         """Mount points entered."""
+        self.tag_failures: dict[int, ContentError] = {}
+        """The tags that could not be read, by first link (their hard links share it)."""
 
     def scan_root(self, path: str, real_path: str) -> Root:
         """Scan the tree of one root."""
@@ -870,7 +897,34 @@ class _Scanner:  # pylint: disable=too-many-instance-attributes,too-few-public-m
             other = self.directories.get((st.st_dev, st.st_ino))
             if other is not None:
                 tree.set_status(index, Status.ALIAS, f"same directory as {tree.path(other)}")
+        elif self.cache_tags and kind == Kind.FILE and listed.name == CACHE_TAG:
+            self._read_tag(index, parent, path, st)
         return index
+
+    def _read_tag(self, index: int, parent: int, path: str, st: os.stat_result) -> None:
+        """Read the regular file ``index``, a :data:`CACHE_TAG` of the directory ``parent``
+        (PLAN.md I5): if it fails, the file gets the status of the failure (at the end of the
+        scan: with its hard links)."""
+        if self.tree.status[index] != Status.OK or st.st_size < len(CACHE_TAG_SIGNATURE):
+            return  # Not a file that can be read (a mount point...), or too short.
+        if self.hooks.before_open is not None:
+            self.hooks.before_open(path)
+        try:
+            if read_cache_tag(path, FileState.of(st)):
+                self.tree.tagged.add(parent)
+        except ContentError as error:
+            self.tag_failures[self.tree.first_link[index]] = error
+
+    def record_tag_failures(self) -> None:
+        """Set the status of the tags that could not be read (hard links share it)."""
+        if not self.tag_failures:
+            return
+        tree = self.tree
+        for index in range(len(tree)):
+            if tree.kind[index] == Kind.FILE:
+                failure = self.tag_failures.get(tree.first_link[index])
+                if failure is not None:
+                    tree.set_status(index, failure.status, failure.detail)
 
     def _is_mount_point(self, path: str, st: os.stat_result, parent: int) -> bool:
         if self.mount_points is None:  # No mountinfo: fall back to device changes.
@@ -980,16 +1034,19 @@ def scan(  # pylint: disable=too-many-arguments
     hooks: Hooks = NO_HOOKS,
     mounts: list[Mount] | None = None,
     excludes: Excludes = NO_EXCLUDES,
+    cache_tags: bool = False,
 ) -> Tree:
     """Scan the directory trees rooted at ``roots`` (file contents are not read).
 
     Mount points below the roots are entered only if ``cross_mounts`` is true; ``mounts``
     defaults to :func:`read_mounts`. The entries matching ``excludes`` are recorded as
-    excluded, and neither stat'ed nor entered.
+    excluded, and neither stat'ed nor entered. With ``cache_tags``, the first bytes of the
+    regular files named :data:`CACHE_TAG` are read (:func:`read_cache_tag`): the directories
+    holding a valid one are :attr:`Tree.tagged`.
     """
     if mounts is None:
         mounts = read_mounts()
-    scanner = _Scanner(mounts, cross_mounts, hooks, excludes)
+    scanner = _Scanner(mounts, cross_mounts, hooks, excludes, cache_tags)
     tree = scanner.tree
     given = [os.fspath(root) for root in roots]
     real_paths = [os.path.realpath(path) for path in given]
@@ -1002,6 +1059,7 @@ def scan(  # pylint: disable=too-many-arguments
             tree.roots.append(Root(path, real_path, relation, other=real_paths[covering]))
         else:
             tree.roots.append(scanner.scan_root(path, real_path))
+    scanner.record_tag_failures()
     if mounts is not None:
         _check_aliased_mounts(tree, mounts, scanner.crossed)
     return tree
@@ -1145,6 +1203,26 @@ def read_partial(path: str, expected: FileState, block: int | None = None) -> by
         _advise(fd, os.POSIX_FADV_DONTNEED)
         os.close(fd)
     return _partial_digest(head + tail)
+
+
+def read_cache_tag(path: str, expected: FileState) -> bool:
+    """Whether the regular file at ``path`` starts with :data:`CACHE_TAG_SIGNATURE`: only
+    these bytes are read, with the checks of :func:`read_digests` (which raise
+    :class:`ContentError`)."""
+    size = len(CACHE_TAG_SIGNATURE)
+    if expected.size < size:
+        return False
+    fd = _open_file(path, expected)
+    try:
+        head = os.pread(fd, size, 0)
+        if len(head) != size or FileState.of(os.fstat(fd)) != expected:
+            raise ContentError(Status.CHANGED, "changed while it was read")
+    except OSError as error:
+        raise ContentError(_status_of(error), _detail(error)) from error
+    finally:
+        _advise(fd, os.POSIX_FADV_DONTNEED)
+        os.close(fd)
+    return head == CACHE_TAG_SIGNATURE
 
 
 def files_to_hash(tree: Tree, first: int = 0, stop: int | None = None) -> list[int]:

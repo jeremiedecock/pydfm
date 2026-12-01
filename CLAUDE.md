@@ -45,9 +45,9 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
   dormant from 2017 (version `3.0.dev3`) to 2026, now being revived as version `4.0`
   (`4.0.dev0`; phases 0 to 4 of `PLAN.md` done: safety net and modernization, a correct
   read-only analyzer, the catalog and incremental scans, scale and speed (whose measurements on
-  the developer's real disks remain to be made), then similarity and containment; phase 4b,
-  ignored entries and atomic units: its tests, its analysis and its interfaces done, its
-  optional step `CACHEDIR.TAG` to do). Published on PyPI as `pydfm`
+  the developer's real disks remain to be made), then similarity and containment, and phase
+  4b, ignored entries and atomic units, with the cache directories of `CACHEDIR.TAG`; next:
+  phase 5a, the TUI). Published on PyPI as `pydfm`
   (only the 3.0 development versions of 2016 so far; release procedure in `docs/developer.rst`),
   source on GitHub
   (`jeremiedecock/pydfm`, branch `master`). MIT license.
@@ -59,13 +59,13 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 
 | Path | Role |
 |---|---|
-| `src/pydfm/scan.py` | The facts: `scan()` walks the trees into a `Tree` (parallel arrays, one entry per path in preorder; digests in `Digests` buffers), `read_digests()` and `read_partial()` read a file (I5 protocol); roots, aliases, mount points (`/proc/self/mountinfo`), statuses and `Issue`s; the shell `Patterns` (by name or absolute path, a trailing `/` for directories) of the `Excludes` and of the rules. |
-| `src/pydfm/rules.py` | The rules of PLAN.md 2.3.10: `Rules` (ignore and atomic patterns, `BUILTIN_ATOMIC`), and the `Masks` of a `Tree`: the ignored entries and the atomic units, as ranges of the preorder (`ranges()`), the ignored entries counted by rule (`totals()`, `ignored_in()`) and the directories holding them (`holders()`); the names matched together (joined by NUL, searched for a literal fragment of each pattern). |
+| `src/pydfm/scan.py` | The facts: `scan()` walks the trees into a `Tree` (parallel arrays, one entry per path in preorder; digests in `Digests` buffers), `read_digests()` and `read_partial()` read a file (I5 protocol), `read_cache_tag()` the head of a `CACHEDIR.TAG` (with `cache_tags`: the directories holding a valid one are `Tree.tagged`); roots, aliases, mount points (`/proc/self/mountinfo`), statuses and `Issue`s; the shell `Patterns` (by name or absolute path, a trailing `/` for directories) of the `Excludes` and of the rules. |
+| `src/pydfm/rules.py` | The rules of PLAN.md 2.3.10: `Rules` (ignore and atomic patterns, `ignore_cache_tags`, `BUILTIN_ATOMIC`), and the `Masks` of a `Tree`: the ignored entries (the tagged directories too, with `ignore_cache_tags`) and the atomic units, as ranges of the preorder (`ranges()`), the ignored entries counted by rule (`totals()`, `ignored_in()`) and the directories holding them (`holders()`); the names matched together (joined by NUL, searched for a literal fragment of each pattern). |
 | `src/pydfm/contents.py` | Which files are read, and how: `read_contents()` (the I/O funnel: size groups, heads and tails, full hashes; the modes `preview`, `analysis`, `inventory`; the *externals*, files of other snapshots compared too; `files`, the files classified), reader processes per physical device, FIEMAP order on hard disks. |
 | `src/pydfm/devices.py` | The storage of a file system (`device_of()`: hdd, ssd, nvme or unknown, from mountinfo and sysfs), the `PROFILES` (readers, whole-read limit) and `ReadPolicy` (overrides). |
 | `src/pydfm/core.py` | The analysis: `analyze_tree(tree, rules)` returns an `Analysis` (plain data): exact classes, groups at their distinct positions, hard links, empty items, statistics, the containment (`Containment`, and the `Redundant` directories whose contents all, or almost all, exist elsewhere), the entries of every class (`ClassIndex`), the ignored entries as if deleted and the atomic units as single contents (2.3.10); `analyze()` scans and reads in memory first (no catalog); `locate()` lists every copy of one entry. |
 | `src/pydfm/compare.py` | `similar()`: the pairs of similar directories (byte-weighted Jaccard of their recursive contents; candidates from an inverted index, then their pairs of ancestors); `compare()`: what differs between two directories (renamed, modified, only in one, unknown). |
-| `src/pydfm/catalog.py` | The catalog (SQLite, schema version 3): `Catalog.scan()` (walk, reuse the valid digests, find the externals, read what the funnel needs with checkpoints but what the rules ignore, store the snapshots with their rules), `analyze()` and `locate()` (load snapshots into a `Tree`, analyze them under the rules), `forget()`. |
+| `src/pydfm/catalog.py` | The catalog (SQLite, schema version 3): `Catalog.scan()` (walk, reuse the valid digests, find the externals, read what the funnel needs with checkpoints but what the rules ignore, store the snapshots with their rules and the directories tagged as caches), `analyze()` and `locate()` (load snapshots into a `Tree`, analyze them under the rules), `forget()`. |
 | `src/pydfm/volumes.py` | Volume identification: `identify_volume()` (file-system UUID by `FS_IOC_GETFSUUID` or udev, path inside the file system, whether inode numbers are stable). |
 | `src/pydfm/config.py` | The TOML configuration file (`$XDG_CONFIG_HOME/pydfm/config.toml`: `catalog`, `[scan]`, `[report]`, `[rules]`) and `parse_size()`. |
 | `src/pydfm/report.py` | Every report states the rules in effect. `format_text()` (paths escaped by `quote()`) and `to_json()` of an `Analysis`; `format_scan()`; `format_similar()` and `similar_to_json()`; `format_comparison()` and `comparison_to_json()` (diff); `format_locations()` and `locations_to_json()` (where). |
@@ -147,7 +147,10 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 
 The rules (`rules.py`, PLAN.md 2.3.10), applied by `analyze_tree()` first: `Masks(tree,
 rules)` marks the *ignored* entries (matching an ignore rule, below one, or directories holding
-only ignored entries; never a root, never inside a unit) and the *atomic units* (matching an
+only ignored entries; never a root, never inside a unit; with `ignore_cache_tags`, a rule after
+the patterns, the directories of `Tree.tagged` too: a scan with this rule reads the first 43
+bytes of every regular file `CACHEDIR.TAG` (I5), and the catalog flags the directories holding
+a valid one in `node.extra`) and the *atomic units* (matching an
 atomic rule, built in `*.git`, `.hg`, `.svn`, `.bzr`; not ignored, not inside a unit), as
 ranges of the preorder; the names are matched together (joined by NUL by chunks, `str.find` of
 a literal fragment of each pattern, then `fnmatch` on the candidates), the paths only below the
@@ -166,9 +169,11 @@ redundant, the witnesses inside one are shown as the unit. A scan does not read 
 its rules ignore (`files_to_read()`: the files compared, `compared_files()`, or every one in
 inventory mode), and leaves the files of the other snapshots that they ignore out of its
 externals (`_IgnoredFiles`); its rules are recorded with its snapshots (`Root.rules`, merged
-when a scan replaces a part of a snapshot), and an analysis with other rules sees the files
-that they ignored as never hashed (its `not-hashed` issue and the root name the rules of the
-scan). The issues of the ignored entries never make a scan nor an analysis partial.
+when a scan replaces a part of a snapshot; `ignore_cache_tags` only if both had it, as it also
+says that the tags were read), and an analysis with other rules sees the files that they
+ignored as never hashed (its `not-hashed` issue and the root name the rules of the scan), or,
+with `ignore_cache_tags` over a scan without it, compares its cache directories (the root says
+so). The issues of the ignored entries never make a scan nor an analysis partial.
 
 The catalog (`catalog.py`, schema in `_SCHEMA`, `PRAGMA user_version` 3, migrated from 1 and
 2 by the first scan) adds, around steps 1 and 2: the volume of every device met (`volumes.py`: key `uuid:UUID`, paths inside the file
@@ -220,8 +225,8 @@ invisible characters, undecodable bytes as `\xNN`). The order is deterministic.
 `pydfm similar [--json] [--min-similarity PERCENT] [--min-size SIZE] [--limit N] [PATH...]`,
 `pydfm diff [--json] DIR_A DIR_B`, `pydfm where [--json] PATH...`,
 `pydfm forget ROOT...`, each with `--catalog PATH` and `--config PATH`, all but `forget` with
-the rules `--ignore PATTERN`, `--no-ignore` (drops those of the configuration) and
-`--atomic PATTERN` (`[rules]` of the configuration). Exit status: 0 complete
+the rules `--ignore PATTERN`, `--ignore-cache-tags`, `--no-ignore` (drops those of the
+configuration) and `--atomic PATTERN` (`[rules]` of the configuration). Exit status: 0 complete
 (nothing found), 1 duplicates, similar pairs, differences or copies found, 2 usage or internal
 error (a top-level handler prints the traceback), 3 partial (some issue other than a mount point
 not entered or an excluded entry, e.g. unverified files; for `where`, also never-hashed files of
@@ -260,7 +265,7 @@ when it is a terminal. Only `scan` and `forget` write, and only to the catalog; 
 | `oracle.py`, `test_oracle.py` | A brute-force oracle (content and layout classes, collapsed positions of 2.3.4, containment of 2.3.5, contents shared by two directories, ignored entries and atomic units of 2.3.10) and Hypothesis properties against it (claims, completeness, collapsing, containment, redundant directories, similarity, differences, ignored entries analyzed as if deleted, units reported whole: all hold); the analysis loaded from a catalog equals the analysis of the scan in memory. |
 | `test_golden.py`, `golden/` | Golden text reports of `tests/data/test1` … `test6` (paths relative to `tests/data`). |
 | `test_scale.py` | Synthetic scale tests under time limits (marker `scale`); `test_analysis_at_scale` and `test_rules_at_scale` (the cost of the rules, on a tree holding caches and repositories) take `PYDFM_SCALE_FILES` files (10⁵ by default; 10⁷: about 90 s and 5 GiB each). |
-| `test_rules.py` | Ignored entries and atomic units (PLAN.md 2.3.10): the two motivating cases (generated files, clones of one repository), the rules, the names matched together as one by one, the scans not reading the ignored files, analyses with other rules than their scans. |
+| `test_rules.py` | Ignored entries and atomic units (PLAN.md 2.3.10): the two motivating cases (generated files, clones of one repository), the rules, the names matched together as one by one, the scans not reading the ignored files, analyses with other rules than their scans, the cache directories (`CACHEDIR.TAG`). |
 | `test_compare.py` | Similar directories (threshold, exclusions, climbing, pairs shown once) and the differences between two directories (each kind of change), with their reports. |
 | `test_contents.py` | The funnel (`small_blocks` fixture: heads and tails of 4 bytes), the modes, the externals, unplugged volumes, the migration of version 1, reader processes (`processes` fixture), devices on a fake sysfs. |
 | `test_catalog.py` | The catalog with the real clock or `settled()`: digests reused or not (racy rule, A9, moved files by key type), interrupted and crashed scans resuming, snapshots replaced or spliced, moves between scans, volumes mounted elsewhere or unplugged, excludes, the rules of the scans (recorded, merged, the ignored files of other snapshots not read), `locate()`, versions. |

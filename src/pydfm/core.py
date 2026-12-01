@@ -343,16 +343,17 @@ def analyze(  # pylint: disable=too-many-arguments
     hooks: Hooks = NO_HOOKS,
     ignore: Sequence[str] = (),
     atomic: Sequence[str] = (),
+    ignore_cache_tags: bool = False,
 ) -> Analysis:
     """Find the duplicated files and directories of the trees rooted at ``roots``.
 
     The trees are only read: what the classes need (``mode``: see :mod:`pydfm.contents`), not
-    the files that the rules ``ignore`` and ``atomic`` ignore (:class:`~pydfm.rules.Rules`)
-    but in the ``inventory`` mode. Mount points below the roots are entered only if
-    ``cross_mounts`` is true.
+    the files that the rules ``ignore``, ``atomic`` and ``ignore_cache_tags`` ignore
+    (:class:`~pydfm.rules.Rules`) but in the ``inventory`` mode. Mount points below the roots
+    are entered only if ``cross_mounts`` is true.
     """
-    rules = Rules(tuple(ignore), tuple(atomic))
-    tree = scan(roots, cross_mounts=cross_mounts, hooks=hooks)
+    rules = Rules(tuple(ignore), tuple(atomic), ignore_cache_tags)
+    tree = scan(roots, cross_mounts=cross_mounts, hooks=hooks, cache_tags=ignore_cache_tags)
     files = files_to_read(tree, Masks(tree, rules), mode)
     read_contents(tree, mode=mode, policy=policy, hooks=hooks, files=files)
     return analyze_tree(tree, rules)
@@ -442,11 +443,11 @@ def _not_hashed(count: int, other: Rules | None) -> str:
     files = "1 file" if count == 1 else f"{count:,} files"
     reasons, again = "a preview, or a volume not mounted when compared", "with every volume"
     if other is not None:
-        ignore = ", ".join(map(repr, other.ignore)) or "nothing"
         atomic = ", ".join(map(repr, other.atomic))
         reasons = (
             "a preview, a volume not mounted when compared, or the other rules of its scan, "
-            f"which ignored {ignore}" + (f" with the atomic units {atomic}" if atomic else "")
+            f"which ignored {other.ignoring()}"
+            + (f" with the atomic units {atomic}" if atomic else "")
         )
         again = "with the rules of this analysis and every volume"
     return (

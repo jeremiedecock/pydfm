@@ -40,8 +40,8 @@ from pydfm.core import (
     Redundant,
     compared_files,
 )
-from pydfm.rules import Rules
-from pydfm.scan import Issue, Kind, Root, Tree, files_to_hash
+from pydfm.rules import CACHE_TAGS_TEXT, Rules
+from pydfm.scan import CACHE_TAG, Issue, Kind, Root, Tree, files_to_hash
 
 if TYPE_CHECKING:
     from pydfm.catalog import ScanResult
@@ -131,14 +131,17 @@ def _patterns(patterns: Sequence[str]) -> str:
 
 def _rules_line(rules: Rules) -> str:
     """The rules in effect (PLAN.md 2.3.10)."""
-    ignored = _patterns(rules.ignore) or "nothing"
-    return f"Rules: ignoring {ignored}; atomic units: {_patterns(rules.atomic_patterns)}."
+    return f"Rules: ignoring {rules.ignoring()}; atomic units: {_patterns(rules.atomic_patterns)}."
 
 
-def _scan_rules(rules: Rules) -> str:
-    """The rules of the scan of a root, when they are not those of the analysis."""
-    text = f"scanned with other rules: ignoring {_patterns(rules.ignore) or 'nothing'}"
-    return text + (f", atomic units {_patterns(rules.atomic)} too" if rules.atomic else "")
+def _scan_rules(rules: Rules, analysis_rules: Rules) -> str:
+    """The rules of the scan of a root, when they are not ``analysis_rules`` (those of the
+    analysis): its cache directories are not known if its scans did not read the tags."""
+    text = f"scanned with other rules: ignoring {rules.ignoring()}"
+    text += f", atomic units {_patterns(rules.atomic)} too" if rules.atomic else ""
+    if analysis_rules.ignore_cache_tags and not rules.ignore_cache_tags:
+        text += f"; {CACHE_TAG} not read, its cache directories are compared"
+    return text
 
 
 def _member_notes(member: Member) -> str:
@@ -197,7 +200,7 @@ def _root_lines(roots: Sequence[Root], rules: Rules | None = None) -> list[str]:
             if root.mounted is False:
                 notes.append(_NOT_MOUNTED)
             if rules is not None and root.rules is not None and not root.rules.equivalent(rules):
-                notes.append(_scan_rules(root.rules))
+                notes.append(_scan_rules(root.rules, rules))
         if notes:
             line += f" ({', '.join(notes)})"
         lines.append(line)
@@ -293,7 +296,8 @@ def _ignored_lines(analysis: Analysis) -> list[str]:
     lines.append("By rule (the top-most entries matching it, with what they hold):")
     for total in totals:
         what = _count(total.entries, "entry", "entries") + f" of {format_size(total.bytes)}"
-        lines.append(f"  {total.pattern!r}: {what if total.entries else 'nothing'}")
+        rule = CACHE_TAGS_TEXT if total.pattern is None else repr(total.pattern)
+        lines.append(f"  {rule}: {what if total.entries else 'nothing'}")
     lines += ["", "The directories holding the most of them:"]
     for directory in analysis.ignored_directories:
         entries_text = _count(directory.entries, "entry", "entries")
@@ -548,11 +552,15 @@ def locations_to_json(locations: Sequence[Location], rules: Rules | None = None)
     }
 
 
-def _rules_json(rules: Rules | None) -> dict[str, list[str]] | None:
+def _rules_json(rules: Rules | None) -> dict[str, Any] | None:
     """The rules in effect (the built-in atomic rules included), ``None`` if not known."""
     if rules is None:
         return None
-    return {"ignore": list(rules.ignore), "atomic": list(rules.atomic_patterns)}
+    return {
+        "ignore": list(rules.ignore),
+        "ignore_cache_tags": rules.ignore_cache_tags,
+        "atomic": list(rules.atomic_patterns),
+    }
 
 
 def to_json(analysis: Analysis) -> dict[str, Any]:

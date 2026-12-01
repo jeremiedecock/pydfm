@@ -199,6 +199,7 @@ internal errors, 3 when the scan or the analysis is partial. Defaults can be set
 
     [rules]
     ignore = ["__pycache__/", "*.py[co]", ".mypy_cache/", ".pytest_cache/", ".ruff_cache/"]
+    ignore_cache_tags = true
 
 See ``man pydfm``.
 
@@ -233,6 +234,16 @@ pydfm does not delete anything yet: to clean the Python caches, ``py3clean`` (De
 ``python3-minimal``) or ``find . -name __pycache__ -prune -exec rm -r {} +``; not
 ``git clean -X``, as what Git ignores is not always disposable (``.env`` files, local
 databases).
+
+``--ignore-cache-tags`` (``ignore_cache_tags = true`` in ``[rules]``) also ignores the cache
+directories, those holding a ``CACHEDIR.TAG`` file that starts with the signature of the
+`Cache Directory Tagging Specification <https://bford.info/cachedir/>`_
+(``Signature: 8a477f597d28d172789f06886806bc55``, which ``tar --exclude-caches``, borg and
+restic recognize too). pytest, mypy, ruff and cargo write one: the safe way to ignore the
+``target/`` of cargo, or a ``build/``, which a name cannot tell apart from a precious
+directory. With this rule, a scan reads the first 43 bytes of these files and records the cache
+directories in the catalog: a report with the rule over a scan without it compares them, and
+says so (scan again with the rule).
 
 Version-control directories (``.git``, also bare repositories ``NAME.git`` and the ``.git``
 file of a submodule, ``.hg``, ``.svn``, ``.bzr``) are *atomic units*: each one is compared

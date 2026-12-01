@@ -37,7 +37,9 @@ snapshots* (read too when their volume is mounted: their digests are added to th
 snapshots), in ``inventory`` mode every file, in ``preview`` mode none. The files that the
 rules of the scan ignore (PLAN.md 2.3.10), in the scan or in the other snapshots, are neither
 read nor compared, but in ``inventory`` mode. Each snapshot records the mode and the rules it
-was scanned with, and every file its hash state (no digest, partial, full).
+was scanned with, and every file its hash state (no digest, partial, full); with the rule
+``ignore_cache_tags``, the scan reads the ``CACHEDIR.TAG`` files, and each directory holding a
+valid one is flagged in its snapshot.
 
 The analysis (:meth:`Catalog.analyze`) loads snapshots into a :class:`~pydfm.scan.Tree` and
 runs :func:`~pydfm.core.analyze_tree` on it: the analyzed trees are not touched. The claims
@@ -57,7 +59,7 @@ import os
 import sqlite3
 import struct
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 
 from pydfm import __version__
@@ -104,7 +106,9 @@ SCHEMA_VERSION = 3
 """Version 2 fixes the parameters of the partial digests of the snapshots (``node.partial``
 has no tag, unlike ``content.partial_algo``): changing :func:`~pydfm.scan.partial_name` needs a
 new version that clears them, or files would be told apart by digests of other bytes. Version 3
-records the rules of the scans of each snapshot (``root.rules``)."""
+records the rules of the scans of each snapshot (``root.rules``), and, since step 4b.4, the
+directories holding a valid ``CACHEDIR.TAG`` (:data:`_TAGGED` in ``node.extra``, NULL for the
+directories before: a scan without the rule ``ignore_cache_tags`` does not read the tags)."""
 APPLICATION_ID = 0x7079_6466  # "pydf"
 
 _SCHEMA = """
@@ -206,6 +210,15 @@ _MIGRATIONS = {1: _MIGRATION_FROM_1, 2: _MIGRATION_FROM_2}
 _NODE_COLUMNS = (
     "key, kind, status, volume_id, ino, size, mtime_ns, ctime_ns, extra, digest, detail, partial"
 )
+
+_TAGGED = 1
+"""The flag of a directory holding a valid ``CACHEDIR.TAG``, in its ``node.extra`` (a byte of
+flags; NULL: none, or the tags were not read)."""
+
+
+def _is_tagged(extra: bytes | None) -> bool:
+    """Whether the ``extra`` of a directory flags it as tagged (:data:`_TAGGED`)."""
+    return bool(extra and extra[0] & _TAGGED)
 
 
 class CatalogError(Exception):
@@ -325,23 +338,35 @@ def _mode_order(mode: str) -> int:
 
 def _rules_json(rules: Rules) -> str:
     """The rules of a snapshot as stored (the built-in atomic rules are implied)."""
-    return json.dumps({"ignore": list(rules.ignore), "atomic": list(rules.atomic)})
+    return json.dumps(
+        {
+            "ignore": list(rules.ignore),
+            "atomic": list(rules.atomic),
+            "ignore_cache_tags": rules.ignore_cache_tags,
+        }
+    )
 
 
 def _rules_of(text: str) -> Rules:
     data = json.loads(text)
-    return Rules(tuple(data["ignore"]), tuple(data["atomic"]))
+    return Rules(
+        tuple(data["ignore"]), tuple(data["atomic"]), bool(data.get("ignore_cache_tags", False))
+    )
 
 
 def _merged_rules(old: Rules, new: Rules) -> Rules:
     """The rules of a snapshot whose part scanned with the rules ``old`` is replaced by a scan
     with the rules ``new``: those under which a file may not have been read, every ignore rule
-    of both and the atomic rules common to both (as the weakest mode is kept)."""
+    of both and the atomic rules common to both (as the weakest mode is kept); but the rule of
+    the cache directories only if both had it, as it also says that the tags were read (an
+    analysis with it then says that some cache directories are not known, while the files that
+    a part did not read are never hashed, as in a preview)."""
     if old.equivalent(new):
         return old
     return Rules(
         (*old.ignore, *new.ignore),
         tuple(pattern for pattern in old.atomic if pattern in new.atomic),
+        old.ignore_cache_tags and new.ignore_cache_tags,
     )
 
 
@@ -471,6 +496,7 @@ class Catalog:
         hooks: Hooks = NO_HOOKS,
         ignore: Sequence[str] = (),
         atomic: Sequence[str] = (),
+        ignore_cache_tags: bool = False,
     ) -> ScanResult:
         """Scan the trees at ``roots`` into the catalog (they are only read).
 
@@ -479,11 +505,13 @@ class Catalog:
         ``analysis`` otherwise. Only the files that are new, changed, or racy are read,
         unless ``rehash``. The entries matching the ``exclude`` patterns
         (:class:`~pydfm.scan.Excludes`) are not scanned. ``policy`` overrides what is found
-        of the devices. ``ignore`` and ``atomic`` are the rules of the analyses to come
-        (:class:`~pydfm.rules.Rules`): the files that they ignore are not read (but in the
-        ``inventory`` mode), and they are recorded with the snapshots (an analysis with other
-        rules may see some files as never hashed). On an interruption (``KeyboardInterrupt``),
-        the digests computed so far stay in the catalog and the snapshots are left as they were.
+        of the devices. ``ignore``, ``atomic`` and ``ignore_cache_tags`` are the rules of the
+        analyses to come (:class:`~pydfm.rules.Rules`): the files that they ignore are not read
+        (but in the ``inventory`` mode), and they are recorded with the snapshots (an analysis
+        with other rules may see some files as never hashed); with ``ignore_cache_tags``, the
+        ``CACHEDIR.TAG`` files are read (in every mode), and the directories holding a valid
+        one recorded. On an interruption (``KeyboardInterrupt``), the digests computed so far
+        stay in the catalog and the snapshots are left as they were.
         """
         if self.readonly:
             raise CatalogError("the catalog is open read-only")
@@ -495,6 +523,7 @@ class Catalog:
             "exclude": list(exclude),
             "ignore": list(ignore),
             "atomic": list(atomic),
+            "ignore_cache_tags": ignore_cache_tags,
             "rehash": rehash,
             "mode": mode,
             "inventory": list(inventory),
@@ -511,7 +540,7 @@ class Catalog:
         scan_id = int(cursor.lastrowid or 0)
         run = _ScanRun(self, scan_id, started, hooks, policy)
         excludes = Excludes(exclude, self.own_files())
-        rules = Rules(tuple(ignore), tuple(atomic))
+        rules = Rules(tuple(ignore), tuple(atomic), ignore_cache_tags)
         try:
             result = run.run(given, cross_mounts, excludes, rehash, (mode, tuple(inventory)), rules)
         except BaseException as error:
@@ -595,10 +624,13 @@ class Catalog:
         *,
         ignore: Sequence[str] = (),
         atomic: Sequence[str] = (),
+        ignore_cache_tags: bool = False,
     ) -> Analysis:
         """The duplicates among ``paths`` (or the whole catalog), as of their scans, under the
-        rules ``ignore`` and ``atomic`` (:class:`~pydfm.rules.Rules`)."""
-        return analyze_tree(self.load(paths), Rules(tuple(ignore), tuple(atomic)))
+        rules ``ignore``, ``atomic`` and ``ignore_cache_tags`` (:class:`~pydfm.rules.Rules`:
+        the cache directories are known where the scans read the tags)."""
+        rules = Rules(tuple(ignore), tuple(atomic), ignore_cache_tags)
+        return analyze_tree(self.load(paths), rules)
 
     def locate(
         self,
@@ -606,15 +638,16 @@ class Catalog:
         *,
         ignore: Sequence[str] = (),
         atomic: Sequence[str] = (),
+        ignore_cache_tags: bool = False,
     ) -> list[Location]:
         """Every copy, in the whole catalog, of the contents of each path of ``paths`` (under
-        the rules ``ignore`` and ``atomic``).
+        the rules ``ignore``, ``atomic`` and ``ignore_cache_tags``).
 
         Raise :class:`CatalogError` for a path that the catalog does not know.
         """
         targets = self._find_all(paths)
         tree, indexes = self._load(None)
-        analysis = analyze_tree(tree, Rules(tuple(ignore), tuple(atomic)))
+        analysis = analyze_tree(tree, Rules(tuple(ignore), tuple(atomic), ignore_cache_tags))
         locations = []
         for path, (row, key) in zip(paths, targets):
             names = [os.fsdecode(name) for name in key.split(b"\0")] if key else []
@@ -822,7 +855,12 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
         mounts = read_mounts()
         hooks = self.hooks
         self.tree = scan(
-            roots, cross_mounts=cross_mounts, hooks=hooks, mounts=mounts, excludes=excludes
+            roots,
+            cross_mounts=cross_mounts,
+            hooks=hooks,
+            mounts=mounts,
+            excludes=excludes,
+            cache_tags=rules.ignore_cache_tags,
         )
         self.volumes = self._volumes(mounts)
         root_modes = self._modes(*modes, mounts)
@@ -1000,7 +1038,7 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
         rows = {row.id: row for row in self.catalog._roots()}  # pylint: disable=protected-access
         readable: dict[int, tuple[bool, Device]] = {}
         known: dict[tuple[int, ...], int] = {}
-        ignored = _IgnoredFiles(rules)
+        ignored = _IgnoredFiles(rules, self._tagged)
         for root_id, key, volume_id, ino, size, mtime_ns, ctime_ns, *rest in db.execute(
             query, parameters
         ):
@@ -1030,6 +1068,15 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
                 ident = _external_ident(_unsigned(ino), key, *rest[2:])
                 self.external_rows.append(_ExternalRow(volume_id, ident, ino, [(root_id, key)]))
         db.execute("DELETE FROM temp.sizes")
+
+    def _tagged(self, root_id: int, key: bytes) -> bool:
+        """Whether the node ``key`` of the snapshot ``root_id`` is a directory holding a valid
+        ``CACHEDIR.TAG`` (known if its scan read the tags)."""
+        row = self.db.execute(
+            f"SELECT extra FROM node WHERE root_id = ? AND key = ? AND kind = {int(Kind.DIRECTORY)}",
+            (root_id, key),
+        ).fetchone()
+        return row is not None and _is_tagged(row[0])
 
     def _readable(self, row: _RootRow, mounts: list[Mount] | None) -> tuple[bool, Device]:
         """Whether the files of the root ``row`` can be read now, and their device."""
@@ -1171,12 +1218,16 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
 class _IgnoredFiles:  # pylint: disable=too-few-public-methods
     """Whether the files of other snapshots, known by their keys, are ignored by ``rules``: as
     in :class:`~pydfm.rules.Masks`, the first entry from their root down that matches an
-    ignore rule or an atomic rule decides (ignored, or a unit: the rules do not apply inside),
-    and a root is never ignored, but is a unit when its name matches."""
+    ignore rule (a pattern, or a directory that ``tagged`` says holds a valid ``CACHEDIR.TAG``,
+    with :attr:`~pydfm.rules.Rules.ignore_cache_tags`) or an atomic rule decides (ignored, or
+    a unit: the rules do not apply inside), and a root is never ignored, but is a unit when its
+    name matches."""
 
-    def __init__(self, rules: Rules) -> None:
+    def __init__(self, rules: Rules, tagged: Callable[[int, bytes], bool]) -> None:
         self.ignore = Patterns(rules.ignore)
         self.atomic = Patterns(rules.atomic_patterns)
+        self.tagged = tagged if rules.ignore_cache_tags else None
+        """Whether a directory of a snapshot (its id and key) is a cache, if they are ignored."""
         self.paths = self.ignore.has_paths or self.atomic.has_paths
         self.states: dict[tuple[int, bytes], int] = {}
         """The state of the directories met (:data:`~pydfm.rules.PLAIN`,
@@ -1185,7 +1236,7 @@ class _IgnoredFiles:  # pylint: disable=too-few-public-methods
 
     def __call__(self, root_id: int, root: str, key: bytes) -> bool:
         """Whether the file ``key`` of the snapshot ``root_id``, at ``root``, is ignored."""
-        if not self.ignore:
+        if not self.ignore and self.tagged is None:
             return False
         parent, _, name = key.rpartition(b"\0")
         state = self._state(root_id, root, parent)
@@ -1205,7 +1256,9 @@ class _IgnoredFiles:  # pylint: disable=too-few-public-methods
             found = self._state(root_id, root, parent)
             if found == PLAIN:
                 path, text = self._path(root, key), os.fsdecode(name)
-                if self.ignore.match(path, text, True) is not None:
+                if self.ignore.match(path, text, True) is not None or (
+                    self.tagged is not None and self.tagged(root_id, key)
+                ):
                     found = IGNORED
                 elif self.atomic.match(path, text, True) is not None:
                     found = UNIT
@@ -1268,6 +1321,8 @@ def _node_rows(
             extra = tree.target.get(index)
         elif kind == Kind.SPECIAL:
             extra = struct.pack(">IQ", *tree.special[index])
+        elif kind == Kind.DIRECTORY:
+            extra = bytes([_TAGGED]) if index in tree.tagged else None
         elif kind == Kind.FILE:
             digest = tree.digest.get(tree.first_link[index])
             partial = tree.partial.get(tree.first_link[index])
@@ -1390,6 +1445,8 @@ class _Loader:
             tree.target[index] = extra
         elif kind == Kind.SPECIAL and extra is not None:
             tree.special[index] = struct.unpack(">IQ", extra)
+        elif kind == Kind.DIRECTORY and _is_tagged(extra):
+            tree.tagged.add(index)
         elif kind == Kind.FILE and tree.first_link[index] >= 0:
             # Hard links (or the same file in two snapshots) share what any of them knows.
             first = tree.first_link[index]

@@ -336,3 +336,59 @@ def test_excluded_entries_are_recorded_not_scanned(tree: TreeBuilder) -> None:
     assert not any(issue.is_error for issue in scanned.issues)
     classes = analyze_tree(scanned).classes
     assert classes.incomplete[0], "a directory holding excluded entries is incomplete"
+
+
+# CACHE DIRECTORY TAGS (PLAN.md 2.3.10) ######################################
+
+TAG = b"Signature: 8a477f597d28d172789f06886806bc55"
+"""The 43 bytes that a valid CACHEDIR.TAG starts with."""
+
+
+def test_cache_tags_are_read_when_asked(tree: TreeBuilder) -> None:
+    """The directories holding a valid CACHEDIR.TAG: a regular file of that exact name starting
+    with the signature; never a symbolic link (not followed), a FIFO (never opened) or a
+    directory. Only the files long enough are opened, and only with ``cache_tags``."""
+    base = tree(
+        {
+            "exact": {"CACHEDIR.TAG": TAG},
+            "more": {"CACHEDIR.TAG": TAG + b"\n# A comment.\n"},
+            "short": {"CACHEDIR.TAG": TAG[:-1]},
+            "other": {"CACHEDIR.TAG": TAG.lower() + b"\n"},
+            "lower": {"cachedir.tag": TAG},
+            "link": {"CACHEDIR.TAG": Symlink("../exact/CACHEDIR.TAG")},
+            "fifo": {"CACHEDIR.TAG": Fifo()},
+            "dir": {"CACHEDIR.TAG": {"CACHEDIR.TAG": TAG}},
+        }
+    )
+    reads: list[str] = []
+    hooks = Hooks(before_open=reads.append)
+    assert scan([base], hooks=hooks).tagged == set() and not reads
+    scanned = scan([base], hooks=hooks, cache_tags=True)
+    paths = scanned.paths()
+    tagged = sorted(os.path.relpath(paths[index], base) for index in scanned.tagged)
+    assert tagged == ["dir/CACHEDIR.TAG", "exact", "more"]
+    assert sorted(os.path.relpath(path, base) for path in reads) == [
+        "dir/CACHEDIR.TAG/CACHEDIR.TAG",
+        "exact/CACHEDIR.TAG",
+        "more/CACHEDIR.TAG",
+        "other/CACHEDIR.TAG",
+    ]
+    assert not scanned.issues
+
+
+def test_cache_tag_changed_since_its_stat(tree: TreeBuilder) -> None:
+    """A tag is read with the checks of I5: changed since its ``lstat``, it gets the status
+    ``changed``, and so do its hard links, and its directory is not tagged."""
+    base = tree({"cache": {"CACHEDIR.TAG": TAG + b"\n", "data": "cached\n"}})
+    os.link(base / "cache" / "CACHEDIR.TAG", base / "link")
+
+    def rewrite(path: str) -> None:
+        time.sleep(TICK)
+        Path(path).write_bytes(b"x" * (len(TAG) + 1))  # The same size: other times.
+
+    scanned = scan([base], hooks=Hooks(before_open=rewrite), cache_tags=True)
+    assert scanned.tagged == set()
+    assert sorted((os.path.relpath(issue.path, base), issue.kind) for issue in scanned.issues) == [
+        ("cache/CACHEDIR.TAG", "changed"),
+        ("link", "changed"),
+    ]

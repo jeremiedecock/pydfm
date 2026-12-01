@@ -458,11 +458,22 @@ RULE_NAMES = st.sampled_from(["a", "b", "c", "d", ".git"])
 IGNORE_RULES = ("a", "b/", "/*/c/c")
 """A name, a name of directories, and a path (``*`` matches ``/``: an entry ``c`` in a
 directory ``c``, anywhere)."""
+TAG = b"Signature: 8a477f597d28d172789f06886806bc55"
+TAGS = st.sampled_from([None] * 6 + [TAG, TAG + b"\n# cache\n", TAG[:-1] + b"?", TAG[:-1]])
+"""The ``CACHEDIR.TAG`` of a directory: none mostly, else valid (only the signature, or more)
+or not (another last byte, too short)."""
+
+
+def _tagged(entries: Mapping[str, Entry], tag: bytes | None) -> Mapping[str, Entry]:
+    return entries if tag is None else {**entries, "CACHEDIR.TAG": tag}
 
 
 def rule_directories(entries: st.SearchStrategy[Entry], min_size: int) -> st.SearchStrategy[Entry]:
-    """Directories holding ``entries``, named by :data:`RULE_NAMES`."""
-    return st.dictionaries(RULE_NAMES, entries, min_size=min_size, max_size=4)
+    """Directories holding ``entries``, named by :data:`RULE_NAMES`, and maybe a
+    ``CACHEDIR.TAG`` (:data:`TAGS`)."""
+    return st.builds(
+        _tagged, st.dictionaries(RULE_NAMES, entries, min_size=min_size, max_size=4), TAGS
+    )
 
 
 RULE_ENTRIES = st.recursive(
@@ -492,7 +503,10 @@ class RulesScenario:
     the base directory: the ``i``-th one is ``directory/e{i}``."""
     disturb: bool = False
     """Whether the ignored entries inside ignored directories change while the scan lists them:
-    a file (not hard-linked) vanishes, a directory changes the times of its parent."""
+    a file (not hard-linked, not a ``CACHEDIR.TAG``) vanishes, a directory changes the times of
+    its parent."""
+    cache_tags: bool = False
+    """Whether the directories holding a valid ``CACHEDIR.TAG`` are ignored too."""
 
 
 def _readable(path: str, entry: Entry, found_dirs: list[str], found_files: list[str]) -> None:
@@ -511,9 +525,11 @@ def rules_scenarios(
     draw: st.DrawFn,
     ignore: st.SearchStrategy[tuple[str, ...]],
     atomic: st.SearchStrategy[tuple[str, ...]],
+    cache_tags: st.SearchStrategy[bool] = st.just(False),
 ) -> RulesScenario:
     """Scenarios of 1 to 4 roots (the last one possibly a copy of the first one), with up to two
-    hard links anywhere, under the rules drawn from ``ignore`` and ``atomic``."""
+    hard links anywhere, under the rules drawn from ``ignore``, ``atomic`` and
+    ``cache_tags``."""
     roots = tuple(draw(st.lists(RULE_ROOTS, min_size=1, max_size=3)))
     if draw(st.booleans()):
         roots += (roots[0],)  # More duplicated directories, and identical units.
@@ -525,7 +541,9 @@ def rules_scenarios(
     if files:
         pairs = st.tuples(st.sampled_from(folders), st.sampled_from(files))
         links = tuple(draw(st.lists(pairs, max_size=2)))
-    return RulesScenario(roots, draw(ignore), draw(atomic), links, draw(st.booleans()))
+    return RulesScenario(
+        roots, draw(ignore), draw(atomic), links, draw(st.booleans()), draw(cache_tags)
+    )
 
 
 @contextlib.contextmanager
@@ -596,6 +614,8 @@ def disturbing(base: Path, forest: Forest, ignored: set[str]) -> Iterator[None]:
         node = forest.nodes.get(os.path.relpath(path, base))
         if node is None or node.path not in ignored or node.parent not in ignored:
             return
+        if node.name == "CACHEDIR.TAG":
+            return  # It tells which directories are ignored.
         if node.kind == "dir":
             parent = base / node.parent
             times = os.lstat(parent)
@@ -630,17 +650,23 @@ def analyze_with_rules(scenario: RulesScenario) -> RulesOutcome:
     """Analyze ``scenario`` with its rules, and without its ignored entries."""
     with materialized_rules(scenario) as (base, roots):
         forest = Forest(base, roots)
-        ignored, units = forest.rules(scenario.ignore, scenario.atomic)
+        ignored, units = forest.rules(scenario.ignore, scenario.atomic, scenario.cache_tags)
         with tempfile.TemporaryDirectory(prefix="pydfm-oracle-") as tmp:
             pruned_base = Path(tmp).resolve()
             unreadable = write_without(forest, ignored, pruned_base)
-            try:
+            try:  # The tags left (of roots, inside units) count for nothing.
                 expected = run_analysis(pruned_base, roots, atomic=scenario.atomic)
                 pruned = Forest(pruned_base, roots)
             finally:
                 restore_permissions(unreadable)
         with disturbing(base, forest, ignored) if scenario.disturb else contextlib.nullcontext():
-            actual = run_analysis(base, roots, ignore=scenario.ignore, atomic=scenario.atomic)
+            actual = run_analysis(
+                base,
+                roots,
+                ignore=scenario.ignore,
+                atomic=scenario.atomic,
+                ignore_cache_tags=scenario.cache_tags,
+            )
     return RulesOutcome(actual, expected, forest, pruned, ignored, units)
 
 
@@ -713,9 +739,21 @@ IGNORED_DISTURBED = RulesScenario(
 IGNORED_INSIDE_UNIT = RulesScenario(  # The rules do not apply inside a unit.
     ({".git": {"a": b"x", "b": b"y"}}, {".git": {"b": b"y"}}), ignore=("a",)
 )
+IGNORED_CACHE = RulesScenario(  # r0/d is a cache (r0 a root: its tag does not count).
+    ({"CACHEDIR.TAG": TAG, "d": {"CACHEDIR.TAG": TAG, "b": b"x"}}, {"CACHEDIR.TAG": TAG}),
+    ignore=("a",),
+    cache_tags=True,
+)
+IGNORED_CACHE_LINKED = RulesScenario(  # r1/e0 is the other link of the tag of a cache.
+    ({"d": {"CACHEDIR.TAG": TAG + b"\n", "c": {"d": b"x"}}, "b": b"y"},),
+    ignore=("b/",),
+    links=(("r0", "r0/d/CACHEDIR.TAG"),),
+    disturb=True,
+    cache_tags=True,
+)
 
 
-@given(rules_scenarios(IGNORE_SETS, ATOMIC_SETS))
+@given(rules_scenarios(IGNORE_SETS, ATOMIC_SETS, st.booleans()))
 @example(IGNORED_GENERATED)
 @example(IGNORED_DIRECTORIES)
 @example(IGNORED_PATHS)
@@ -723,10 +761,13 @@ IGNORED_INSIDE_UNIT = RulesScenario(  # The rules do not apply inside a unit.
 @example(IGNORED_UNREADABLE)
 @example(IGNORED_DISTURBED)
 @example(IGNORED_INSIDE_UNIT)
+@example(IGNORED_CACHE)
+@example(IGNORED_CACHE_LINKED)
 def test_ignored_entries_are_analyzed_as_if_deleted(scenario: RulesScenario) -> None:
     """The oracle property of the ignored entries (2.3.10), on trees with ignored entries
     anywhere, unreadable, changed or vanished during the scan, hard-linked to entries not
-    ignored, or directories holding nothing else."""
+    ignored, directories holding nothing else, or cache directories (with valid tags or
+    not)."""
     check_as_if_deleted(analyze_with_rules(scenario))
 
 
@@ -845,6 +886,27 @@ def test_oracle_rules(tree: TreeBuilder) -> None:
     assert forest.nodes["r0/.git/b"].layout == ("dir", (("c", ("file", b"x")),))
     assert forest.nodes["r0/.git/b"].key == ("dir", (("file", b"x"),))
     assert forest.nodes["r2.git"].layout == ("dir", (("a", ("dir", ((".git", ("dir", ())),))),))
+
+
+def test_oracle_cache_tags(tree: TreeBuilder) -> None:
+    """The cache directories according to the oracle (2.3.10)."""
+    base = tree(
+        {
+            "r0": {
+                "CACHEDIR.TAG": TAG,  # A root: never ignored.
+                "a": {"CACHEDIR.TAG": TAG + b"\n# cache\n"},
+                "b": {"CACHEDIR.TAG": TAG[:-1]},  # Too short.
+                ".git": {"c": {"CACHEDIR.TAG": TAG}},  # In a unit: the rules do not apply.
+                "d": {"e": {"CACHEDIR.TAG": TAG}},  # d holds only ignored entries.
+            }
+        }
+    ).resolve()
+    forest = Forest(base, ["r0"])
+    assert forest.tagged() == {"r0", "r0/a", "r0/.git/c", "r0/d/e"}
+    ignored, units = forest.rules(cache_tags=True)
+    assert ignored == {"r0/a", "r0/a/CACHEDIR.TAG", "r0/d", "r0/d/e", "r0/d/e/CACHEDIR.TAG"}
+    assert units == {"r0/.git"}
+    assert forest.rules() == (set(), {"r0/.git"})
 
 
 @skip_if_root

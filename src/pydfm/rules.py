@@ -8,7 +8,9 @@ The rules are shell patterns (:class:`~pydfm.scan.Patterns`, the syntax of the e
 - the *ignore* rules: an entry matching one (generated files, caches...) is analyzed as if it
   had been deleted beforehand, and so is everything below it, and every directory holding
   entries, all of them ignored (a package directory left with its ``__pycache__/`` alone).
-  Nothing is ignored unless asked, and a root never is (its own name is not matched);
+  Besides the patterns, the rule :attr:`Rules.ignore_cache_tags` ignores the directories
+  holding a valid ``CACHEDIR.TAG`` (:attr:`~pydfm.scan.Tree.tagged`, read by the scan).
+  Nothing is ignored unless asked, and a root never is (its own name and tag do not count);
 - the *atomic* rules, added to :data:`BUILTIN_ATOMIC` (version-control directories): an entry
   matching one, neither ignored nor inside another one, is an *atomic unit*: one content as a
   whole, compared by its layout (relation N). The ignore rules do not apply inside a unit. A
@@ -22,6 +24,7 @@ around. The names of the tree are matched together, whatever their number (the f
 
 __all__ = [
     "BUILTIN_ATOMIC",
+    "CACHE_TAGS_TEXT",
     "IGNORED",
     "INSIDE",
     "NO_RULES",
@@ -50,6 +53,10 @@ repositories ``NAME.git``; also the ``.git`` file of a submodule or of a worktre
 Mercurial, Subversion and Bazaar."""
 
 
+CACHE_TAGS_TEXT = "cache directories (CACHEDIR.TAG)"
+"""What the rule :attr:`Rules.ignore_cache_tags` ignores, as text."""
+
+
 @dataclass(frozen=True)
 class Rules:
     """The rules of an analysis (PLAN.md 2.3.10), each list without duplicates."""
@@ -59,6 +66,9 @@ class Rules:
     for the first one)."""
     atomic: tuple[str, ...] = ()
     """The patterns of the atomic units, added to :data:`BUILTIN_ATOMIC`."""
+    ignore_cache_tags: bool = False
+    """Whether the directories holding a valid ``CACHEDIR.TAG`` are ignored too (a rule after
+    the patterns: an entry matching a pattern counts for it)."""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ignore", tuple(dict.fromkeys(self.ignore)))
@@ -69,11 +79,26 @@ class Rules:
         """The atomic rules in effect: the built-in ones, then :attr:`atomic`."""
         return tuple(dict.fromkeys((*BUILTIN_ATOMIC, *self.atomic)))
 
+    @property
+    def ignore_rules(self) -> tuple[str | None, ...]:
+        """The ignore rules in effect, in order: the patterns, then ``None`` for the cache
+        directories (with :attr:`ignore_cache_tags`)."""
+        return (*self.ignore, *((None,) if self.ignore_cache_tags else ()))
+
+    def ignoring(self) -> str:
+        """What the ignore rules ignore, as text: the patterns (as Python strings), then the
+        cache directories; ``nothing`` if none."""
+        rules = (CACHE_TAGS_TEXT if rule is None else repr(rule) for rule in self.ignore_rules)
+        return ", ".join(rules) or "nothing"
+
     def equivalent(self, other: "Rules") -> bool:
         """Whether ``other`` ignores the same entries and makes the same units: the same
-        patterns, in any order (only the counts by rule depend on their order)."""
-        return set(self.ignore) == set(other.ignore) and set(self.atomic_patterns) == set(
-            other.atomic_patterns
+        patterns, in any order (only the counts by rule depend on their order), and the same
+        rule for the cache directories."""
+        return (
+            set(self.ignore) == set(other.ignore)
+            and self.ignore_cache_tags == other.ignore_cache_tags
+            and set(self.atomic_patterns) == set(other.atomic_patterns)
         )
 
 
@@ -84,7 +109,9 @@ NO_RULES = Rules()
 class IgnoredTotal:
     """What an ignore rule ignores."""
 
-    pattern: str
+    pattern: str | None
+    """The pattern of the rule, ``None`` for the cache directories
+    (:attr:`Rules.ignore_cache_tags`)."""
     entries: int
     """The top-most entries matching it (none below another one counted, by any rule)."""
     bytes: int
@@ -137,7 +164,7 @@ class Masks:  # pylint: disable=too-many-instance-attributes
         """The top-most entries matching an ignore rule, in preorder (the directories holding
         only ignored entries are not, the entries they hold are)."""
         self.numbers = array("q", numbers)
-        """The rule of each entry of :attr:`counted` (its position in ``rules.ignore``)."""
+        """The rule of each entry of :attr:`counted` (its position in ``rules.ignore_rules``)."""
         sizes = tree.size
         self._bytes_before = array(
             "q",
@@ -216,15 +243,16 @@ class Masks:  # pylint: disable=too-many-instance-attributes
 
     def totals(self) -> tuple[IgnoredTotal, ...]:
         """What each ignore rule ignores (every rule, even one ignoring nothing)."""
-        counts = [0] * len(self.rules.ignore)
-        sizes = [0] * len(self.rules.ignore)
+        patterns = self.rules.ignore_rules
+        counts = [0] * len(patterns)
+        sizes = [0] * len(patterns)
         before = self._bytes_before
         for position, number in enumerate(self.numbers):
             counts[number] += 1
             sizes[number] += before[position + 1] - before[position]
         return tuple(
             IgnoredTotal(pattern, count, size)
-            for pattern, count, size in zip(self.rules.ignore, counts, sizes)
+            for pattern, count, size in zip(patterns, counts, sizes)
         )
 
     def holders(self, tree: Tree) -> list[tuple[int, int, int]]:
@@ -256,6 +284,10 @@ def _select(tree: Tree, rules: Rules) -> tuple[list[int], list[int], list[int]]:
     ignore_hits, atomic_hits = _match(
         tree, [(Patterns(rules.ignore), False), (Patterns(rules.atomic_patterns), True)]
     )
+    if rules.ignore_cache_tags:  # The last rule; a root is never ignored.
+        for directory in tree.tagged:
+            if tree.parent[directory] >= 0:
+                ignore_hits.setdefault(directory, len(rules.ignore))
     counted: list[int] = []
     numbers: list[int] = []
     units: list[int] = []

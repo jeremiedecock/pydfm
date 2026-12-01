@@ -27,8 +27,9 @@ pydfm \- find duplicated files and directories
 \fB\-\-help\fR | \fB\-\-version\fR
 .PP
 Every command also takes \fB\-\-catalog\fR \fIPATH\fR and \fB\-\-config\fR \fIPATH\fR; all
-but \fBforget\fR take the rules: [\fB\-\-ignore\fR \fIPATTERN\fR]... [\fB\-\-no\-ignore\fR]
-[\fB\-\-atomic\fR \fIPATTERN\fR]... (see IGNORED ENTRIES AND ATOMIC UNITS).
+but \fBforget\fR take the rules: [\fB\-\-ignore\fR \fIPATTERN\fR]...
+[\fB\-\-ignore\-cache\-tags\fR] [\fB\-\-no\-ignore\fR] [\fB\-\-atomic\fR \fIPATTERN\fR]... (see
+IGNORED ENTRIES AND ATOMIC UNITS).
 .SH DESCRIPTION
 .B pydfm scan
 walks the directory trees rooted at the given \fIROOT\fR arguments into a catalog, a SQLite
@@ -130,6 +131,19 @@ ignore = ["__pycache__/", "*.py[co]", ".mypy_cache/", ".pytest_cache/",
 .fi
 .RE
 .PP
+The \fIcache directories\fR can be ignored too (\fB\-\-ignore\-cache\-tags\fR, and
+\fBignore_cache_tags\fR = \fBtrue\fR in the configuration): the directories holding a regular
+file \fBCACHEDIR.TAG\fR that starts with \fBSignature: 8a477f597d28d172789f06886806bc55\fR
+(the Cache Directory Tagging Specification, <https://bford.info/cachedir/>, also followed by
+\fBtar \-\-exclude\-caches\fR, borg and restic). pytest, mypy, ruff and cargo write one in
+their caches: the safe way to ignore the \fBtarget/\fR of cargo, or a \fBbuild/\fR, which a
+name cannot tell apart from a precious directory. With this rule, a scan reads the first 43
+bytes of every \fBCACHEDIR.TAG\fR (even in \fBpreview\fR mode) and records the cache
+directories in the catalog: a report with the rule over a scan without it does not know them,
+compares them, and says so on the roots concerned (scan again with the rule). A tagged root, or
+a tagged directory inside an atomic unit, is not ignored. In the report, this rule comes after
+the patterns: a cache directory matching a pattern counts for the pattern.
+.PP
 The \fIatomic units\fR are compared whole, names included, as single contents: the
 version\-control directories, always (\fB*.git\fR: \fB.git\fR directories, bare repositories
 \fINAME\fB.git\fR and the \fB.git\fR file of a submodule; \fB.hg\fR, \fB.svn\fR and
@@ -169,9 +183,14 @@ Their directories are never reported as duplicates.
 do not read their files when scanning; added to the ignore rules of the configuration;
 repeatable
 .TP
+\fB\-\-ignore\-cache\-tags\fR
+(all but forget) analyze the directories holding a valid \fBCACHEDIR.TAG\fR as if they had been
+deleted, as \fB\-\-ignore\fR does (\fBignore_cache_tags\fR in the configuration); a scan reads
+the first 43 bytes of these files only with this rule
+.TP
 \fB\-\-no\-ignore\fR
-(all but forget) drop the ignore rules of the configuration (those of \fB\-\-ignore\fR still
-apply)
+(all but forget) drop the ignore rules of the configuration, \fBignore_cache_tags\fR included
+(those of \fB\-\-ignore\fR and \fB\-\-ignore\-cache\-tags\fR still apply)
 .TP
 \fB\-\-atomic\fR \fIPATTERN\fR
 (all but forget) compare the entries matching \fIPATTERN\fR whole, as atomic units, besides the
@@ -248,9 +267,11 @@ the configuration (\fI~/.config/pydfm/\fR by default), all keys optional:
 \fBcross_mounts\fR = \fBtrue\fR|\fBfalse\fR, \fBmode\fR = "\fIMODE\fR" and \fBinventory\fR =
 [\fIDIRECTORY\fR, ...] (the roots inside them are inventoried by default); in \fB[report]\fR,
 \fBmin_size\fR = "\fISIZE\fR" (also the default of \fBsimilar\fR); in \fB[rules]\fR,
-\fBignore\fR = [\fIPATTERN\fR, ...] and \fBatomic\fR = [\fIPATTERN\fR, ...].
+\fBignore\fR = [\fIPATTERN\fR, ...], \fBignore_cache_tags\fR = \fBtrue\fR|\fBfalse\fR and
+\fBatomic\fR = [\fIPATTERN\fR, ...].
 The options take precedence; \fB\-\-exclude\fR, \fB\-\-ignore\fR and \fB\-\-atomic\fR add
-patterns, \fB\-\-no\-ignore\fR drops the ignore rules of the file.
+patterns, \fB\-\-ignore\-cache\-tags\fR sets \fBignore_cache_tags\fR, \fB\-\-no\-ignore\fR
+drops the ignore rules of the file.
 .SH BUGS
 This is a development version: the number of readers per kind of disk is not calibrated yet,
 no action is proposed yet (deletion plans), and a moved or renamed file is read again

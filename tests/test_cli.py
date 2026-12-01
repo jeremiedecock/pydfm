@@ -327,6 +327,47 @@ def test_rules(tree: TreeBuilder, home: Path) -> None:
     )
 
 
+def test_cache_tag_rule(tree: TreeBuilder, home: Path) -> None:
+    """The rule of the cache directories, from the options or the configuration (PLAN.md
+    2.3.10), in the scan summary and the reports."""
+    tag = "Signature: 8a477f597d28d172789f06886806bc55\n"
+    target: dict[str, Entry] = {"CACHEDIR.TAG": tag, "x.o": "object\n"}
+    base = tree({"c1": {**COMMON, "target": target}, "c2": COMMON})
+    scanned = run_cli(["scan", "--ignore-cache-tags", "."], cwd=base, home=home)
+    assert scanned.returncode == EXIT_NOTHING, scanned.stderr
+    rules = b"Rules: ignoring cache directories (CACHEDIR.TAG); atomic units: '*.git', '.hg'"
+    assert rules in scanned.stdout
+    size = len(tag) + len("object\n")
+    report = run_cli(["report", "--ignore-cache-tags", "."], cwd=base, home=home)
+    assert report.returncode == EXIT_DUPLICATES, report.stderr
+    assert rules in report.stdout and b"other rules" not in report.stdout
+    assert f"  {base}/c1 (+ 1 ignored entry of {size} B)\n".encode() in report.stdout
+    assert f"  cache directories (CACHEDIR.TAG): 1 entry of {size} B\n".encode() in report.stdout
+    as_json = json.loads(
+        run_cli(["report", "--json", "--ignore-cache-tags", "."], cwd=base, home=home).stdout
+    )
+    assert as_json["rules"]["ignore_cache_tags"] is True
+    assert as_json["roots"][0]["rules"]["ignore_cache_tags"] is True
+    assert as_json["ignored_totals"] == [{"pattern": None, "entries": 1, "bytes": size}]
+
+    config = home / ".config" / "pydfm" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("[rules]\nignore_cache_tags = true\n")
+    assert rules in run_cli(["report", "."], cwd=base, home=home).stdout
+    dropped = run_cli(["report", "--no-ignore", "."], cwd=base, home=home)
+    assert dropped.returncode == EXIT_DUPLICATES, dropped.stderr
+    assert b"Rules: ignoring nothing; atomic units" in dropped.stdout
+    assert b", scanned with other rules: ignoring cache directories (CACHEDIR.TAG))\n" in (
+        dropped.stdout
+    )
+    assert (
+        rules
+        in run_cli(
+            ["report", "--no-ignore", "--ignore-cache-tags", "."], cwd=base, home=home
+        ).stdout
+    )
+
+
 def test_atomic_units_in_the_reports(tree: TreeBuilder, home: Path) -> None:
     """Units and the entries inside them are flagged, the groups only inside units counted."""
     library = {"x.jpg": "picture 1\n", "y.jpg": "picture 2\n"}

@@ -484,6 +484,54 @@ def test_issues_of_ignored_entries_do_not_make_a_scan_partial(
     assert catalog.scan([base / "P"], hooks=Reads().hooks).partial
 
 
+TAG = "Signature: 8a477f597d28d172789f06886806bc55\n# A cache.\n"
+
+
+def test_cache_tags_are_recorded(tree: TreeBuilder, catalog: Catalog) -> None:
+    """A scan with the rule of the cache directories reads the tags and records the directories
+    holding a valid one in its snapshot; a scan without it does not read them."""
+    base = tree({"A": {"cache": {"CACHEDIR.TAG": TAG, "x": "x"}, "y": "y"}})
+    reads = Reads()
+    catalog.scan([base / "A"], ignore_cache_tags=True, hooks=reads.hooks)
+    assert reads.names() == ["CACHEDIR.TAG"]
+    loaded = catalog.load()
+    assert [loaded.path(index) for index in loaded.tagged] == [str(base / "A" / "cache")]
+    assert [root.rules for root in catalog.analyze().roots] == [Rules(ignore_cache_tags=True)]
+    catalog.scan([base / "A"], hooks=reads.hooks)
+    assert reads.names() == ["x", "y"]  # x was ignored: never read, of the size of y.
+    assert catalog.load().tagged == set()
+
+
+def test_cache_rule_of_the_scans_merged(tree: TreeBuilder, catalog: Catalog) -> None:
+    """A snapshot partly scanned again keeps the rule of the cache directories only if both
+    scans had it: the rule also says that the tags were read."""
+    base = tree({"A": {"sub": {"x": "x"}, "y": "y"}})
+    hooks = Reads().hooks
+    catalog.scan([base / "A"], ignore_cache_tags=True, hooks=hooks)
+    catalog.scan([base / "A" / "sub"], ignore_cache_tags=True, hooks=hooks)
+    assert [root.rules for root in catalog.analyze().roots] == [Rules(ignore_cache_tags=True)]
+    catalog.scan([base / "A" / "sub"], hooks=hooks)
+    assert [root.rules for root in catalog.analyze().roots] == [Rules()]
+    catalog.scan([base / "A" / "sub"], ignore_cache_tags=True, hooks=hooks)
+    assert [root.rules for root in catalog.analyze().roots] == [Rules()]
+
+
+def test_cache_directories_of_other_snapshots_are_not_read(
+    tree: TreeBuilder, catalog: Catalog
+) -> None:
+    """With the rule, a scan reads neither the files of its cache directories, nor those of the
+    cache directories of the other snapshots (here, one of the size of a file scanned)."""
+    base = tree(
+        {"A": {"target": {"CACHEDIR.TAG": TAG, "x.o": "1234567890"}}, "B": {"b": "abcdefghij"}}
+    )
+    reads = Reads()
+    catalog.scan([base / "A"], ignore_cache_tags=True, hooks=reads.hooks)
+    catalog.scan([base / "B"], ignore_cache_tags=True, hooks=reads.hooks)
+    assert reads.names() == ["CACHEDIR.TAG"]
+    catalog.scan([base / "B"], hooks=reads.hooks)
+    assert reads.names() == ["b", "x.o"], "compared without the rule"
+
+
 def test_catalog_of_version_2_is_upgraded(tree: TreeBuilder, tmp_path: Path) -> None:
     """Its scans ignored nothing."""
     base = tree({"P1": {"a": "aa"}, "P2": {"a": "aa"}})

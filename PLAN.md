@@ -908,9 +908,8 @@ duplicates.
 
 Three proposals of the developer (2026-11-30), challenged and specified here, then adopted by
 the developer the same day with the answers proposed (the decisions at the end, and decision
-14 of section 4); the analysis and its interfaces are implemented (steps 4b.1 to 4b.3,
-statuses at the end), `CACHEDIR.TAG` is the optional step 4b.4, and the actions come with
-phase 6. Two cases
+14 of section 4); the analysis and its interfaces are implemented, `CACHEDIR.TAG` included
+(steps 4b.1 to 4b.4, statuses at the end), and the actions come with phase 6. Two cases
 motivate them, both checked on scratch trees (2026-11-30):
 
 - **Generated files.** Two copies of one Python project, one of them also holding
@@ -957,7 +956,8 @@ repeat: `__init__.py`, `IMG_0001.JPG`), and paths only when there are path patte
     atomic = ["*.photoslibrary/"]    # added to the built-in *.git, .hg, .svn and .bzr
 
 `--ignore PATTERN` adds a rule and `--no-ignore` drops them all (the configuration's too), on
-`scan`, `report`, `similar`, `diff`, `where` and `tui`; `--atomic PATTERN` adds a unit rule.
+`scan`, `report`, `similar`, `diff`, `where` and `tui`; `--atomic PATTERN` adds a unit rule
+(and, since step 4b.4, `--ignore-cache-tags` sets `ignore_cache_tags`).
 Nothing is ignored by default: the exact analysis stays the default (priority #1), and the
 README and the man page give a recommended list (the Python caches above; OS litter:
 `.DS_Store`, `Thumbs.db`, `desktop.ini`, `.directory`). Every report, text and JSON, states
@@ -1064,15 +1064,16 @@ the rules in effect.
   not `git clean -X`: what Git ignores is not disposable (`.env` files holding secrets, local
   databases, `data/` directories are routinely ignored by Git).
 
-**`CACHEDIR.TAG` (step 4b.4, optional).** The Cache Directory Tagging Specification
-(https://bford.info/cachedir/): a directory holding a regular file `CACHEDIR.TAG` that starts
-with `Signature: 8a477f597d28d172789f06886806bc55` is a cache (GNU tar, borg and restic skip
-such directories with `--exclude-caches`). pytest (`.pytest_cache`), mypy (`.mypy_cache`) and
-cargo (`target/`) write one (checked here): the safe way to ignore `target/` or `build/`
-directories, which a name cannot tell apart from precious ones. With `ignore_cache_tags`, the
-scan reads the first 43 bytes of every `CACHEDIR.TAG` (I5) and records the flag of its
-directory (catalog schema version 3 records the rules of each snapshot since step 4b.3: a new
-version, or the `extra` column of the directory's node, NULL for directories so far).
+**`CACHEDIR.TAG` (step 4b.4, done: status at the end).** The Cache Directory Tagging
+Specification (https://bford.info/cachedir/): a directory holding a regular file `CACHEDIR.TAG`
+that starts with `Signature: 8a477f597d28d172789f06886806bc55` is a cache (GNU tar, borg and
+restic skip such directories with `--exclude-caches`). pytest (`.pytest_cache`), mypy
+(`.mypy_cache`) and cargo (`target/`) write one (checked here): the safe way to ignore
+`target/` or `build/` directories, which a name cannot tell apart from precious ones. With
+`ignore_cache_tags`, the scan reads the first 43 bytes of every `CACHEDIR.TAG` (I5) and records
+the flag of its directory (catalog schema version 3 records the rules of each snapshot since
+step 4b.3: a new version, or the `extra` column of the directory's node, NULL for directories
+so far).
 
 **Roadmap: phase 4b**, before step 5a.1 (so that the browsing layer and the TUI show the
 ignored entries and the units from the start); the phase 6 parts (actions on units, kept
@@ -1089,7 +1090,7 @@ patterns, cleaning plans) go with phase 6:
 - *4b.3 Interfaces:* `[rules]`, the options, the text and JSON reports, the scan skipping the
   reads of ignored files, the catalog recording the rules of each scan (schema version 3), the
   man page and the README.
-- *4b.4 (optional):* `CACHEDIR.TAG`.
+- *4b.4 (optional, done):* `CACHEDIR.TAG`.
 
 Exit criterion: the two motivating cases give the expected reports (one labelled group;
 nothing inside a `.git` reported by itself, and `c1` not redundant), the oracle properties
@@ -1354,6 +1355,88 @@ the reads), and the rules cost 0 to 4 % of the analysis at 10⁷ entries (4b.2).
   path patterns with their paths as of their scans; an entry both excluded and ignored (the
   fast way for `node_modules/`) counts for 0 B in the totals and labels, its bytes being
   unknown (never stat'ed).
+
+**Status of step 4b.4 (done, 2026-12-01).** The cache directories: with the rule
+`ignore_cache_tags` (`[rules]` of the configuration, `--ignore-cache-tags`), the directories
+holding a valid `CACHEDIR.TAG` are ignored entries, as if an ignore pattern matched them. Phase
+4b is complete. Checked with the command on scratch copies of a project, one of them holding
+the caches that pytest, mypy, ruff (a `CACHEDIR.TAG` too, checked here) and cargo (its
+`target/`) had just written: one group "identical except ignored entries" (`__pycache__/` by
+its pattern, the 4 caches by their tags); a report with the rule over a scan without it says on
+each root that the tags were not read; a report without the rule over a scan with it is
+partial, its `not-hashed` issue naming the rule of the scan.
+- *Code:*
+  - `scan.py`: `CACHE_TAG`, `CACHE_TAG_SIGNATURE`; `read_cache_tag()` (the first 43 bytes, with
+    the checks of I5: `open(O_NOFOLLOW | O_NONBLOCK | O_NOATIME)`, `fstat` equal to the `lstat`,
+    `pread`, `fstat` again); `scan(cache_tags=True)` reads, right after its `lstat`, every
+    regular file named exactly `CACHEDIR.TAG` (status OK, at least 43 bytes; never a symbolic
+    link, a special file or a directory), and its directory is in `Tree.tagged` if it starts
+    with the signature; a tag that cannot be read consistently gets the status of the failure
+    (`changed`, `unreadable`, `vanished`), with its hard links at the end of the scan (as
+    `read_contents()` does), and its directory is not tagged.
+  - `rules.py`: `Rules.ignore_cache_tags` (in `equivalent()`), `Rules.ignore_rules` (the
+    patterns, then `None` for the cache directories), `Rules.ignoring()` (the rules as text);
+    `Masks` adds the tagged directories but the roots to the hits of the patterns, as a last
+    rule (an entry matching a pattern counts for it); `IgnoredTotal.pattern` is `None` for the
+    cache directories.
+  - `catalog.py`: no new schema version: the flag of a tagged directory in its `node.extra` (a
+    byte of flags, `_TAGGED`; NULL for the other directories, as before), set by `_node_rows()`
+    and read by the loader into `Tree.tagged`; `ignore_cache_tags` in the rules of the
+    snapshots (`root.rules`, absent: false) and in the options of the scans; a scan with the
+    rule reads the tags, and leaves out of its externals the files of the other snapshots below
+    their tagged directories (`_IgnoredFiles(rules, tagged)`: the flag of each directory met,
+    by primary key, cached); `analyze()`, `locate()` and `scan()` take `ignore_cache_tags`, as
+    `core.analyze()` does.
+  - `report.py`: the rules line ("ignoring ..., cache directories (CACHEDIR.TAG)"), the root
+    scanned without the rule in an analysis with it ("CACHEDIR.TAG not read, its cache
+    directories are compared"), the total of the rule ("cache directories (CACHEDIR.TAG)"); in
+    JSON, `ignore_cache_tags` in every `rules`, and `"pattern": null` for the total of the rule.
+    `core.py`: the `not-hashed` issue names the rule of the scan. `config.py`:
+    `ignore_cache_tags` (true or false). `cli.py`: `--ignore-cache-tags`, dropped from the
+    configuration by `--no-ignore`.
+- *Tests:* 314 tests, about 73 s. New: the tags read only with the rule, valid or not (exact
+  name, signature, length; symbolic links, FIFOs and directories named `CACHEDIR.TAG`), changed
+  since their `lstat` (`test_scan.py`); a cargo `target/` ignored and a `build/` without tag
+  compared, the rule after the patterns, tagged roots and units, the reads, a tag changed
+  during the scan, analyses with another rule than their scans (`test_rules.py`); the oracle
+  property of the ignored entries with tags in every directory of the trees (valid, longer,
+  of another last byte, too short) and the rule drawn, the tag files never disturbed (also
+  with 3,000 examples, and the other properties of the rules: `_IgnoredFiles` with tagged
+  directories anywhere); the flags recorded, the rule merged, the files of the cache
+  directories of other snapshots not read (`test_catalog.py`); `ignore_cache_tags` in
+  `test_config.py`; the option, the configuration and `--no-ignore` in the reports and JSON
+  (`test_cli.py`). The golden reports are unchanged (the rule is off by default).
+- *Measured* (one thread, NVMe through overlayfs, a tree of 122,201 entries holding 2,000 tagged
+  directories, two runs): the walk takes 0.605 to 0.611 s without the rule, 0.637 to 0.697 s
+  with it (15 to 45 µs per tag read, its page dropped after the read as for the other reads);
+  the masks 4.3 to 4.7 ms, 5.9 to 6.0 ms with the 2,000 tagged directories. Without the rule,
+  nothing changes but one test per entry of the walk.
+- *Choices made within the plan (to confirm):*
+  - the tags are read only with the rule, as specified: an analysis with the rule over a
+    snapshot scanned without it does not know its cache directories, compares them, and says
+    so on the root (scan again with the rule). Reading them in every scan (about 15 to 45 µs
+    per tag here) would let the rule apply to every snapshot without a rescan: to decide;
+  - every `CACHEDIR.TAG` is read, in every mode (`preview` included: the 43 bytes of the tags
+    are the only reads of a preview with the rule) and also in the directories that the
+    patterns already ignore (`.mypy_cache/`, `.pytest_cache/`...), so that the scan does not
+    depend on the patterns;
+  - a tagged root is not ignored, nor a tagged directory strictly inside a unit (the rules do
+    not apply there); a tagged unit is ignored (an ignore rule wins, as for the patterns);
+  - the rule comes after the patterns in the totals; its text label is "cache directories
+    (CACHEDIR.TAG)", its JSON `pattern` null;
+  - `--ignore-cache-tags`, not in the plan, gives the rule on the command line, as `--ignore`
+    and `--atomic` give theirs; `--no-ignore` drops `ignore_cache_tags` of the configuration
+    (`--no-ignore --ignore-cache-tags` keeps the rule);
+  - no schema version 4: the flags in `node.extra` and the key in `root.rules` are new data
+    that a catalog of version 3 holds without them (a 4b.3 pydfm ignores both);
+  - a snapshot partly scanned again keeps `ignore_cache_tags` only if both scans had it (unlike
+    the ignore patterns, merged): the rule also says that the tags were read, so that an
+    analysis with the rule says that some cache directories are not known.
+- *Residual limits found:* after such a merge, the files that the part scanned with the rule
+  did not read are never hashed in an analysis without it, and its `not-hashed` issue gives
+  the reasons of a preview (the merged rules no longer name the cache directories); a cache
+  whose tag cannot be read is compared (and the run partial); a snapshot scanned before step
+  4b.4, or without the rule, has no cache directory until scanned again with it.
 
 ### 2.4 Performance: I/O Strategy, Parallelism and Memory (P1)
 
@@ -1789,7 +1872,7 @@ priorities (integrity, then scale, then comfort).
 | **2. Catalog and incremental scans** (done) | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
-| **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; steps 4b.1 to 4b.3 done, exit criterion met; 4b.4 optional) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; `CACHEDIR.TAG` as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
+| **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; done on 2026-12-01, its optional step 4b.4 included) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; the cache directories of `CACHEDIR.TAG` (`ignore_cache_tags`) as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
 | **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
@@ -2700,11 +2783,10 @@ status of phase 4), to be confirmed by the developer.
    the real disks). Phase 5a (the TUI) specified on 2026-11-29 (step 5a.0, in 2.10 after the
    status of phase 4). Phase 4b (ignored entries and atomic units, 2.3.10) specified and
    decided on 2026-11-30, before phase 5a (decision 14); its step 4b.1 (the tests) done the
-   same day, its steps 4b.2 (the analysis) and 4b.3 (the interfaces) on 2026-12-01 (statuses
-   at the end of 2.3.10). Next: step 4b.4 (`CACHEDIR.TAG`, optional), one session per step,
-   then step 5a.1 (the browsing
-   layer, without Textual) and one session per step, from 5a.2 on once both devcontainer
-   images are rebuilt with `python3-textual`.
+   same day, its steps 4b.2 (the analysis), 4b.3 (the interfaces) and 4b.4 (`CACHEDIR.TAG`) on
+   2026-12-01 (statuses at the end of 2.3.10). Next: step 5a.1 (the browsing layer, without
+   Textual), one session per step, from 5a.2 on once both devcontainer images are rebuilt with
+   `python3-textual`.
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 

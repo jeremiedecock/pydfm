@@ -24,6 +24,9 @@ LEAF_KINDS = frozenset({"file", "symlink", "fifo", "socket", "other"})
 BUILTIN_ATOMIC = ("*.git", ".hg", ".svn", ".bzr")
 """The atomic rules always in effect (PLAN.md 2.3.10)."""
 
+CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+"""What a valid ``CACHEDIR.TAG`` starts with (https://bford.info/cachedir/)."""
+
 
 @dataclass(frozen=True)
 class Node:  # pylint: disable=too-many-instance-attributes
@@ -124,23 +127,37 @@ class Forest:
         self.nodes[path] = node
         return node
 
-    def rules(
-        self, ignore: Sequence[str] = (), atomic: Sequence[str] = ()
-    ) -> tuple[set[str], set[str]]:
-        """The ignored entries and the atomic units under the rules ``ignore`` and ``atomic``
-        (the latter added to :data:`BUILTIN_ATOMIC`), by path (PLAN.md 2.3.10).
+    def tagged(self) -> set[str]:
+        """The directories holding a valid ``CACHEDIR.TAG``: a regular file of that name
+        starting with :data:`CACHE_TAG_SIGNATURE`."""
+        return {
+            node.parent
+            for node in self.nodes.values()
+            if node.parent is not None
+            and node.kind == "file"
+            and node.name == "CACHEDIR.TAG"
+            and isinstance(content := node.key[-1], bytes)
+            and content.startswith(CACHE_TAG_SIGNATURE)
+        }
 
-        An entry is ignored when it matches an ignore rule or is below an entry that does
-        (never inside a unit, where the rules do not apply), or when it is a directory holding
-        entries, all of them ignored (as listed: an unreadable directory is not). A unit is an
-        entry matching an atomic rule, neither ignored nor inside another unit. A root is
-        never ignored (its own name and path are not matched), but is a unit when its name
-        matches.
+    def rules(
+        self, ignore: Sequence[str] = (), atomic: Sequence[str] = (), cache_tags: bool = False
+    ) -> tuple[set[str], set[str]]:
+        """The ignored entries and the atomic units under the rules ``ignore``, ``atomic`` (added
+        to :data:`BUILTIN_ATOMIC`) and ``cache_tags``, by path (PLAN.md 2.3.10).
+
+        An entry is ignored when it matches an ignore rule (a pattern, or, with ``cache_tags``,
+        a directory of :meth:`tagged`) or is below an entry that does (never inside a unit,
+        where the rules do not apply), or when it is a directory holding entries, all of them
+        ignored (as listed: an unreadable directory is not). A unit is an entry matching an
+        atomic rule, neither ignored nor inside another unit. A root is never ignored (its own
+        name, path and tag do not count), but is a unit when its name matches.
         """
         ignored: set[str] = set()
         units: set[str] = set()
         in_units: set[str] = set()
         atomic = (*BUILTIN_ATOMIC, *atomic)
+        tagged = self.tagged() if cache_tags else set()
         for node in self.nodes.values():  # Preorder: parents first.
             path, parent = node.path, node.parent
             full_path = os.path.join(self.base, path)
@@ -149,7 +166,10 @@ class Forest:
                 in_units.add(path)
             elif parent in ignored or (
                 parent is not None
-                and any(rule_matches(rule, full_path, node.name, is_dir) for rule in ignore)
+                and (
+                    path in tagged
+                    or any(rule_matches(rule, full_path, node.name, is_dir) for rule in ignore)
+                )
             ):
                 ignored.add(path)
             elif any(rule_matches(rule, full_path, node.name, is_dir) for rule in atomic):

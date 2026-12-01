@@ -93,7 +93,7 @@ Phase 4 (similarity and containment):
 - Library API: ``pydfm.compare`` (``similar()``, ``compare()``), ``Analysis.redundant`` and
   ``Analysis.containment`` in ``pydfm.core``.
 
-Phase 4b (ignored entries and atomic units), in progress:
+Phase 4b (ignored entries and atomic units):
 
 - Ignore rules (``--ignore PATTERN``, ``--no-ignore``, ``ignore`` in the new ``[rules]`` table
   of the configuration; nothing ignored by default, a recommended list in the README and the
@@ -104,6 +104,11 @@ Phase 4b (ignored entries and atomic units), in progress:
   the number and bytes of the ignored entries of each copy (also for the redundant directories,
   ``where``, ``similar`` and ``diff``), and what each rule ignores with the directories holding
   the most.
+- The cache directories (``--ignore-cache-tags``, ``ignore_cache_tags`` in ``[rules]``): the
+  directories holding a valid ``CACHEDIR.TAG`` (https://bford.info/cachedir/, written by
+  pytest, mypy, ruff and cargo) are ignored too, a scan with this rule reading the first 43
+  bytes of these files and recording the cache directories in the catalog (a report with the
+  rule over a scan without it compares them, and says so).
 - Version-control directories (``.git``, bare repositories ``NAME.git``, ``.hg``, ``.svn``,
   ``.bzr``) are atomic units: one content each, compared whole (names included); nothing
   inside them is reported by itself any more (the duplicates found only inside repositories
@@ -115,12 +120,13 @@ Phase 4b (ignored entries and atomic units), in progress:
 - ``scan --exclude`` patterns ending with ``/`` match directories only (``build/`` was read as
   the path ``$PWD/build``).
 - Catalog schema version 3: the rules of the scans of each snapshot (versions 1 and 2 are
-  upgraded by the first scan).
-- Library API: ``pydfm.rules`` (``Rules``, ``Masks``); ``ignore`` and ``atomic`` patterns for
-  ``Catalog.scan()``, ``Catalog.analyze()``, ``Catalog.locate()`` and
-  ``pydfm.core.analyze()``; ``Root.rules``, ``ScanResult.rules`` and ``issues``,
+  upgraded by the first scan), and the cache directories found by the scans with the rule.
+- Library API: ``pydfm.rules`` (``Rules``, ``Masks``); ``ignore`` and ``atomic`` patterns and
+  ``ignore_cache_tags`` for ``Catalog.scan()``, ``Catalog.analyze()``, ``Catalog.locate()``
+  and ``pydfm.core.analyze()``; ``Root.rules``, ``ScanResult.rules`` and ``issues``,
   ``Analysis.ignored_directories``, ``pydfm.core.files_to_read()``, the ``files`` of
-  ``read_contents()``.
+  ``read_contents()``; ``scan(cache_tags=True)``, ``Tree.tagged`` and ``read_cache_tag()`` in
+  ``pydfm.scan``.
 
 0.1 (2010-02-16)
 ----------------

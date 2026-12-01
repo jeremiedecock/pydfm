@@ -198,9 +198,10 @@ class Result:  # pylint: disable=too-many-instance-attributes
     number of those entries and their bytes: the entries counted are the top-most ones that
     match an ignore rule (none is inside another one counted), the bytes are those of every
     regular file at or below them."""
-    ignored_totals: dict[str, tuple[int, int]] = field(default_factory=dict)
-    """For every ignore rule in effect, the entries that it ignores and their bytes, counted
-    as in :attr:`ignored` (an entry matching several rules counts for the first one)."""
+    ignored_totals: dict[str | None, tuple[int, int]] = field(default_factory=dict)
+    """For every ignore rule in effect (its pattern, ``None`` for the cache directories), the
+    entries that it ignores and their bytes, counted as in :attr:`ignored` (an entry matching
+    several rules counts for the first one)."""
     inside_units: frozenset[str] = frozenset()
     """The members of the claimed groups that are strictly inside an atomic unit (shown as
     copies, flagged; PLAN.md 2.3.10)."""
@@ -291,22 +292,31 @@ def run_analysis(  # pylint: disable=too-many-arguments,too-many-locals
     exclude: Sequence[str] = (),
     ignore: Sequence[str] = (),
     atomic: Sequence[str] = (),
+    ignore_cache_tags: bool = False,
 ) -> Result:
     """Scan the trees ``base/root`` for each root (relative paths, or ``.``) into the catalog
     of ``base``, then analyze them.
 
-    The entries matching the ``exclude`` patterns are not scanned. ``ignore`` and ``atomic``
-    are the rules of PLAN.md 2.3.10 (ignored entries, atomic units added to the built-in
-    ones), given to the scan and to the analysis.
+    The entries matching the ``exclude`` patterns are not scanned. ``ignore``, ``atomic`` and
+    ``ignore_cache_tags`` are the rules of PLAN.md 2.3.10 (ignored entries, atomic units added
+    to the built-in ones, cache directories ignored), given to the scan and to the analysis.
     """
     base = base.resolve()
     paths = [os.path.join(base, root) for root in roots]
     catalog = catalog_for(base)
     hooks = dataclasses.replace(HOOKS, clock=lambda: time.time_ns() + SETTLED_NS)
     catalog.scan(
-        paths, cross_mounts=cross_mounts, exclude=exclude, hooks=hooks, ignore=ignore, atomic=atomic
+        paths,
+        cross_mounts=cross_mounts,
+        exclude=exclude,
+        hooks=hooks,
+        ignore=ignore,
+        atomic=atomic,
+        ignore_cache_tags=ignore_cache_tags,
     )
-    analysis = catalog.analyze(paths, ignore=ignore, atomic=atomic)
+    analysis = catalog.analyze(
+        paths, ignore=ignore, atomic=atomic, ignore_cache_tags=ignore_cache_tags
+    )
 
     def rel(path: str) -> str:
         return os.path.relpath(path, base)
