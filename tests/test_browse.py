@@ -361,6 +361,8 @@ def check_pages(browser: Browser, entry: int, limit: int) -> None:
         expected = kids if order == "name" else sorted(kids, key=KEYS[order], reverse=True)
         rows = every_page(children_pages(browser, entry, order), limit)
         assert rows == expected, order
+        positions = [browser.position(kid.entry, order=order) for kid in expected]
+        assert positions == list(range(len(expected))), order
         for offset in range(0, len(kids), limit):
             listing = browser.children(entry, order=order, offset=offset, limit=limit)
             assert listing.directory == directory
@@ -375,6 +377,22 @@ def check_pages(browser: Browser, entry: int, limit: int) -> None:
                 sum(kid.freed for kid in others),
                 sum(kid.ignored_bytes for kid in others),
             )
+
+
+def check_roots(browser: Browser) -> None:
+    """In every order, the roots are sorted as specified (decreasing figures, ties in the order
+    of the tree), and the position of each is its place in that list."""
+    roots = browser.roots()
+    assert [item.entry for item in roots] == [
+        entry
+        for entry in range(len(browser.analysis.tree))
+        if browser.analysis.tree.parent[entry] < 0
+    ]
+    for order in ORDERS:
+        expected = roots if order == "name" else sorted(roots, key=KEYS[order], reverse=True)
+        assert browser.roots(order=order) == tuple(expected), order
+        positions = [browser.position(root.entry, order=order) for root in expected]
+        assert positions == list(range(len(expected))), order
 
 
 @pytest.mark.parametrize("window", [0, 7, 100, 2_000])
@@ -415,6 +433,11 @@ def test_children_of_a_file_and_errors() -> None:
         lambda: browser.groups("files", names="same"),
         lambda: browser.groups("files", under=10),
         lambda: browser.redundant(limit=-1),
+        lambda: browser.roots(order="mtime"),
+        lambda: browser.position(1, order="mtime"),
+        lambda: browser.position(4),
+        lambda: browser.copies(4),
+        lambda: browser.copies(1, offset=-1),
     ):
         with pytest.raises(ValueError):
             call()
@@ -578,6 +601,8 @@ def check_where(browser: Browser) -> None:
         assert [dataclasses.astuple(copy) for copy in copies] == [
             dataclasses.astuple(copy) for copy in location.copies
         ]
+        query = functools.partial(browser.copies, entry)
+        assert every_page(query) == copies and every_page(query, limit=PAGE) == copies
         where = browser.where(entry)
         assert (where.item.state, where.unverified) == (location.state, location.unverified)
 
@@ -680,6 +705,7 @@ def test_browser_agrees_with_the_oracle(scenario: RulesScenario, overlap: bool) 
     check_figures(browser, forest, base)
     check_sums(browser)
     check_items(browser)
+    check_roots(browser)
     for entry in range(len(browser.analysis.tree)):
         check_pages(browser, entry, 2)
     with mock.patch("pydfm.browse.WINDOW", 3):  # The tail selected, the middle sorted.
@@ -808,3 +834,34 @@ def test_progress_callback_cancels(tree: TreeBuilder, phase: str) -> None:
     assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
     with Catalog(path, readonly=True) as catalog:
         assert catalog.analyze([base]).groups
+
+
+def test_progress_of_where(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In a preview, ``where`` counts the files never hashed of the sizes of an entry by one
+    pass over its subtree (phase ``where``, reporting every few entries), which a callback
+    raising cancels; the pages of ``copies`` count nothing."""
+    base = tree({"r": SPREAD, "s": SPREAD}).resolve()
+    monkeypatch.setattr(pydfm.scan, "PROGRESS_STEP", 3)
+    with Catalog(":memory:") as catalog:
+        catalog.scan([base / "r", base / "s"], mode="preview")
+        browser = Browser(catalog.analyze())
+    first = browser.entry_of(str(base / "r"))
+    assert first is not None and browser.analysis.classes.unresolved
+    reports: list[Progress] = []
+    hooks = Hooks(progress=reports.append)
+    where = browser.where(first, hooks=hooks)
+    check_progress(reports, ["where"], 3)
+    assert reports[0].total == browser.analysis.tree.end[first] - first
+    assert where == browser.where(first)
+    assert where.unverified == locate(browser.analysis, first).unverified == 23  # Those of s.
+    reports.clear()
+    file = browser.entry_of(str(base / "r" / "d0" / "y"))  # Candidates: the other y files.
+    assert file is not None
+    assert browser.copies(file) == browser.where(file).copies and browser.copies(file).total == 23
+    assert not reports
+
+    def cancel(_: Progress) -> None:
+        raise Cancelled("where")
+
+    with pytest.raises(Cancelled):
+        browser.where(first, hooks=Hooks(progress=cancel))

@@ -1873,7 +1873,7 @@ priorities (integrity, then scale, then comfort).
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
 | **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; done on 2026-12-01, its optional step 4b.4 included) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; the cache directories of `CACHEDIR.TAG` (`ignore_cache_tags`) as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
-| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; steps 5a.1 (the browsing layer) and 5a.2 (the skeleton of the application: the command, the load, the overview, the paged lists) done on 2026-12-01. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
+| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; steps 5a.1 (the browsing layer), 5a.2 (the skeleton of the application: the command, the load, the overview, the paged lists) and 5a.3 (the tree browser, "where else is this?", copying and opening) done on 2026-12-01. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
 | **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
@@ -2251,8 +2251,8 @@ the containment property of the oracle holds (no `xfail` left).
   - The containment, the class index and the measures are Python loops (about 0.5 µs per
     entry); `where` does not report the contents of a directory found nowhere else yet.
 
-**Phase 5a: the TUI (specified on 2026-11-29, step 5a.0; steps 5a.1 and 5a.2 done on
-2026-12-01, their statuses after the steps; steps 5a.3 to 5a.6 to do).** What it
+**Phase 5a: the TUI (specified on 2026-11-29, step 5a.0; steps 5a.1 to 5a.3 done on
+2026-12-01, their statuses after the steps; steps 5a.4 to 5a.6 to do).** What it
 shows is in 2.7; how it is built is specified below, in steps that each fit one session and end
 with all checks passing (`just lint`, `just mypy`, `just test`, `just deb`), this plan updated.
 
@@ -2795,6 +2795,109 @@ above: the `tui` subcommand, the application, its loading screen, the overview, 
   wheel scrolls within the page shown (the keys cross the pages); a failing import of `rich`
   alone is reported as Textual missing (`python3-textual` depends on it).
 
+**Status of step 5a.3 (done, 2026-12-01).** The tree browser and "where else is this?", with
+copying and opening, as specified above. 379 tests (14 new), about 110 s.
+- *Code:*
+  - `tui.py`: `TreeScreen` (the mode `tree`, key `2`), in the manner of `ncdu`: the children
+    of a directory (above the roots: the roots), columns Size, Unique, Freed, Dup, Flags and
+    Name (`/` after a directory, ` -> target` after a symbolic link, its status in parentheses
+    when not OK); above them the path of the directory on one line, cropped by its beginning
+    (`PathLine`), its figures and the order, whose column is marked in the header of the list
+    (▼, ▲ for the names). Keys: `s` the next order (the same row highlighted), Right into the
+    directory highlighted, Left and Backspace up (the row of the directory left highlighted;
+    above the roots, the roots), Enter into a directory or "where else" for anything else; the
+    columns and the flags explained in the keys panel (the help of its list). It opens on the
+    children of the root when there is one, on the roots otherwise. The flags, at five
+    positions: `=` copied; `*` nothing lost (state ok, `lost` 0, not inside a unit); `R`
+    redundant; the state: `!` incomplete, `?` unverified, `e` empty, `i` ignored; `U` an
+    atomic unit, `u` inside one; colors repeat them. `WhereScreen` (pushed on the current
+    view; Escape, shown as "Back", returns): the whole path of the entry, its kind, status,
+    size, files and state in words, the selection searched ("the whole catalog", or the paths
+    given), the files elsewhere never hashed of its sizes (counted in a worker whenever some
+    files of the analysis were never hashed, its progress shown; closing the screen or
+    quitting cancels it through its hook), then its copies (Copy, Data `copy` or `linked`,
+    Names `same` or `differ`, Mounted), paged. The rows naming an entry (`PagedTable(entry=)`:
+    the roots, the directories holding ignored entries and the issues of the overview, the
+    tree, the copies): Enter opens the entry (a directory in the tree, anything else in "where
+    else"; the entry of an issue is shown in the tree), `t` shows it in the tree (the screens
+    pushed on the tree closed), `w` where else, `c` copies its path (OSC 52) only when it
+    `isprintable()`, `o` opens its directory (itself, or the parent of anything else) with
+    `xdg-open` (an argument list, a new session, the standard streams on `/dev/null`, a thread
+    waiting for it), only with `DISPLAY` or `WAYLAND_DISPLAY` set, its root mounted and the path
+    a directory for `lstat` now; a refusal says why, in a notification that never holds a path
+    (notifications are markup); a row naming no entry (a root not scanned, an issue of a path
+    outside the tree) gets a notice; these keys are hidden on the lists naming no entries (the
+    findings), and `t` in the tree. The line under the list describes the entry in words: its
+    whole path, its kind (and target), status and detail, size and files, what is known of its
+    contents ("3 contents found nowhere else, 1.2 MiB", "an exact copy exists elsewhere"...),
+    then a redundant directory, an atomic unit, the ignored entries held, "not mounted: the
+    path of its scan". `PagedTable`: `entry`, `position` (the row highlighted first),
+    `reload(position)`, `set_columns()`; compact footers; `TuiApp.fail()` (an error in any
+    worker ends the application as one of the load does), `hooks()`, `show_in_tree()`,
+    `open_entry()`, `copy_path()`, `open_directory()`.
+  - `browse.py`: `roots(order=)` (the roots in each order), `position(entry, order=)` (the
+    position of an entry in the list holding it: among the children of its directory, its
+    rank counted in one pass over their figures in C, or found in their order when sorted;
+    among the roots for a root), `copies()` (the pages of the copies of `where()`, without its
+    count), `where(hooks=)` (the count of the files never hashed reported by passes as the
+    phase `where`, and cancellable); `scan.Progress` documents the phase.
+- *Tests:* `test_tui.py` (13 new): the tree at 80 × 24 and 120 × 40 on a hand-made tree
+  (copies, a redundant directory, a unique file, hard links, empty items, an ignored
+  directory, a symbolic link, units): its rows, figures and flags, every order (the same row
+  highlighted), into, up and to the roots, Enter on a root, a directory and a symbolic link;
+  the pages of a directory of 450 children (Ctrl-End, into its last child and back to its page
+  and row, every order); the flags of entries not known (an unreadable file and directory), of
+  units and their entries, of the candidates of a preview; names shown literally and escaped
+  in the tree; where else (the copies of `locate()`, `w` on a copy, `t` on a copy closing the
+  screens pushed, a directory), the files never hashed counted in a worker as `locate()`
+  counts them, the count cancelled by closing the screen and by quitting (within a second);
+  the jumps of the overview (Enter on a root, on a root not scanned, on an issue, on a
+  directory holding ignored entries; `t` and `w` on a root; the keys hidden on the findings);
+  copying (a plain path copied; a newline, an undecodable byte and a zero-width space refused);
+  opening (no graphical session, `DISPLAY`, `WAYLAND_DISPLAY`, a directory, a file, a directory
+  replaced by a file, a root not mounted, `xdg-open` missing). `test_browse.py`: the positions
+  in every order (pages of 450 children with every `WINDOW`, and the property against the
+  oracle), the roots in every order, `copies()` against `locate()`, the progress of `where` and
+  its cancellation, the errors. `test_scale.py`: `copies()`, `position()` in every order,
+  `roots()`.
+- *Measured* (10.3·10⁶ entries, the 333,333 children of the synthetic root): `position()` 2 ms
+  once the order of the directory is known, and the page holding the entry 6 ms; a jump into a
+  directory never listed costs its children and the figures of the order once, as its first
+  page does (9 to 68 ms), and, when the entry lies between the first and the last 2,000 rows of
+  the order, the sort of the children once per order (100 to 134 ms): up to 0.2 s for the
+  first jump into the middle of such a directory, a few ms afterwards. `roots()`, `copies()`
+  and `parents()`: under 0.1 ms.
+- *Choices made within the plan (to confirm):*
+  - the flags of phase 4b: `i` at the position of the states (ignored is one), `U` and `u` at a
+    fifth position; `*` neither inside a unit (its `lost` 0 says nothing: the unit is the
+    content) nor for an entry whose state is not ok;
+  - Dup: the integer percentage of the figures, rounded down (100% only when every byte
+    compared has a copy), blank without bytes compared (ignored entries, empty items, symbolic
+    links); the hard links of a file count as copies of it there (its `unique` is 0), as in
+    the browsing layer;
+  - the roots sorted in the order of the view too (`roots(order=)`, added); the tree opens on
+    the children of the single root, or on the roots when there are several;
+  - `position()` and `copies()` added to the browsing layer (the jumps, and the pages of copies
+    that must not count the files never hashed again), `where()` given hooks;
+  - Enter on an issue shows its entry in the tree, highlighted, rather than opening it (an
+    unreadable directory has no children to show); Enter on a symbolic link, a special file or
+    an entry of unknown kind: where else (which says why nothing is compared);
+  - where else counts the files never hashed in a worker whenever some files of the analysis
+    were never hashed, whatever the size of the subtree (one path, the view never waits; the
+    count is instant for small subtrees), rather than only beyond 10⁵ entries;
+  - a mouse click on a row opens it, as Enter does (the selection of `DataTable`);
+  - `o` refuses a symbolic link in place of the directory (`lstat`) and an `xdg-open` that
+    cannot be run; a thread waits for `xdg-open`, so that it leaves no zombie;
+  - the path of the directory of the tree on one line, cropped by its beginning (the whole
+    path of each row is in the line under the list); the footers compact (the keys of the
+    tree fit in 80 columns).
+- *Residual limits:* the first jump to an entry in the middle of the order of a directory of
+  some 10⁵ children sorts them (about 0.1 s, as the pages in the middle of 5a.1), up to 0.2 s
+  with the figures of a directory never listed (a sort of packed integer keys, the figure and
+  the position in one integer, is slower: 130 ms instead of 72 to 81 ms for 333,333 keys); a
+  mouse click opens a row at once; the count of the files never hashed is cancelled at its
+  next report (every 10⁵ entries: a few ms).
+
 ## 3. Prospective: Changes of Technical Stack
 
 Reference point: the *corrected* Python version of section 2 (I/O funnel, device-aware
@@ -2984,10 +3087,11 @@ status of phase 4), to be confirmed by the developer.
    status of phase 4). Phase 4b (ignored entries and atomic units, 2.3.10) specified and
    decided on 2026-11-30, before phase 5a (decision 14); its step 4b.1 (the tests) done the
    same day, its steps 4b.2 (the analysis), 4b.3 (the interfaces) and 4b.4 (`CACHEDIR.TAG`) on
-   2026-12-01 (statuses at the end of 2.3.10). Steps 5a.1 (the browsing layer, without Textual)
-   and 5a.2 (the skeleton of the Textual application) done on 2026-12-01 (statuses in 2.10,
-   after the steps of phase 5a). Next: step 5a.3 (the tree browser and "where else is this?"),
-   one session per step.
+   2026-12-01 (statuses at the end of 2.3.10). Steps 5a.1 (the browsing layer, without Textual),
+   5a.2 (the skeleton of the Textual application) and 5a.3 (the tree browser and "where else is
+   this?") done on 2026-12-01 (statuses in 2.10, after the steps of phase 5a). Next: step 5a.4
+   (the duplicate groups and the redundant directories, and the jumps between views), one
+   session per step.
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 

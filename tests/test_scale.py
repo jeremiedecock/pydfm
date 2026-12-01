@@ -262,6 +262,13 @@ def test_browser_at_scale() -> None:  # pylint: disable=too-many-locals
         )
     queries["where file"] = functools.partial(browser.where, deep)
     queries["where root"] = functools.partial(browser.where, root)
+    queries["copies"] = functools.partial(browser.copies, deep, offset=PAGE)
+    # The position of the last child of the root in each order (a jump to it, a change of
+    # order), its figures known (the first page of each order costs them).
+    youngest = browser.children(root, order="name", offset=last).page.rows[-1].entry
+    for order in ORDERS:
+        queries[f"position {order}"] = functools.partial(browser.position, youngest, order=order)
+    queries["roots"] = functools.partial(browser.roots, order="size")
     queries["redundant"] = browser.redundant
     queries["redundant under"] = functools.partial(browser.redundant, under=root)
     queries["group_of"] = functools.partial(browser.group_of, deep)

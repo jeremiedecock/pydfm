@@ -239,8 +239,9 @@ class Progress:  # pylint: disable=too-many-instance-attributes
     """Progress of a scan (phase ``scan``), of the hashing of the files (``read``), of the
     loading of snapshots from a catalog (``load``), of an analysis (``analyze``), of the making
     of a :class:`~pydfm.browse.Browser` (``browse``), or of the computations of
-    :func:`~pydfm.compare.similar` (``similar``) and :func:`~pydfm.compare.compare`
-    (``compare``)."""
+    :func:`~pydfm.compare.similar` (``similar``), :func:`~pydfm.compare.compare`
+    (``compare``) and :meth:`~pydfm.browse.Browser.where` (``where``: the files never hashed
+    of the sizes of an entry, counted over its subtree)."""
 
     phase: str
     entries: int

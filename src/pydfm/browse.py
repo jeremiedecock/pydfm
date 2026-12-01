@@ -55,11 +55,12 @@ __all__ = [
 import bisect
 import heapq
 import itertools
+import operator
 import os
 import threading
 from array import array
 from collections import Counter, OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from pydfm.compare import Comparison, Difference, Similar, compare, similar
@@ -307,6 +308,20 @@ def _check_page(offset: int, limit: int) -> None:
         raise ValueError(f"a page needs an offset and a limit of 0 or more: {offset}, {limit}")
 
 
+def _check_order(order: str) -> None:
+    if order not in ORDERS:
+        raise ValueError(f"unknown order: {order!r} (one of {', '.join(ORDERS)})")
+
+
+_ITEM_KEYS: dict[str, Callable[[Item], float]] = {
+    "size": lambda item: item.size,
+    "unique": lambda item: item.unique,
+    "freed": lambda item: item.freed,
+    "dup": lambda item: item.dup,
+}
+"""The figures of the orders by decreasing figure (:data:`ORDERS`), from an :class:`Item`."""
+
+
 class Browser:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
     """The queries of the views over ``analysis`` (see the module), built with the progress
     reported to ``hooks`` (phase ``browse``: its callback may raise to cancel)."""
@@ -394,9 +409,14 @@ class Browser:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         if not 0 <= entry < len(self.analysis.tree):
             raise ValueError(f"no entry {entry} in the analysis")
 
-    def roots(self) -> tuple[Item, ...]:
-        """The roots scanned, in the order of the tree."""
-        return tuple(map(self.item, self._roots))
+    def roots(self, *, order: str = "name") -> tuple[Item, ...]:
+        """The roots scanned (all of them: the list above the roots), by decreasing ``order``
+        (:data:`ORDERS`), ties in the order of the tree (``name``: in that order)."""
+        _check_order(order)
+        items = tuple(map(self.item, self._roots))
+        if order == "name":
+            return items
+        return tuple(sorted(items, key=_ITEM_KEYS[order], reverse=True))  # Stable.
 
     def item(self, entry: int) -> Item:
         """The entry ``entry`` and its figures."""
@@ -563,13 +583,10 @@ class Browser:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         pages select their rows (:data:`WINDOW`), the others sort the children once, then cost
         what they show; the children and their orders are kept for the last
         :data:`KEPT_LISTINGS` directories."""
-        if order not in ORDERS:
-            raise ValueError(f"unknown order: {order!r} (one of {', '.join(ORDERS)})")
+        _check_order(order)
         self._check(entry)
         _check_page(offset, limit)
-        children = self._listings.get(entry) or self._listings.put(
-            entry, _Children(self.analysis.tree.end, entry)
-        )
+        children = self._children(entry)
         rows = tuple(
             self.item(children.kids[position])
             for position in self._page(children, order, offset, limit)
@@ -590,6 +607,39 @@ class Browser:  # pylint: disable=too-many-instance-attributes,too-many-public-m
                 ignored_bytes=directory.ignored_bytes - sum(row.ignored_bytes for row in rows),
             )
         return Listing(directory, Page(rows, offset, len(children.kids)), rest)
+
+    def _children(self, entry: int) -> _Children:
+        """The children of the entry ``entry``, kept for the last :data:`KEPT_LISTINGS`
+        directories."""
+        return self._listings.get(entry) or self._listings.put(
+            entry, _Children(self.analysis.tree.end, entry)
+        )
+
+    def position(self, entry: int, *, order: str = "size") -> int:
+        """The position of the entry ``entry`` in the list holding it, in the order ``order``:
+        among the children of its directory (the offset of its row in the pages of
+        :meth:`children`), or among the roots (:meth:`roots`) for a root.
+
+        It costs the children of its directory and their figures in that order (once, as the
+        first page of :meth:`children` does), then one pass over these figures in C (a view
+        lands on the entry: a jump, a change of order, going up)."""
+        _check_order(order)
+        self._check(entry)
+        parent = self.analysis.tree.parent[entry]
+        if parent < 0:
+            roots = self.roots(order=order)
+            return next(number for number, item in enumerate(roots) if item.entry == entry)
+        children = self._children(parent)
+        at = bisect.bisect_left(children.kids, entry)  # Its position in the order of the tree.
+        if order == "name":
+            return at
+        if (positions := children.orders.get(order)) is not None:
+            return positions.index(at)
+        keys = self._keys(children, order)
+        key = keys[at]
+        # The larger figures come first, then the equal ones in the order of the tree.
+        larger: int = sum(map(operator.lt, itertools.repeat(key), keys))
+        return larger + keys[:at].count(key)
 
     # GROUPS ###################################################################
 
@@ -708,16 +758,31 @@ class Browser:  # pylint: disable=too-many-instance-attributes,too-many-public-m
 
     # COPIES AND ISSUES ########################################################
 
-    def where(self, entry: int, *, offset: int = 0, limit: int = PAGE) -> Where:
+    def where(
+        self, entry: int, *, offset: int = 0, limit: int = PAGE, hooks: Hooks = NO_HOOKS
+    ) -> Where:
         """Every copy of the contents of the entry ``entry`` (:func:`pydfm.core.locate`), its
         copies paged: a page costs what it shows, plus the subtree of the entry when some
-        files of the analysis were never hashed (to count those of its sizes)."""
+        files of the analysis were never hashed (to count those of its sizes: its progress
+        reported to ``hooks``, phase ``where``, whose callback may raise to cancel). The next
+        pages of copies are those of :meth:`copies`."""
         _check_page(offset, limit)
         item = self.item(entry)
         if item.state not in ("ok", "unverified"):
             return Where(item, 0, Page((), offset, 0))
-        unverified = self._unverified(entry) if self.analysis.classes.unresolved else 0
+        unverified = 0
+        if self.analysis.classes.unresolved:
+            unverified = self._unverified(entry, Steps(hooks, "where"))
         return Where(item, unverified, self._copies(entry, offset, limit))
+
+    def copies(self, entry: int, *, offset: int = 0, limit: int = PAGE) -> Page[Copy]:
+        """A page of the copies of the contents of the entry ``entry`` (those of
+        :meth:`where`, without counting the files never hashed): it costs what it shows."""
+        _check_page(offset, limit)
+        self._check(entry)
+        if state_of(self.analysis, entry) not in ("ok", "unverified"):
+            return Page((), offset, 0)
+        return self._copies(entry, offset, limit)
 
     def _copies(self, entry: int, offset: int, limit: int) -> Page[Copy]:
         """A page of the other entries of the class of ``entry``, in preorder."""
@@ -735,9 +800,10 @@ class Browser:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             rows.append(copy_of(analysis, entry, other, self._unmounted))
         return Page(tuple(rows), offset, count - 1)
 
-    def _unverified(self, entry: int) -> int:
+    def _unverified(self, entry: int, steps: Steps) -> int:
         """The files never hashed outside the entry ``entry`` that have the size of one of
-        its files (its ignored files aside), as :func:`pydfm.core.locate` counts them."""
+        its files (its ignored files aside), as :func:`pydfm.core.locate` counts them (one
+        pass over its subtree, reported to ``steps``)."""
         tree, ignored = self.analysis.tree, self.analysis.masks.ignored
         if self._unresolved is None:
             unresolved, remap = self.analysis.classes.unresolved, self.analysis.classes.remap
@@ -749,9 +815,10 @@ class Browser:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         stop = tree.end[entry]
         kind, size = tree.kind, tree.size
         file = int(Kind.FILE)
+        steps.start(stop - entry)
         held = {
             size[other]
-            for other in range(entry, stop)
+            for other in steps.range(entry, stop)
             if kind[other] == file and size[other] > 0 and not ignored[other]
         }
         # The files never hashed compared through a link inside the entry have one of its
