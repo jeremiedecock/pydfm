@@ -908,8 +908,9 @@ duplicates.
 
 Three proposals of the developer (2026-11-30), challenged and specified here, then adopted by
 the developer the same day with the answers proposed (the decisions at the end, and decision
-14 of section 4); the analysis is implemented (steps 4b.1 and 4b.2, statuses at the end), the
-interfaces are to come (step 4b.3), and the actions with phase 6. Two cases
+14 of section 4); the analysis and its interfaces are implemented (steps 4b.1 to 4b.3,
+statuses at the end), `CACHEDIR.TAG` is the optional step 4b.4, and the actions come with
+phase 6. Two cases
 motivate them, both checked on scratch trees (2026-11-30):
 
 - **Generated files.** Two copies of one Python project, one of them also holding
@@ -1070,7 +1071,8 @@ such directories with `--exclude-caches`). pytest (`.pytest_cache`), mypy (`.myp
 cargo (`target/`) write one (checked here): the safe way to ignore `target/` or `build/`
 directories, which a name cannot tell apart from precious ones. With `ignore_cache_tags`, the
 scan reads the first 43 bytes of every `CACHEDIR.TAG` (I5) and records the flag of its
-directory (catalog schema version 3, with the rules of each scan).
+directory (catalog schema version 3 records the rules of each snapshot since step 4b.3: a new
+version, or the `extra` column of the directory's node, NULL for directories so far).
 
 **Roadmap: phase 4b**, before step 5a.1 (so that the browsing layer and the TUI show the
 ignored entries and the units from the start); the phase 6 parts (actions on units, kept
@@ -1259,6 +1261,99 @@ rules, the built-in units included, costs what it cost before.
   kept alive makes the next one about 18 % slower at 10⁷ entries (the garbage collector walks
   its objects); the TUI (phase 5a), which may analyze again with other rules, should drop the
   previous analysis first, or `gc.freeze()` it.
+
+**Status of step 4b.3 (done, 2026-12-01).** The interfaces of the rules: the configuration, the
+options, the reports, the scans skipping the reads of the ignored files and the catalog
+recording the rules of each snapshot. The exit criterion of phase 4b is met (4b.4 being
+optional): the two motivating cases give the expected reports (checked with the command on
+scratch trees: one group "identical except ignored entries" with the count and bytes of the
+caches of `c1`; nothing inside a `.git` listed by itself, the groups there counted, `c1` not
+redundant), the oracle properties hold (also with 1,500 examples each, the scans now skipping
+the reads), and the rules cost 0 to 4 % of the analysis at 10⁷ entries (4b.2).
+- *Code:*
+  - `config.py`: the table `[rules]` (`ignore`, `atomic`; `ignore_cache_tags` comes with
+    4b.4, an unknown key until then). `cli.py`: `--ignore PATTERN`, `--no-ignore` and
+    `--atomic PATTERN` on `scan`, `report`, `similar`, `diff` and `where`, given to the scan
+    (read and recorded) and to the analyses.
+  - `core.py`: `files_to_read()` (the files compared under the rules, `compared_files()`, made
+    public, or every one of an inventory root), used by `analyze()` and the catalog;
+    `issues_not_ignored()` (public); `Analysis.ignored_directories` (the 10 directories
+    holding the most ignored bytes: the parents of `Masks.counted`, `Masks.holders()`); the
+    `not-hashed` issue of a root names the rules of its scan when they are not equivalent to
+    those of the analysis (`Rules.equivalent()`: the same patterns, in any order).
+  - `contents.py`: `read_contents(files=...)`, the files classified by the funnel (the others
+    neither read nor counted in the size groups).
+  - `catalog.py`: schema version 3, `root.rules` (JSON: the ignore patterns and the atomic
+    ones added to the built-in ones), the migrations chained (1 to 2 to 3, by the first
+    command opening the catalog for writing; a read-only one refuses an older version, as
+    before); a scan computes the `Masks` of its tree, reads `files_to_read()`, looks for the
+    files of the other snapshots by the sizes of these files only and leaves out those that
+    its rules ignore (`_IgnoredFiles`: from the root of their snapshot down, the first entry
+    matching an ignore or an atomic rule decides, cached by directory, the paths built only
+    for path patterns), records its rules with its snapshots (a scan replacing a part of a
+    snapshot merges them: `_merged_rules()`, every ignore rule and the atomic rules common to
+    both, the rules under which a file may not have been read, as the weakest mode is kept);
+    `ScanResult.masks`, `rules`, and `issues` (but those of the ignored entries, which never
+    make a scan partial); `Root.rules` for the roots loaded.
+  - `report.py`: the rules line in every report (`Rules: ignoring ...; atomic units: ...`,
+    patterns as Python strings: scan summary, report, similar, diff, where); a root scanned
+    with other rules says so; a group holding ignored entries is labelled "identical except
+    ignored entries" and its members "(+ N ignored entries of SIZE)"; the flags "(atomic
+    unit)" and "(inside an atomic unit)"; "Duplicates only inside atomic units, not listed: N
+    groups";
+    the section "N IGNORED ENTRIES OF SIZE, ANALYZED AS IF DELETED" (each rule, "nothing" for
+    none, then the directories holding the most), or "NO IGNORED ENTRIES" when rules ignore
+    nothing; the redundant directories, the sides of `similar` and `diff` and `where` show
+    "SIZE (N files) + N ignored entries of SIZE", and the bytes freed when less than the size
+    and the ignored bytes; the scan summary counts the files "Not read, ignored by the
+    rules". JSON (format 1, keys added): `rules` at the top of every output and per root,
+    `ignored`, `ignored_bytes`, `inside_unit` and `unit` of the members, `groups_inside_units`,
+    `ignored_totals`, `ignored_directories`, the ignored counts of the redundant directories,
+    sides and locations, `unit` of the contents found nowhere else.
+- *Tests:* 300 tests, none `xfail` any more (`test_ignored_files_are_not_read` passes), about
+  65 s. New: a file first met in an ignored entry read through that link when another one is
+  compared, an analysis with other rules than its scan (unverified, partial, the rules of the
+  scan named), `analyze()` in memory without the reads of ignored files (or with them, in
+  inventory mode), the files of other snapshots ignored by their keys as `Masks` ignores them
+  in a tree (Hypothesis: random trees, roots and rules, also with 5,000 examples); in
+  `test_catalog.py`, the rules recorded and merged, the files of other snapshots that the
+  rules ignore not read, the inventory reading the ignored files, the issues of ignored
+  entries never making a scan partial, the upgrade of version 2 (and of version 1 to 3); in
+  `test_cli.py`, the rules of the configuration and of the options through the scan summary
+  and the text and JSON reports (`where` and `diff` included), the flags of the units;
+  `[rules]` in `test_config.py`; the golden reports gain their rules line only.
+- *Measured* (one thread, the realistic tree of `test_scale.py` with caches and repositories,
+  1.04·10⁶ entries, everything known): the masks 0.07 s with the recommended rules (0.05 s
+  without), the files to read 0.15 s (0.13 s without, `files_to_hash` 0.11 s), the funnel
+  unchanged (1.2 s); the filter of the files of other snapshots 0.57 µs per file (0.08 µs
+  without ignore rules). A rescan costs about 20 µs per entry: the rules add about 0.5 % to a
+  scan.
+- *Choices made within the plan (to confirm):*
+  - `--no-ignore` drops the ignore rules of the configuration, those of `--ignore` given with
+    it still apply (as `rg --no-ignore --glob`): `--no-ignore --ignore X` replaces the list;
+  - `--atomic` is taken by the same subcommands as `--ignore`;
+  - the scan reuses the known digests of the ignored files (no read: they stay in the
+    snapshot for an analysis without the rules), and an inventory root reads its ignored files
+    with the others, in its size groups;
+  - the files of the other snapshots are left out of a scan when its rules ignore them (else
+    a scan would read the ignored files of every other root of a shared size, once);
+  - the issues of the ignored entries are dropped from the scan summary too, and never make a
+    scan partial (exit status 0);
+  - a report names the rules of the scans of a root only when they differ from its own, in
+    the roots and in the `not-hashed` issue of that root; every report states its own rules,
+    the built-in units included (one more line in the golden reports);
+  - the totals of the text report list every rule (with "nothing"), then the 10 directories
+    holding the most ignored bytes, each with the counted entries that it holds itself (a
+    directory holding only ignored entries can be one of them).
+- *Left to 4b.4 (optional):* `CACHEDIR.TAG` and `ignore_cache_tags` (its flag in a schema
+  version 4, or in the `extra` column of the node of the directory).
+- *Residual limits found:* a file first met in an ignored entry is read through that path
+  when another link is compared (as `compared_files()` keys it): a cache rewritten during the
+  scan makes the other link changed; the rules merged into a snapshot by a partial rescan
+  over-approximate what was not read; the files of other snapshots are matched against the
+  path patterns with their paths as of their scans; an entry both excluded and ignored (the
+  fast way for `node_modules/`) counts for 0 B in the totals and labels, its bytes being
+  unknown (never stat'ed).
 
 ### 2.4 Performance: I/O Strategy, Parallelism and Memory (P1)
 
@@ -1694,7 +1789,7 @@ priorities (integrity, then scale, then comfort).
 | **2. Catalog and incremental scans** (done) | SQLite catalog (2.5), strict cache validation (I6), metadata rescans with the racy rule (2.6), checkpoints and resumable scans, volumes identified by UUID, `scan`/`report`/`where` subcommands with filtering options, a configuration file. | A9, C6, D2, E8, E9, G1, H8 | A rescan of an unchanged tree reads no file content; an interrupted scan resumes. |
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
-| **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; steps 4b.1 and 4b.2 done) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; `CACHEDIR.TAG` as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
+| **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; steps 4b.1 to 4b.3 done, exit criterion met; 4b.4 optional) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; `CACHEDIR.TAG` as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
 | **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
@@ -2605,8 +2700,9 @@ status of phase 4), to be confirmed by the developer.
    the real disks). Phase 5a (the TUI) specified on 2026-11-29 (step 5a.0, in 2.10 after the
    status of phase 4). Phase 4b (ignored entries and atomic units, 2.3.10) specified and
    decided on 2026-11-30, before phase 5a (decision 14); its step 4b.1 (the tests) done the
-   same day, its step 4b.2 (the analysis) on 2026-12-01 (statuses at the end of 2.3.10).
-   Next: step 4b.3 (the interfaces), one session per step, then step 5a.1 (the browsing
+   same day, its steps 4b.2 (the analysis) and 4b.3 (the interfaces) on 2026-12-01 (statuses
+   at the end of 2.3.10). Next: step 4b.4 (`CACHEDIR.TAG`, optional), one session per step,
+   then step 5a.1 (the browsing
    layer, without Textual) and one session per step, from 5a.2 on once both devcontainer
    images are rebuilt with `python3-textual`.
 

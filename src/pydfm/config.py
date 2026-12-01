@@ -15,7 +15,12 @@
     [report]
     min_size = "1 MiB"
 
-The options of the command line take precedence (``--exclude`` adds patterns to these).
+    [rules]                              # PLAN.md 2.3.10, see pydfm.rules
+    ignore = ["__pycache__/", "*.py[co]", ".mypy_cache/", ".pytest_cache/", ".ruff_cache/"]
+    atomic = ["*.photoslibrary/"]        # added to the built-in *.git, .hg, .svn and .bzr
+
+The options of the command line take precedence (``--exclude``, ``--ignore`` and ``--atomic``
+add patterns to these, ``--no-ignore`` drops the ignore rules of the file).
 """
 
 __all__ = ["Config", "ConfigError", "default_config_path", "load_config", "parse_size"]
@@ -34,7 +39,7 @@ class ConfigError(Exception):
 
 
 @dataclass(frozen=True)
-class Config:
+class Config:  # pylint: disable=too-many-instance-attributes
     """The settings read from the configuration file."""
 
     catalog: str | None = None
@@ -48,6 +53,10 @@ class Config:
     ``analysis`` otherwise)."""
     inventory: tuple[str, ...] = ()
     """Directories whose roots are inventoried by default (backups, disks to unplug)."""
+    ignore: tuple[str, ...] = ()
+    """The ignore rules (:class:`~pydfm.rules.Rules`)."""
+    atomic: tuple[str, ...] = ()
+    """The atomic rules, added to the built-in ones (:class:`~pydfm.rules.Rules`)."""
 
 
 _UNITS = {
@@ -120,14 +129,14 @@ def _table(data: dict[str, Any], name: str, keys: set[str]) -> dict[str, Any]:
 
 
 def _parse(data: dict[str, Any]) -> Config:
-    unknown = sorted(set(data) - {"catalog", "scan", "report"})
+    unknown = sorted(set(data) - {"catalog", "scan", "report", "rules"})
     if unknown:
         raise ValueError(f"unknown key: {', '.join(unknown)}")
     catalog = data.get("catalog")
     if catalog is not None and not isinstance(catalog, str):
         raise TypeError("catalog must be a string")
     scan = _table(data, "scan", {"exclude", "cross_mounts", "mode", "inventory"})
-    exclude = _strings(scan, "exclude")
+    exclude = _strings(scan, "scan", "exclude")
     cross_mounts = scan.get("cross_mounts", False)
     if not isinstance(cross_mounts, bool):
         raise TypeError("[scan] cross_mounts must be true or false")
@@ -135,18 +144,21 @@ def _parse(data: dict[str, Any]) -> Config:
     if mode is not None and mode not in MODES:
         raise ValueError(f"[scan] mode must be one of {', '.join(MODES)}")
     report = _table(data, "report", {"min_size"})
+    rules = _table(data, "rules", {"ignore", "atomic"})
     return Config(
         catalog=None if catalog is None else os.path.expanduser(catalog),
         exclude=exclude,
         cross_mounts=cross_mounts,
         min_size=parse_size(report.get("min_size", 0)),
         mode=mode,
-        inventory=tuple(os.path.expanduser(path) for path in _strings(scan, "inventory")),
+        inventory=tuple(os.path.expanduser(path) for path in _strings(scan, "scan", "inventory")),
+        ignore=_strings(rules, "rules", "ignore"),
+        atomic=_strings(rules, "rules", "atomic"),
     )
 
 
-def _strings(table: dict[str, Any], key: str) -> tuple[str, ...]:
+def _strings(table: dict[str, Any], name: str, key: str) -> tuple[str, ...]:
     value = table.get(key, [])
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise TypeError(f"[scan] {key} must be a list of strings")
+        raise TypeError(f"[{name}] {key} must be a list of strings")
     return tuple(value)

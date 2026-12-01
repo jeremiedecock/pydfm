@@ -131,6 +131,9 @@ Usage
     pydfm where [--json] PATH...
     pydfm forget ROOT...
 
+All but ``forget`` also take the rules of `Ignored entries and atomic units`_:
+``--ignore PATTERN`` (repeatable), ``--no-ignore`` and ``--atomic PATTERN`` (repeatable).
+
 ``pydfm scan`` walks the given directory trees, which are only read, into a *catalog* that
 remembers them (``~/.local/share/pydfm/catalog.sqlite``, or ``--catalog PATH``): the next scans
 only read the files that are new or changed, a scan interrupted (Ctrl-C, crash) resumes when
@@ -151,17 +154,18 @@ solid-state disks, one at a time in the order of their data on hard disks
 ``pydfm report`` prints, from the catalog only, the duplicates among the given paths (scanned
 directories, or directories inside them), or among everything the catalog knows:
 
-- the groups of duplicated directories (same contents, recursively), then of duplicated files
-  outside them, then of the duplicates inside duplicated directories, each group with its size,
-  its number of copies, whether the names differ, and sorted by recoverable bytes
-  (``--min-size`` leaves the small groups out);
+- the rules in effect, then the groups of duplicated directories (same contents, recursively),
+  then of duplicated files outside them, then of the duplicates inside duplicated directories,
+  each group with its size, its number of copies, whether the names differ, and sorted by
+  recoverable bytes (``--min-size`` leaves the small groups out);
 - after the duplicated directories, the directories whose contents all exist elsewhere without
   being exact copies (a subset of another directory, files scattered in several places), then
   those whose contents almost all exist elsewhere (at least 95 % of their bytes) with the list
   of what is found nowhere else, each with the directories holding its copies. Each one is
   judged alone: deleting several of them can lose data, as their copies may be in each other;
 - the hard links and hard-linked copies of directories (the same data: nothing to recover);
-- the number of empty files and directories (never reported as duplicates);
+- the number of empty files and directories (never reported as duplicates), and what the
+  ignore rules ignore;
 - the errors (unreadable, vanished, or changed during the scan: the analysis is then partial),
   the mount points not entered (``scan --cross-mounts`` enters them) and the entries excluded
   (``scan --exclude``).
@@ -193,7 +197,51 @@ internal errors, 3 when the scan or the analysis is partial. Defaults can be set
     [report]
     min_size = "1 MiB"
 
+    [rules]
+    ignore = ["__pycache__/", "*.py[co]", ".mypy_cache/", ".pytest_cache/", ".ruff_cache/"]
+
 See ``man pydfm``.
+
+Ignored entries and atomic units
+--------------------------------
+
+Some entries do not matter: generated files and caches. The *ignore rules* (``--ignore
+PATTERN``, ``ignore`` in the ``[rules]`` of the configuration) name them, and the entries
+matching them, everything below them and the directories holding nothing else are analyzed as
+if they had been deleted beforehand: they are never compared, never a copy of anything, never
+make their directories incomplete nor the analysis partial, and a scan does not read their
+files (but in inventory mode). Two copies of a project, one of them holding Python caches, are
+then duplicates, "identical except ignored entries": each copy shows the number and bytes of
+its ignored entries, and the report gives what each rule ignores and the directories holding
+the most of it. Nothing is ignored unless asked (``--no-ignore`` drops the rules of the
+configuration); a recommended list, the Python caches then the litter of file managers::
+
+    [rules]
+    ignore = [
+        "__pycache__/", "*.py[co]", ".mypy_cache/", ".pytest_cache/", ".ruff_cache/",
+        ".DS_Store", "Thumbs.db", "desktop.ini", ".directory",
+    ]
+
+The patterns are those of ``--exclude``: shell wildcards matching the whole name of an entry
+(``*.pyc`` does not match ``x.pyc.orig``), or its absolute path for a pattern with a ``/`` (where
+``*`` matches ``/`` too: ``*/docs/_build/``), a trailing ``/`` for directories only (``build/``
+does not match a script named ``build``). Each snapshot records the rules of its scans: a
+report with other rules sees the files that a scan ignored as never hashed, and says so (scan
+again with the same rules). An excluded entry that is also ignored does not make its
+directories incomplete: the fast way to leave huge generated trees out (``node_modules/``).
+pydfm does not delete anything yet: to clean the Python caches, ``py3clean`` (Debian package
+``python3-minimal``) or ``find . -name __pycache__ -prune -exec rm -r {} +``; not
+``git clean -X``, as what Git ignores is not always disposable (``.env`` files, local
+databases).
+
+Version-control directories (``.git``, also bare repositories ``NAME.git`` and the ``.git``
+file of a submodule, ``.hg``, ``.svn``, ``.bzr``) are *atomic units*: each one is compared
+whole, names included, as a single content, and nothing inside it is reported by itself (the
+duplicates found only inside repositories are counted, a copy inside one is flagged), so that
+two clones of a repository, whose ``.git`` always differ a little, are not duplicates while
+their working trees may be. ``--atomic PATTERN`` (``atomic`` in the configuration) adds units:
+photo libraries (``*.photoslibrary/``), database clusters, virtual machines. The ignore rules do
+not apply inside a unit.
 
 
 How duplicates are detected
@@ -235,6 +283,13 @@ only a special file of the same type). The report says whether the names differ 
   holds every copy of a content exactly when it holds that ancestor, so that one pass gives,
   for every directory, the contents found nowhere else. A hard link elsewhere keeps the data
   but frees nothing: what deleting a directory frees is counted per inode.
+- **Ignored entries as if deleted, atomic units whole.** The ignored entries get no class but
+  one of their own each, and the directories are classified without them: every result is the
+  result of the analysis of the trees from which they would have been deleted, but the bytes
+  freed by deleting a directory. An atomic unit is keyed by its classes names included, never
+  equal to anything but an identical unit, and counts as one content when telling what
+  deleting a directory would lose: a directory holding a repository is redundant only if an
+  identical repository exists elsewhere.
 - **Similar directories without comparing every pair.** An index of the entries of each
   directory gives the candidate pairs (an entry held by more than 64 directories, such as an
   icon, gives none); each candidate is measured exactly on the recursive contents of the two

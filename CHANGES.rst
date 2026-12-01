@@ -95,17 +95,32 @@ Phase 4 (similarity and containment):
 
 Phase 4b (ignored entries and atomic units), in progress:
 
+- Ignore rules (``--ignore PATTERN``, ``--no-ignore``, ``ignore`` in the new ``[rules]`` table
+  of the configuration; nothing ignored by default, a recommended list in the README and the
+  man page): the ignored entries are analyzed as if they had been deleted (never compared,
+  never a copy, never making their directories incomplete nor the analysis partial), and a
+  scan does not read their files (but in inventory mode), nor those of the other snapshots
+  that the rules ignore. The reports show the copies "identical except ignored entries", with
+  the number and bytes of the ignored entries of each copy (also for the redundant directories,
+  ``where``, ``similar`` and ``diff``), and what each rule ignores with the directories holding
+  the most.
 - Version-control directories (``.git``, bare repositories ``NAME.git``, ``.hg``, ``.svn``,
   ``.bzr``) are atomic units: one content each, compared whole (names included); nothing
   inside them is reported by itself any more (the duplicates found only inside repositories
-  are counted, the copies inside one are flagged), they are never redundant directories, and
-  a directory holding one is redundant only if an identical one exists elsewhere.
+  are counted, the copies inside one and the units in a group are flagged), they are never
+  redundant directories, and a directory holding one is redundant only if an identical one
+  exists elsewhere. ``--atomic PATTERN`` (``atomic`` in ``[rules]``) adds units.
+- Every report, text and JSON, states the rules in effect; each root shows the rules of its
+  scans when they differ (the files that they ignored are then never hashed).
 - ``scan --exclude`` patterns ending with ``/`` match directories only (``build/`` was read as
   the path ``$PWD/build``).
+- Catalog schema version 3: the rules of the scans of each snapshot (versions 1 and 2 are
+  upgraded by the first scan).
 - Library API: ``pydfm.rules`` (``Rules``, ``Masks``); ``ignore`` and ``atomic`` patterns for
-  ``Catalog.analyze()``, ``Catalog.locate()`` and ``pydfm.core.analyze()``: the ignored
-  entries are analyzed as if they had been deleted (their count and bytes given apart), the
-  atomic patterns add units; the command line and the reports follow.
+  ``Catalog.scan()``, ``Catalog.analyze()``, ``Catalog.locate()`` and
+  ``pydfm.core.analyze()``; ``Root.rules``, ``ScanResult.rules`` and ``issues``,
+  ``Analysis.ignored_directories``, ``pydfm.core.files_to_read()``, the ``files`` of
+  ``read_contents()``.
 
 0.1 (2010-02-16)
 ----------------

@@ -1,12 +1,14 @@
 """Ignored entries and atomic units (PLAN.md 2.3.10, phase 4b): the two motivating cases as
-regression tests, and the rules, through :class:`support.Result`.
+regression tests, the rules, the scans skipping the reads of the ignored files, and the
+analyses with other rules than their scans, through :class:`support.Result`.
 
-The test that the current version fails is marked ``xfail`` (strict) until step 4b.3
-implements what it checks (the scan skipping the reads of ignored files): remove its marker
-then. The oracle properties are in ``test_oracle.py``.
+The oracle properties are in ``test_oracle.py``; the command line and the reports of the rules
+in ``test_cli.py``.
 """
 
 import fnmatch
+import os
+import time
 from collections.abc import Mapping
 from unittest import mock
 
@@ -14,15 +16,26 @@ import pytest
 from conftest import TreeBuilder
 from hypothesis import given
 from hypothesis import strategies as st
-from support import Entry, HardLink, Unreadable, before_stat, record_content_reads, run_analysis
-
-from pydfm.catalog import Catalog
-from pydfm.rules import Masks, Rules
-from pydfm.scan import Kind, Tree
-
-PHASE_4B3 = pytest.mark.xfail(
-    reason="the scan skipping the reads of ignored files (PLAN.md 2.3.10, step 4b.3)", strict=True
+from support import (
+    SETTLED_NS,
+    Entry,
+    HardLink,
+    Unreadable,
+    before_stat,
+    record_content_reads,
+    run_analysis,
 )
+
+from pydfm.catalog import Catalog, _IgnoredFiles
+from pydfm.core import analyze
+from pydfm.report import format_text
+from pydfm.rules import Masks, Rules
+from pydfm.scan import Hooks, Kind, Tree
+
+
+def settled() -> int:
+    """A clock for which the files just written are not racy (see support.SETTLED_NS)."""
+    return time.time_ns() + SETTLED_NS
 
 
 def merged(*specs: Mapping[str, Entry]) -> dict[str, Entry]:
@@ -236,7 +249,6 @@ def test_ignored_entries_never_make_an_analysis_partial(
     assert not result.partial
 
 
-@PHASE_4B3
 def test_ignored_files_are_not_read(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
     """In the analysis mode, the scan does not read the files that its rules ignore (here, one
     of the size of two files compared)."""
@@ -250,6 +262,71 @@ def test_ignored_files_are_not_read(tree: TreeBuilder, monkeypatch: pytest.Monke
     result = run_analysis(base, ["c1", "c2"], ignore=["__pycache__/"])
     assert result.claimed("c1", "c2")
     assert reads and not [path for path in reads if "__pycache__" in path]
+
+
+def test_hard_link_of_an_ignored_file_is_read(
+    tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file first met in an ignored entry is read, through that first link, when another
+    link of it is compared."""
+    base = tree(
+        {
+            "a": {"__pycache__": {"f": b"data"}, "h": b"other"},
+            "b": {"e": HardLink("a/__pycache__/f")},
+            "c": {"g": b"data"},
+        }
+    )
+    reads = record_content_reads(monkeypatch)
+    result = run_analysis(base, ["a", "b", "c"], ignore=["__pycache__/"])
+    assert result.claimed("b", "c")
+    assert sorted(os.path.relpath(path, base.resolve()) for path in reads) == [
+        "a/__pycache__/f",
+        "c/g",
+    ]
+
+
+def test_analysis_with_other_rules_than_its_scan(tree: TreeBuilder) -> None:
+    """The files that the rules of a scan ignored were not read: an analysis comparing them
+    sees them as never hashed, unverified when their size is shared (the run is partial), and
+    names the rules of that scan."""
+    base = tree(
+        {
+            "a": {"x.bin": "same size", "__pycache__": {"x.pyc": "other one"}},
+            "b": {"y": "different"},
+        }
+    ).resolve()
+    paths = [base / "a", base / "b"]
+    with Catalog(":memory:") as catalog:
+        catalog.scan(paths, ignore=["__pycache__/"], hooks=Hooks(clock=settled))
+        same = catalog.analyze(paths, ignore=["__pycache__/"])
+        other = catalog.analyze(paths)
+    assert [root.rules for root in other.roots] == [Rules(("__pycache__/",))] * 2
+    assert not same.partial and same.stats.unverified_files == 0
+    assert other.partial and other.stats.unverified_files == 1
+    [issue] = [issue for issue in other.issues if issue.kind == "not-hashed"]
+    assert issue.path == str(base / "a")
+    assert "the other rules of its scan, which ignored '__pycache__/'" in issue.detail
+    assert "scanned with other rules: ignoring '__pycache__/'" in format_text(other)
+    assert "scanned with other rules" not in format_text(same)
+
+
+def test_analysis_in_memory_reads_no_ignored_file(tree: TreeBuilder) -> None:
+    """:func:`pydfm.core.analyze` (no catalog) reads what the rules leave compared, or every
+    file in the inventory mode."""
+    base = tree(
+        {
+            "c1": {"data.bin": b"same size\n", "__pycache__": {"x.pyc": b"other data"}},
+            "c2": {"data.bin": b"same size\n"},
+        }
+    ).resolve()
+    reads: list[str] = []
+    hooks = Hooks(before_open=reads.append)
+    analysis = analyze([base / "c1", base / "c2"], ignore=["__pycache__/"], hooks=hooks)
+    assert [group.members[0].ignored for group in analysis.groups] == [1]
+    assert sorted(os.path.basename(path) for path in reads) == ["data.bin", "data.bin"]
+    reads.clear()
+    analyze([base / "c1", base / "c2"], ignore=["__pycache__/"], hooks=hooks, mode="inventory")
+    assert sorted(os.path.basename(path) for path in reads) == ["data.bin", "data.bin", "x.pyc"]
 
 
 def test_excluded_entries_that_are_ignored_do_not_make_an_analysis_partial(
@@ -353,6 +430,57 @@ def test_names_are_matched_together_as_one_by_one(
                 expected[index] = number
                 break
     assert dict(zip(masks.counted, masks.numbers)) == expected
+
+
+type Spec = dict[str, "Spec | None"]
+"""A directory: its entries by name, ``None`` for a file."""
+
+SPECS = st.recursive(
+    st.dictionaries(st.sampled_from(["a", "b", "c.c", "d", ".git", "x"]), st.none(), max_size=3),
+    lambda children: st.dictionaries(
+        st.sampled_from(["a", "b", "c.c", "d", ".git", "x"]), st.none() | children, max_size=3
+    ),
+    max_leaves=12,
+)
+
+
+def _build(tree: Tree, parent: int, spec: Spec) -> None:
+    for name in sorted(spec):
+        entries = spec[name]
+        if entries is None:
+            tree.append(parent, name, Kind.FILE)
+        else:
+            directory = tree.append(parent, name, Kind.DIRECTORY)
+            _build(tree, directory, entries)
+            tree.close(directory)
+
+
+@given(
+    SPECS,
+    st.sampled_from(["/r", "/q/d"]),
+    st.lists(st.sampled_from(["a", "b/", "*.c", "/r/*/b", "*/d/x", "x"]), max_size=3, unique=True),
+    st.lists(st.sampled_from(["d/", "x", "c*", "/r/b"]), max_size=2, unique=True),
+)
+def test_files_of_other_snapshots_are_ignored_as_masks_ignore_them(
+    spec: Spec, root_path: str, ignore: list[str], atomic: list[str]
+) -> None:
+    """The files of the other snapshots, known by their keys, are ignored by the rules of a scan
+    as :class:`Masks` ignores them in a tree (``catalog._IgnoredFiles``)."""
+    tree = Tree()
+    root = tree.append(-1, root_path, Kind.DIRECTORY)
+    _build(tree, root, spec)
+    tree.close(root)
+    rules = Rules(tuple(ignore), tuple(atomic))
+    masks = Masks(tree, rules)
+    ignored = _IgnoredFiles(rules)
+    for index in range(len(tree)):
+        if tree.kind[index] == Kind.FILE:
+            names, entry = [], index
+            while entry != root:
+                names.append(tree.name[entry])
+                entry = tree.parent[entry]
+            key = "\0".join(reversed(names)).encode()
+            assert ignored(1, root_path, key) == bool(masks.ignored[index]), tree.path(index)
 
 
 # ATOMIC UNITS #################################################################

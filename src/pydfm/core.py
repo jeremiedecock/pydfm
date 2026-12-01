@@ -77,6 +77,9 @@ __all__ = [
     "Witness",
     "analyze",
     "analyze_tree",
+    "compared_files",
+    "files_to_read",
+    "issues_not_ignored",
     "locate",
 ]
 
@@ -91,7 +94,18 @@ from dataclasses import dataclass
 
 from pydfm.contents import read_contents
 from pydfm.devices import DEFAULT_POLICY, ReadPolicy
-from pydfm.rules import IGNORED, INSIDE, NO_RULES, PLAIN, UNIT, IgnoredTotal, Masks, Rules, roots_of
+from pydfm.rules import (
+    IGNORED,
+    INSIDE,
+    NO_RULES,
+    PLAIN,
+    UNIT,
+    IgnoredDirectory,
+    IgnoredTotal,
+    Masks,
+    Rules,
+    roots_of,
+)
 from pydfm.scan import NO_HOOKS, Hooks, Issue, Kind, Root, Status, Tree, files_to_hash, scan
 
 
@@ -187,6 +201,9 @@ redundant, with the list of its contents found nowhere else."""
 
 WITNESSES = 3
 """The number of directories holding copies kept for each redundant directory."""
+
+IGNORED_DIRECTORIES = 10
+"""The number of directories holding the most ignored bytes kept in an analysis."""
 
 
 @dataclass(frozen=True)
@@ -284,6 +301,9 @@ class Analysis:  # pylint: disable=too-many-instance-attributes
     """The rules in effect (PLAN.md 2.3.10)."""
     ignored_totals: tuple[IgnoredTotal, ...] = ()
     """What each ignore rule ignores."""
+    ignored_directories: tuple[IgnoredDirectory, ...] = ()
+    """The directories holding the most ignored bytes (at most :data:`IGNORED_DIRECTORIES`),
+    by decreasing bytes."""
     groups_inside_units: int = 0
     """The groups whose members are all inside atomic units: counted, not listed."""
 
@@ -326,19 +346,22 @@ def analyze(  # pylint: disable=too-many-arguments
 ) -> Analysis:
     """Find the duplicated files and directories of the trees rooted at ``roots``.
 
-    The trees are only read: what the classes need (``mode``: see :mod:`pydfm.contents`).
-    Mount points below the roots are entered only if ``cross_mounts`` is true. ``ignore`` and
-    ``atomic`` are the rules (:class:`~pydfm.rules.Rules`).
+    The trees are only read: what the classes need (``mode``: see :mod:`pydfm.contents`), not
+    the files that the rules ``ignore`` and ``atomic`` ignore (:class:`~pydfm.rules.Rules`)
+    but in the ``inventory`` mode. Mount points below the roots are entered only if
+    ``cross_mounts`` is true.
     """
+    rules = Rules(tuple(ignore), tuple(atomic))
     tree = scan(roots, cross_mounts=cross_mounts, hooks=hooks)
-    read_contents(tree, mode=mode, policy=policy, hooks=hooks)
-    return analyze_tree(tree, Rules(tuple(ignore), tuple(atomic)))
+    files = files_to_read(tree, Masks(tree, rules), mode)
+    read_contents(tree, mode=mode, policy=policy, hooks=hooks, files=files)
+    return analyze_tree(tree, rules)
 
 
 def analyze_tree(tree: Tree, rules: Rules = NO_RULES) -> Analysis:
     """Analyze the entries of a scanned tree whose files have been read, under ``rules``."""
     masks = Masks(tree, rules)
-    files, remap = _compared_files(tree, masks)
+    files, remap = compared_files(tree, masks)
     classes = Classes(tree, masks, files, remap)
     index = ClassIndex(classes.content, classes.count)
     containment = Containment(tree, classes, index, masks)
@@ -368,7 +391,7 @@ def analyze_tree(tree: Tree, rules: Rules = NO_RULES) -> Analysis:
         stats=stats,
         groups=tuple(groups),
         hard_links=tuple(finder.hard_links()),
-        issues=(*_issues(tree, masks), *_unverified_issues(tree, classes)),
+        issues=(*issues_not_ignored(tree, masks), *_unverified_issues(tree, classes, rules)),
         hash_name=tree.hash_name,
         tree=tree,
         classes=classes,
@@ -378,37 +401,59 @@ def analyze_tree(tree: Tree, rules: Rules = NO_RULES) -> Analysis:
         redundant=tuple(_redundant(tree, classes, index, containment, finder.members, masks)),
         rules=rules,
         ignored_totals=masks.totals(),
+        ignored_directories=tuple(
+            IgnoredDirectory(tree.path(directory), count, size)
+            for directory, count, size in masks.holders(tree)[:IGNORED_DIRECTORIES]
+        ),
         groups_inside_units=finder.inside_units,
     )
 
 
-def _issues(tree: Tree, masks: Masks) -> list[Issue]:
-    """The issues of the tree, but those of the ignored entries (they never make an analysis
-    partial: the user declared these entries irrelevant)."""
+def issues_not_ignored(tree: Tree, masks: Masks) -> list[Issue]:
+    """The issues of ``tree``, but those of the entries that ``masks`` ignore (they never make
+    a scan nor an analysis partial: the user declared these entries irrelevant)."""
     hidden = {tree.path(index) for index in tree.detail if masks.ignored[index]}
     if not hidden:
         return tree.issues
     return [issue for issue in tree.issues if issue.path not in hidden]
 
 
-def _unverified_issues(tree: Tree, classes: "Classes") -> list[Issue]:
-    """One issue per root holding unverified files."""
+def _unverified_issues(tree: Tree, classes: "Classes", rules: Rules) -> list[Issue]:
+    """One issue per root holding unverified files (naming the other rules of its scan, if
+    any: the files that they ignored were not read)."""
     tops = list(roots_of(tree))
     counts: dict[int, int] = defaultdict(int)
     for index in classes.unresolved:  # The roots are disjoint ranges of entries.
         index = classes.remap.get(index, index)
         counts[tops[bisect.bisect_right(tops, index) - 1]] += 1
+    scan_rules = {root.node: root.rules for root in tree.roots if root.node is not None}
     issues = []
     for top, count in sorted(counts.items()):
-        files = "1 file" if count == 1 else f"{count:,} files"
-        detail = (
-            f"{files} never hashed although other files have the same size (a preview, or a "
-            "volume not mounted when compared): their copies, and the uniqueness of the files "
-            "of their sizes, are not established (scan again in analysis mode with every "
-            "volume mounted)"
-        )
-        issues.append(Issue(tree.path(top), "not-hashed", detail))
+        other = scan_rules.get(top)
+        if other is not None and other.equivalent(rules):
+            other = None
+        issues.append(Issue(tree.path(top), "not-hashed", _not_hashed(count, other)))
     return issues
+
+
+def _not_hashed(count: int, other: Rules | None) -> str:
+    """The detail of the issue of ``count`` unverified files of a root scanned with the
+    ``other`` rules than those of the analysis (``None``: the same)."""
+    files = "1 file" if count == 1 else f"{count:,} files"
+    reasons, again = "a preview, or a volume not mounted when compared", "with every volume"
+    if other is not None:
+        ignore = ", ".join(map(repr, other.ignore)) or "nothing"
+        atomic = ", ".join(map(repr, other.atomic))
+        reasons = (
+            "a preview, a volume not mounted when compared, or the other rules of its scan, "
+            f"which ignored {ignore}" + (f" with the atomic units {atomic}" if atomic else "")
+        )
+        again = "with the rules of this analysis and every volume"
+    return (
+        f"{files} never hashed although other files have the same size ({reasons}): their "
+        "copies, and the uniqueness of the files of their sizes, are not established (scan "
+        f"again in analysis mode {again} mounted)"
+    )
 
 
 def _zeros(typecode: str, length: int) -> "array[int]":
@@ -422,7 +467,7 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
     is counted (no bytes, no files: the directories are classified without them), and the
     units are keyed apart (see :meth:`_make_unit`). ``files`` are the files compared, and
     ``remap`` the first link compared of the files whose first link is ignored (both computed
-    by :func:`_compared_files` if not given).
+    by :func:`compared_files` if not given).
     """
 
     def __init__(
@@ -447,7 +492,7 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
         """Unverified files, and the directories holding one (their classes are candidates)."""
         if files is None:
             files, remap = (
-                (files_to_hash(tree), {}) if masks is None else _compared_files(tree, masks)
+                (files_to_hash(tree), {}) if masks is None else compared_files(tree, masks)
             )
         self.unresolved = _unresolved(tree, files)
         """The files (first links) without a digest that may have a copy."""
@@ -587,7 +632,7 @@ class Classes:  # pylint: disable=too-many-instance-attributes,too-few-public-me
         self._set(index, self._unique())
 
 
-def _compared_files(tree: Tree, masks: Masks) -> tuple[list[int], dict[int, int]]:
+def compared_files(tree: Tree, masks: Masks) -> tuple[list[int], dict[int, int]]:
     """The files compared (those of :func:`~pydfm.scan.files_to_hash` that are not ignored),
     and, for those whose first link is ignored while another link is not, the first link not
     ignored (by first link): their contents are compared, through that link."""
@@ -600,6 +645,26 @@ def _compared_files(tree: Tree, masks: Masks) -> tuple[list[int], dict[int, int]
         files += [link for link in remap if tree.status[link] == Status.OK and tree.size[link]]
         files.sort()
     return files, remap
+
+
+def files_to_read(tree: Tree, masks: Masks, mode: str | Mapping[int, str]) -> list[int]:
+    """The files (first links, in preorder) that a scan reads what their classes need of
+    (:func:`~pydfm.contents.read_contents`): the files compared under the rules of ``masks``
+    (:func:`compared_files`), or every one in the ``inventory`` mode (``mode``: that of every
+    root, or a mode by root entry, ``analysis`` by default)."""
+    if isinstance(mode, str):
+        return files_to_hash(tree) if mode == "inventory" else compared_files(tree, masks)[0]
+    files, _ = compared_files(tree, masks)
+    if not masks.tops or "inventory" not in mode.values():
+        return files
+    chosen = []
+    for root in roots_of(tree):
+        stop = tree.end[root]
+        if mode.get(root) == "inventory":
+            chosen += files_to_hash(tree, root, stop)
+        else:
+            chosen += files[bisect.bisect_left(files, root) : bisect.bisect_left(files, stop)]
+    return chosen
 
 
 def _remap(tree: Tree, masks: Masks, ranges: Sequence[tuple[int, int]]) -> dict[int, int]:

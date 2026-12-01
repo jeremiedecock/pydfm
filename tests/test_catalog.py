@@ -27,6 +27,8 @@ import pydfm.volumes
 from pydfm.catalog import Catalog, CatalogError
 from pydfm.core import Analysis
 from pydfm.devices import ReadPolicy
+from pydfm.report import format_scan
+from pydfm.rules import Rules
 from pydfm.scan import Hooks, Mount, read_mounts
 from pydfm.volumes import identify_volume
 
@@ -429,6 +431,75 @@ def test_locate(tree: TreeBuilder, catalog: Catalog) -> None:
     assert locations[0].found
     with pytest.raises(CatalogError, match="not in the catalog"):
         catalog.locate([base / "missing"])
+
+
+# RULES OF THE SCANS (PLAN.md 2.3.10) #########################################
+
+
+def test_rules_of_the_scans_are_recorded(tree: TreeBuilder, catalog: Catalog) -> None:
+    """Each snapshot records the rules of its scans: those of a scan replacing a part of it
+    are merged (every ignore rule, the atomic rules common to both)."""
+    base = tree({"A": {"sub": {"x": "x"}, "y": "y"}})
+    hooks = Reads().hooks
+    catalog.scan([base / "A"], ignore=["*.tmp", "__pycache__/"], atomic=["*.lib/"], hooks=hooks)
+    rules = Rules(("*.tmp", "__pycache__/"), ("*.lib/",))
+    assert [root.rules for root in catalog.analyze().roots] == [rules]
+    assert catalog.scan([base / "A" / "sub"], ignore=["*.bak"], hooks=hooks).rules == Rules(
+        ("*.bak",)
+    )
+    [root] = catalog.analyze().roots
+    assert (root.path, root.rules) == (str(base / "A"), Rules(("*.tmp", "__pycache__/", "*.bak")))
+    catalog.scan([base / "A"], hooks=hooks)
+    assert [root.rules for root in catalog.analyze().roots] == [Rules()]
+
+
+def test_ignored_files_of_other_snapshots_are_not_read(tree: TreeBuilder, catalog: Catalog) -> None:
+    """A scan reads neither the files that its rules ignore, nor those of the other snapshots
+    (here, one of the size of a file scanned)."""
+    base = tree({"A": {"__pycache__": {"x.pyc": "1234567890"}}, "B": {"b.bin": "abcdefghij"}})
+    reads = Reads()
+    catalog.scan([base / "A"], ignore=["__pycache__/"], hooks=reads.hooks)
+    catalog.scan([base / "B"], ignore=["__pycache__/"], hooks=reads.hooks)
+    assert reads.names() == []
+    catalog.scan([base / "B"], hooks=reads.hooks)
+    assert reads.names() == ["b.bin", "x.pyc"], "compared without the rule"
+
+
+def test_inventory_reads_the_ignored_files(tree: TreeBuilder, catalog: Catalog) -> None:
+    base = tree({"P": {"__pycache__": {"x.pyc": "pyc"}, "a": "a"}})
+    reads = Reads()
+    catalog.scan([base / "P"], mode="inventory", ignore=["__pycache__/"], hooks=reads.hooks)
+    assert reads.names() == ["a", "x.pyc"]
+
+
+@skip_if_root
+def test_issues_of_ignored_entries_do_not_make_a_scan_partial(
+    tree: TreeBuilder, catalog: Catalog
+) -> None:
+    base = tree({"P": {".mypy_cache": Unreadable({"x": "x"}), "a": "a"}})
+    result = catalog.scan([base / "P"], ignore=[".mypy_cache/"], hooks=Reads().hooks)
+    assert [issue.kind for issue in result.tree.issues] == ["unreadable"]
+    assert (result.issues, result.partial) == ([], False)
+    assert "ERROR" not in format_scan(result)
+    assert catalog.scan([base / "P"], hooks=Reads().hooks).partial
+
+
+def test_catalog_of_version_2_is_upgraded(tree: TreeBuilder, tmp_path: Path) -> None:
+    """Its scans ignored nothing."""
+    base = tree({"P1": {"a": "aa"}, "P2": {"a": "aa"}})
+    path = tmp_path / "v2.sqlite"
+    with Catalog(path) as catalog:
+        catalog.scan([base], hooks=Reads().hooks)
+    db = sqlite3.connect(path)
+    db.executescript("ALTER TABLE root DROP COLUMN rules; PRAGMA user_version = 2;")
+    db.close()
+    with pytest.raises(CatalogError, match="has version 2, this pydfm reads version 3"):
+        Catalog(path, readonly=True)
+    with Catalog(path) as catalog:
+        assert [root.rules for root in catalog.analyze().roots] == [Rules()]
+        assert claimed(catalog.analyze(), base, "P1", "P2")
+    with Catalog(path, readonly=True) as catalog:
+        assert catalog.analyze().roots[0].scanned_ns is not None
 
 
 # THE DATABASE #################################################################

@@ -5,9 +5,10 @@
 
 In the text report, every path takes one line and reads unambiguously: backslashes, control
 characters (newlines...), invisible characters and the bytes that are not valid in the
-file-system encoding are escaped (:func:`quote`). In JSON, paths are the file-system paths
-decoded as Python does (:func:`os.fsdecode`): undecodable bytes are lone surrogates
-``\\udc80``-``\\udcff``, escaped by the ASCII-only output.
+file-system encoding are escaped (:func:`quote`); the patterns of the rules are shown as
+Python strings. In JSON, paths are the file-system paths decoded as Python does
+(:func:`os.fsdecode`): undecodable bytes are lone surrogates ``\\udc80``-``\\udcff``, escaped
+by the ASCII-only output. Every report states the rules in effect (PLAN.md 2.3.10).
 """
 
 __all__ = [
@@ -30,7 +31,16 @@ from typing import TYPE_CHECKING, Any
 
 from pydfm import __version__
 from pydfm.compare import Comparison, DiffEntry, Difference, Side, Similar
-from pydfm.core import ALMOST_REDUNDANT, Analysis, Group, Location, Redundant
+from pydfm.core import (
+    ALMOST_REDUNDANT,
+    Analysis,
+    Group,
+    Location,
+    Member,
+    Redundant,
+    compared_files,
+)
+from pydfm.rules import Rules
 from pydfm.scan import Issue, Kind, Root, Tree, files_to_hash
 
 if TYPE_CHECKING:
@@ -105,14 +115,49 @@ def _count(number: int, singular: str, plural: str | None = None) -> str:
     return f"{number} {singular if number == 1 else plural or singular + 's'}"
 
 
+def _ignored(count: int, size: int) -> str:
+    """``count`` ignored entries holding ``size`` bytes, as text."""
+    return f"{_count(count, 'ignored entry', 'ignored entries')} of {format_size(size)}"
+
+
+def _plus_ignored(count: int, size: int) -> str:
+    """The ignored entries that an entry holds, to follow its size (nothing if none)."""
+    return f" + {_ignored(count, size)}" if count else ""
+
+
+def _patterns(patterns: Sequence[str]) -> str:
+    return ", ".join(map(repr, patterns))
+
+
+def _rules_line(rules: Rules) -> str:
+    """The rules in effect (PLAN.md 2.3.10)."""
+    ignored = _patterns(rules.ignore) or "nothing"
+    return f"Rules: ignoring {ignored}; atomic units: {_patterns(rules.atomic_patterns)}."
+
+
+def _scan_rules(rules: Rules) -> str:
+    """The rules of the scan of a root, when they are not those of the analysis."""
+    text = f"scanned with other rules: ignoring {_patterns(rules.ignore) or 'nothing'}"
+    return text + (f", atomic units {_patterns(rules.atomic)} too" if rules.atomic else "")
+
+
+def _member_notes(member: Member) -> str:
+    notes = [f"+ {_ignored(member.ignored, member.ignored_bytes)}"] if member.ignored else []
+    notes += ["atomic unit"] if member.unit else []
+    notes += ["inside an atomic unit"] if member.inside_unit else []
+    return f" ({', '.join(notes)})" if notes else ""
+
+
 def _group_lines(group: Group) -> list[str]:
     copies = _count(len(group.members), "copy", "copies")
     files = f" ({_count(group.files, 'file')} each)" if group.kind == "directory" else ""
     names = "names differ" if group.names_differ else "names identical"
+    if any(member.ignored for member in group.members):
+        names = f"identical except ignored entries, {names}"
     lines = [f"{copies} of {format_size(group.size)}{files}, {names}:"]
     link = "hard-linked copy" if group.kind == "directory" else "hard link"
     for member in group.members:
-        lines.append(f"  {quote(member.path)}")
+        lines.append(f"  {quote(member.path)}{_member_notes(member)}")
         lines.extend(f"    same data ({link}): {quote(path)}" for path in member.same_data)
     if group.implied_copies:
         implied = _count(group.implied_copies, "more copy", "more copies")
@@ -130,7 +175,8 @@ def _time(ns: int) -> str:
 _MODE_NOTES = {"preview": "preview: contents not read", "inventory": "inventory"}
 
 
-def _root_lines(roots: Sequence[Root]) -> list[str]:
+def _root_lines(roots: Sequence[Root], rules: Rules | None = None) -> list[str]:
+    """The roots, with the rules of their scans when they are not ``rules``."""
     lines = ["Roots:"]
     for root in roots:
         line = f"  {quote(root.real_path)}"
@@ -150,6 +196,8 @@ def _root_lines(roots: Sequence[Root]) -> list[str]:
                 notes.append(_MODE_NOTES[root.mode])
             if root.mounted is False:
                 notes.append(_NOT_MOUNTED)
+            if rules is not None and root.rules is not None and not root.rules.equivalent(rules):
+                notes.append(_scan_rules(root.rules))
         if notes:
             line += f" ({', '.join(notes)})"
         lines.append(line)
@@ -173,7 +221,7 @@ def _hash_title(hash_name: str) -> str:
 
 
 def _roots_lines(analysis: Analysis) -> list[str]:
-    lines = _root_lines(analysis.roots)
+    lines = _root_lines(analysis.roots, analysis.rules)
     stats = analysis.stats
     lines.append(
         _scanned_line(
@@ -188,6 +236,10 @@ def _roots_lines(analysis: Analysis) -> list[str]:
     if stats.unverified_files:
         files = f"{_count(stats.unverified_files, 'file')} ({format_size(stats.unverified_bytes)})"
         lines.append(f"Never hashed, of a size that other files have (unverified): {files}.")
+    lines.append(_rules_line(analysis.rules))
+    if analysis.groups_inside_units:
+        groups = _count(analysis.groups_inside_units, "group")
+        lines.append(f"Duplicates only inside atomic units, not listed: {groups}.")
     if analysis.min_size:
         lines.append(f"Groups of less than {format_size(analysis.min_size)} per copy not shown.")
     return lines
@@ -221,8 +273,32 @@ def format_text(analysis: Analysis) -> str:
             f"{empty_files} and {empty_dirs} (or holding only empty items), not reported as "
             "duplicates.",
         ]
+    lines += _ignored_lines(analysis)
     lines += _issues_lines(analysis.issues)
     return "\n".join(lines) + "\n"
+
+
+def _ignored_lines(analysis: Analysis) -> list[str]:
+    """What the ignore rules ignore: the entries matching each one, the directories holding
+    the most."""
+    totals = analysis.ignored_totals
+    if not totals:
+        return []
+    entries = sum(total.entries for total in totals)
+    if not entries:
+        return ["", "*** NO IGNORED ENTRIES ***"]
+    size = format_size(sum(total.bytes for total in totals))
+    title = _count(entries, "IGNORED ENTRY", "IGNORED ENTRIES")
+    lines = ["", f"*** {title} OF {size}, ANALYZED AS IF DELETED ***", ""]
+    lines.append("By rule (the top-most entries matching it, with what they hold):")
+    for total in totals:
+        what = _count(total.entries, "entry", "entries") + f" of {format_size(total.bytes)}"
+        lines.append(f"  {total.pattern!r}: {what if total.entries else 'nothing'}")
+    lines += ["", "The directories holding the most of them:"]
+    for directory in analysis.ignored_directories:
+        entries_text = _count(directory.entries, "entry", "entries")
+        lines.append(f"  {quote(directory.path)}: {entries_text} of {format_size(directory.bytes)}")
+    return lines
 
 
 UNIQUE_SHOWN = 10
@@ -248,8 +324,8 @@ def _redundant_lines(items: Sequence[Redundant]) -> list[str]:
             "may be in each other.",
         ]
     for item in fully:
-        files = _count(item.files, "file")
-        lines += ["", f"{quote(item.path)}: {format_size(item.size)} ({files}), all elsewhere:"]
+        files = f"({_count(item.files, 'file')}){_plus_ignored(item.ignored, item.ignored_bytes)}"
+        lines += ["", f"{quote(item.path)}: {format_size(item.size)} {files}, all elsewhere:"]
         lines += _witness_lines(item)
     if almost:
         title = _count(len(almost), "DIRECTORY", "DIRECTORIES")
@@ -260,11 +336,11 @@ def _redundant_lines(items: Sequence[Redundant]) -> list[str]:
             "BYTES) ***",
         ]
     for item in almost:
-        files = _count(item.files, "file")
+        files = f"({_count(item.files, 'file')}){_plus_ignored(item.ignored, item.ignored_bytes)}"
         unique = f"{_count(len(item.unique), 'content')} ({format_size(item.unique_bytes)})"
         lines += [
             "",
-            f"{quote(item.path)}: {format_size(item.size)} ({files}), {unique} found nowhere else:",
+            f"{quote(item.path)}: {format_size(item.size)} {files}, {unique} found nowhere else:",
         ]
         for unique_item in item.unique[:UNIQUE_SHOWN]:
             what = format_size(unique_item.size)
@@ -294,7 +370,7 @@ def _witness_lines(item: Redundant) -> list[str]:
         lines.append(
             f"  + copies in {_count(item.other_witnesses, 'more directory', 'more directories')}"
         )
-    if item.freed < item.size:
+    if item.freed < item.size + item.ignored_bytes:
         lines.append(
             f"  deleting it frees {format_size(item.freed)} only (some of its files have hard "
             "links elsewhere)"
@@ -360,25 +436,37 @@ def format_scan(result: "ScanResult") -> str:
     if tree.partial_files:
         partial = f"{_count(tree.partial_files, 'file')} ({format_size(tree.partial_bytes)})"
         lines.append(f"Heads and tails read, to compare files of the same size: {partial}.")
-    for reason, (count, size) in _not_read(tree).items():
+    for reason, (count, size) in _not_read(result).items():
         lines.append(f"Not read, {reason}: {_count(count, 'file')} ({format_size(size)}).")
     if result.other_files:
         others = _count(result.other_files, "file")
         lines.append(f"Read in other snapshots of the catalog, to compare them: {others}.")
-    lines += _issues_lines(tree.issues, "SCAN")
+    lines.append(_rules_line(result.rules))
+    lines += _issues_lines(result.issues, "SCAN")
     return "\n".join(lines) + "\n"
 
 
-def _not_read(tree: Tree) -> dict[str, tuple[int, int]]:
+def _not_read(result: "ScanResult") -> dict[str, tuple[int, int]]:
     """The files of a scan that have no digest at all, by reason."""
+    tree, masks = result.tree, result.masks
     preview = bytearray(len(tree))
     for root in tree.roots:
         if root.node is not None and root.mode == "preview":
             preview[root.node : tree.end[root.node]] = b"\1" * (tree.end[root.node] - root.node)
+    compared = None  # The files compared under the rules of the scan, if some are ignored.
+    if masks is not None and masks.tops:
+        compared = bytearray(len(tree))
+        for index in compared_files(tree, masks)[0]:
+            compared[index] = 1
     counts: dict[str, tuple[int, int]] = {}
     for index in files_to_hash(tree):
         if index not in tree.digest and index not in tree.partial:
-            reason = "preview" if preview[index] else "no other file of the same size"
+            if preview[index]:
+                reason = "preview"
+            elif compared is not None and not compared[index]:
+                reason = "ignored by the rules"
+            else:
+                reason = "no other file of the same size"
             files, size = counts.get(reason, (0, 0))
             counts[reason] = (files + 1, size + tree.size[index])
     return dict(sorted(counts.items()))
@@ -395,15 +483,17 @@ _LOCATION_STATES = {
 }
 
 
-def format_locations(locations: Sequence[Location]) -> str:
-    """Return the copies of the located entries as text (:func:`pydfm.core.locate`)."""
-    lines: list[str] = []
+def format_locations(locations: Sequence[Location], rules: Rules | None = None) -> str:
+    """Return the copies of the located entries as text (:func:`pydfm.core.locate`), under
+    ``rules`` (stated first, if given)."""
+    lines: list[str] = [] if rules is None else [_rules_line(rules)]
     for location in locations:
         if lines:
             lines.append("")
         what = f"{location.kind}"
         if location.state == "ok":
             files = f" ({_count(location.files, 'file')})" if location.kind == "directory" else ""
+            files += _plus_ignored(location.ignored, location.ignored_bytes)
             what += f" of {format_size(location.size)}{files}"
             copies = sum(not copy.same_data for copy in location.copies)
             what += f", {_count(copies, 'other copy', 'other copies')}" if copies else ", no copy"
@@ -425,11 +515,13 @@ def format_locations(locations: Sequence[Location]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def locations_to_json(locations: Sequence[Location]) -> dict[str, Any]:
-    """Return the located entries as plain data for :func:`json.dumps`."""
+def locations_to_json(locations: Sequence[Location], rules: Rules | None = None) -> dict[str, Any]:
+    """Return the located entries (under ``rules``, if known) as plain data for
+    :func:`json.dumps`."""
     return {
         "pydfm": __version__,
         "format": 1,
+        "rules": _rules_json(rules),
         "locations": [
             {
                 "path": location.path,
@@ -437,6 +529,8 @@ def locations_to_json(locations: Sequence[Location]) -> dict[str, Any]:
                 "state": location.state,
                 "size": location.size,
                 "files": location.files,
+                "ignored": location.ignored,
+                "ignored_bytes": location.ignored_bytes,
                 "found": location.found,
                 "unverified": location.unverified,
                 "copies": [
@@ -454,6 +548,13 @@ def locations_to_json(locations: Sequence[Location]) -> dict[str, Any]:
     }
 
 
+def _rules_json(rules: Rules | None) -> dict[str, list[str]] | None:
+    """The rules in effect (the built-in atomic rules included), ``None`` if not known."""
+    if rules is None:
+        return None
+    return {"ignore": list(rules.ignore), "atomic": list(rules.atomic_patterns)}
+
+
 def to_json(analysis: Analysis) -> dict[str, Any]:
     """Return ``analysis`` as plain data for :func:`json.dumps` (``ensure_ascii``: paths may
     hold lone surrogates)."""
@@ -464,6 +565,7 @@ def to_json(analysis: Analysis) -> dict[str, Any]:
         "hash": analysis.hash_name,
         "partial": analysis.partial,
         "min_size": analysis.min_size,
+        "rules": _rules_json(analysis.rules),
         "roots": [
             {
                 "path": root.path,
@@ -474,6 +576,7 @@ def to_json(analysis: Analysis) -> dict[str, Any]:
                 "updated_ns": root.updated_ns,
                 "mounted": root.mounted,
                 "mode": root.mode,
+                "rules": _rules_json(root.rules),
             }
             for root in analysis.roots
         ],
@@ -504,21 +607,36 @@ def to_json(analysis: Analysis) -> dict[str, Any]:
                 "inside_duplicate": group.inside_duplicate,
                 "verified": group.verified,
                 "members": [
-                    {"path": member.path, "same_data": list(member.same_data)}
+                    {
+                        "path": member.path,
+                        "same_data": list(member.same_data),
+                        "ignored": member.ignored,
+                        "ignored_bytes": member.ignored_bytes,
+                        "inside_unit": member.inside_unit,
+                        "unit": member.unit,
+                    }
                     for member in group.members
                 ],
             }
             for group in analysis.groups
         ],
+        "groups_inside_units": analysis.groups_inside_units,
         "redundant": [
             {
                 "path": item.path,
                 "size": item.size,
                 "files": item.files,
                 "freed": item.freed,
+                "ignored": item.ignored,
+                "ignored_bytes": item.ignored_bytes,
                 "fully": item.fully,
                 "unique": [
-                    {"path": unique.path, "kind": unique.kind, "size": unique.size}
+                    {
+                        "path": unique.path,
+                        "kind": unique.kind,
+                        "size": unique.size,
+                        "unit": unique.unit,
+                    }
                     for unique in item.unique
                 ],
                 "unique_bytes": item.unique_bytes,
@@ -533,6 +651,14 @@ def to_json(analysis: Analysis) -> dict[str, Any]:
         "hard_links": [
             {"kind": links.kind, "size": links.size, "paths": list(links.paths)}
             for links in analysis.hard_links
+        ],
+        "ignored_totals": [
+            {"pattern": total.pattern, "entries": total.entries, "bytes": total.bytes}
+            for total in analysis.ignored_totals
+        ],
+        "ignored_directories": [
+            {"path": directory.path, "entries": directory.entries, "bytes": directory.bytes}
+            for directory in analysis.ignored_directories
         ],
         "issues": [
             {
@@ -555,8 +681,8 @@ def _side_line(side: Side) -> str:
         notes.append("incomplete: only its known part is compared (see the errors)")
     if not side.mounted:
         notes.append(_NOT_MOUNTED)
-    files = _count(side.files, "file")
-    return f"{quote(side.path)}: {format_size(side.size)} ({files})" + "".join(
+    files = f"({_count(side.files, 'file')}){_plus_ignored(side.ignored, side.ignored_bytes)}"
+    return f"{quote(side.path)}: {format_size(side.size)} {files}" + "".join(
         f", {note}" for note in notes
     )
 
@@ -566,7 +692,7 @@ def format_similar(
 ) -> str:
     """Return the similar directories of ``analysis`` as text (:func:`pydfm.compare.similar`):
     ``pairs``, the first of ``total`` pairs found with at least ``min_similarity``."""
-    lines = _root_lines(analysis.roots)
+    lines = [*_root_lines(analysis.roots, analysis.rules), _rules_line(analysis.rules)]
     threshold = round(min_similarity * 100)
     if not pairs:
         lines += ["", f"*** NO SIMILAR DIRECTORIES (AT LEAST {threshold}% ALIKE) ***"]
@@ -597,6 +723,8 @@ def _side_json(side: Side) -> dict[str, Any]:
         "path": side.path,
         "size": side.size,
         "files": side.files,
+        "ignored": side.ignored,
+        "ignored_bytes": side.ignored_bytes,
         "complete": side.complete,
         "mounted": side.mounted,
     }
@@ -612,6 +740,7 @@ def similar_to_json(
         "partial": analysis.partial,
         "min_similarity": min_similarity,
         "min_size": analysis.min_size,
+        "rules": _rules_json(analysis.rules),
         "total": total,
         "pairs": [
             {
@@ -668,10 +797,13 @@ def _difference_line(difference: Difference) -> str:
     return f"{mark}  {_entry_text(entry)}"
 
 
-def format_comparison(comparison: Comparison) -> str:
-    """Return what differs between two directories as text (:func:`pydfm.compare.compare`)."""
+def format_comparison(comparison: Comparison, rules: Rules | None = None) -> str:
+    """Return what differs between two directories as text (:func:`pydfm.compare.compare`),
+    under ``rules`` (stated, if given)."""
     shared = comparison.shared
     lines = [f"A: {_side_line(comparison.a)}", f"B: {_side_line(comparison.b)}"]
+    if rules is not None:
+        lines.append(_rules_line(rules))
     in_a = _percent(shared, comparison.a.size)
     in_b = _percent(shared, comparison.b.size)
     alike = _percent(shared, comparison.a.size + comparison.b.size - shared)
@@ -697,11 +829,13 @@ def _diff_entry_json(entry: DiffEntry | None) -> dict[str, Any] | None:
     return {"path": entry.path, "kind": entry.kind, "size": entry.size, "files": entry.files}
 
 
-def comparison_to_json(comparison: Comparison) -> dict[str, Any]:
-    """Return what differs between two directories as plain data for :func:`json.dumps`."""
+def comparison_to_json(comparison: Comparison, rules: Rules | None = None) -> dict[str, Any]:
+    """Return what differs between two directories (under ``rules``, if known) as plain data
+    for :func:`json.dumps`."""
     return {
         "pydfm": __version__,
         "format": 1,
+        "rules": _rules_json(rules),
         "a": _side_json(comparison.a),
         "b": _side_json(comparison.b),
         "shared": comparison.shared,

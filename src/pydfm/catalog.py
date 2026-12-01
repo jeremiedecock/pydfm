@@ -34,8 +34,10 @@ It holds:
 A scan reads what the I/O funnel needs (:mod:`pydfm.contents`, decision 5): in ``analysis``
 mode, the files whose size is shared with another file of the scan *or of the other
 snapshots* (read too when their volume is mounted: their digests are added to their
-snapshots), in ``inventory`` mode every file, in ``preview`` mode none. Each snapshot records
-the mode it was scanned with, and every file its hash state (no digest, partial, full).
+snapshots), in ``inventory`` mode every file, in ``preview`` mode none. The files that the
+rules of the scan ignore (PLAN.md 2.3.10), in the scan or in the other snapshots, are neither
+read nor compared, but in ``inventory`` mode. Each snapshot records the mode and the rules it
+was scanned with, and every file its hash state (no digest, partial, full).
 
 The analysis (:meth:`Catalog.analyze`) loads snapshots into a :class:`~pydfm.scan.Tree` and
 runs :func:`~pydfm.core.analyze_tree` on it: the analyzed trees are not touched. The claims
@@ -60,9 +62,16 @@ from dataclasses import asdict, dataclass
 
 from pydfm import __version__
 from pydfm.contents import MODES, Externals, read_contents
-from pydfm.core import Analysis, Location, analyze_tree, locate
+from pydfm.core import (
+    Analysis,
+    Location,
+    analyze_tree,
+    files_to_read,
+    issues_not_ignored,
+    locate,
+)
 from pydfm.devices import DEFAULT_POLICY, Device, ReadPolicy, device_of
-from pydfm.rules import Rules
+from pydfm.rules import IGNORED, NO_RULES, PLAIN, UNIT, Masks, Rules
 from pydfm.scan import (
     HASH_NAME,
     NO_HOOKS,
@@ -71,6 +80,7 @@ from pydfm.scan import (
     Issue,
     Kind,
     Mount,
+    Patterns,
     Root,
     Status,
     Tree,
@@ -90,10 +100,11 @@ than a clock tick of Linux, and than the 2-second times of FAT."""
 CHECKPOINT_SECONDS = 2.0
 """The digests computed are committed at least this often during a scan."""
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 """Version 2 fixes the parameters of the partial digests of the snapshots (``node.partial``
 has no tag, unlike ``content.partial_algo``): changing :func:`~pydfm.scan.partial_name` needs a
-new version that clears them, or files would be told apart by digests of other bytes."""
+new version that clears them, or files would be told apart by digests of other bytes. Version 3
+records the rules of the scans of each snapshot (``root.rules``)."""
 APPLICATION_ID = 0x7079_6466  # "pydf"
 
 _SCHEMA = """
@@ -132,6 +143,7 @@ CREATE TABLE root (
     updated_ns INTEGER,
     issues TEXT NOT NULL,
     mode TEXT NOT NULL,
+    rules TEXT NOT NULL,
     UNIQUE (volume_id, fs_path)
 ) STRICT;
 CREATE TABLE node (
@@ -180,6 +192,16 @@ DROP TABLE content;
 ALTER TABLE content_v2 RENAME TO content;
 """
 """Version 1 (phase 2) hashed every file: its roots are inventories."""
+
+_NO_RULES_JSON = '{"ignore": [], "atomic": []}'
+
+_MIGRATION_FROM_2 = f"""
+ALTER TABLE root ADD COLUMN rules TEXT NOT NULL DEFAULT '{_NO_RULES_JSON}';
+"""
+"""Version 2 ignored nothing: its scans read what the funnel needed."""
+
+_MIGRATIONS = {1: _MIGRATION_FROM_1, 2: _MIGRATION_FROM_2}
+"""The statements upgrading a catalog from each version to the next one."""
 
 _NODE_COLUMNS = (
     "key, kind, status, volume_id, ino, size, mtime_ns, ctime_ns, extra, digest, detail, partial"
@@ -242,6 +264,8 @@ class _RootRow:  # pylint: disable=too-many-instance-attributes
     updated_ns: int | None
     issues: tuple[Issue, ...]
     mode: str = "inventory"
+    rules: Rules = NO_RULES
+    """The rules of its scans (merged, see :func:`_merged_rules`)."""
 
     @property
     def display(self) -> str:
@@ -265,11 +289,24 @@ class ScanResult:
     catalog: str
     other_files: int = 0
     """Files of other snapshots read to be compared with the files scanned."""
+    masks: Masks | None = None
+    """The entries of ``tree`` that the rules of the scan ignore or make atomic units (low
+    level): the files ignored were not read, but in ``inventory`` mode."""
+
+    @property
+    def rules(self) -> Rules:
+        """The rules of the scan, recorded with its snapshots."""
+        return NO_RULES if self.masks is None else self.masks.rules
+
+    @property
+    def issues(self) -> list[Issue]:
+        """The issues of the scan, but those of the entries that its rules ignore."""
+        return self.tree.issues if self.masks is None else issues_not_ignored(self.tree, self.masks)
 
     @property
     def partial(self) -> bool:
         """Whether some entries could not be scanned (see the issues)."""
-        return any(issue.is_error for issue in self.tree.issues)
+        return any(issue.is_error for issue in self.issues)
 
 
 def _still_valid(row: tuple[int, int, int, int, int], tree: Tree, index: int) -> bool:
@@ -284,6 +321,28 @@ def _still_valid(row: tuple[int, int, int, int, int], tree: Tree, index: int) ->
 
 def _mode_order(mode: str) -> int:
     return MODES.index(mode) if mode in MODES else 0
+
+
+def _rules_json(rules: Rules) -> str:
+    """The rules of a snapshot as stored (the built-in atomic rules are implied)."""
+    return json.dumps({"ignore": list(rules.ignore), "atomic": list(rules.atomic)})
+
+
+def _rules_of(text: str) -> Rules:
+    data = json.loads(text)
+    return Rules(tuple(data["ignore"]), tuple(data["atomic"]))
+
+
+def _merged_rules(old: Rules, new: Rules) -> Rules:
+    """The rules of a snapshot whose part scanned with the rules ``old`` is replaced by a scan
+    with the rules ``new``: those under which a file may not have been read, every ignore rule
+    of both and the atomic rules common to both (as the weakest mode is kept)."""
+    if old.equivalent(new):
+        return old
+    return Rules(
+        (*old.ignore, *new.ignore),
+        tuple(pattern for pattern in old.atomic if pattern in new.atomic),
+    )
 
 
 # CATALOG ######################################################################
@@ -347,8 +406,8 @@ class Catalog:
                     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         elif application_id != APPLICATION_ID:
             raise CatalogError(f"{self.path} is not a pydfm catalog")
-        elif version == 1 and not self.readonly:
-            self._migrate_from_1()
+        elif version in _MIGRATIONS and not self.readonly:
+            self._migrate()
         elif version != SCHEMA_VERSION:
             upgrade = " (a scan upgrades it)" if version < SCHEMA_VERSION else ""
             raise CatalogError(
@@ -357,14 +416,17 @@ class Catalog:
             )
         db.execute("PRAGMA synchronous = NORMAL")
 
-    def _migrate_from_1(self) -> None:
+    def _migrate(self) -> None:
+        """Upgrade the catalog to :data:`SCHEMA_VERSION`, one version after the other."""
         db = self._db
         with self._transaction():
-            if db.execute("PRAGMA user_version").fetchone()[0] == 1:  # Not done meanwhile.
-                for statement in _MIGRATION_FROM_1.split(";"):
+            version = db.execute("PRAGMA user_version").fetchone()[0]  # Maybe done meanwhile.
+            while version in _MIGRATIONS:
+                for statement in _MIGRATIONS[version].split(";"):
                     if statement.strip():
                         db.execute(statement)
-                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                version += 1
+            db.execute(f"PRAGMA user_version = {version}")
 
     def close(self) -> None:
         """Close the database."""
@@ -417,10 +479,11 @@ class Catalog:
         ``analysis`` otherwise. Only the files that are new, changed, or racy are read,
         unless ``rehash``. The entries matching the ``exclude`` patterns
         (:class:`~pydfm.scan.Excludes`) are not scanned. ``policy`` overrides what is found
-        of the devices. ``ignore`` and ``atomic``, the rules of the analyses to come
-        (:class:`~pydfm.rules.Rules`), are recorded with the scan. On an interruption
-        (``KeyboardInterrupt``), the digests computed so far stay in the catalog and the
-        snapshots are left as they were.
+        of the devices. ``ignore`` and ``atomic`` are the rules of the analyses to come
+        (:class:`~pydfm.rules.Rules`): the files that they ignore are not read (but in the
+        ``inventory`` mode), and they are recorded with the snapshots (an analysis with other
+        rules may see some files as never hashed). On an interruption (``KeyboardInterrupt``),
+        the digests computed so far stay in the catalog and the snapshots are left as they were.
         """
         if self.readonly:
             raise CatalogError("the catalog is open read-only")
@@ -448,8 +511,9 @@ class Catalog:
         scan_id = int(cursor.lastrowid or 0)
         run = _ScanRun(self, scan_id, started, hooks, policy)
         excludes = Excludes(exclude, self.own_files())
+        rules = Rules(tuple(ignore), tuple(atomic))
         try:
-            result = run.run(given, cross_mounts, excludes, rehash, (mode, tuple(inventory)))
+            result = run.run(given, cross_mounts, excludes, rehash, (mode, tuple(inventory)), rules)
         except BaseException as error:
             status = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
             with contextlib.suppress(sqlite3.Error):
@@ -467,7 +531,7 @@ class Catalog:
         counts = (0, 0, 0, 0, 0)
         if result is not None:
             tree = result.tree
-            errors = sum(issue.is_error for issue in tree.issues)
+            errors = sum(issue.is_error for issue in result.issues)
             counts = (len(tree), tree.read_files, tree.read_bytes, errors, result.reused_files)
         with self._transaction() as db:
             db.execute(
@@ -492,7 +556,7 @@ class Catalog:
     def _roots(self) -> list[_RootRow]:
         rows = self._db.execute(
             "SELECT root.id, volume_id, volume.key, fs_path, path, scanned_ns, updated_ns,"
-            " issues, mode FROM root JOIN volume ON volume.id = volume_id ORDER BY path"
+            " issues, mode, rules FROM root JOIN volume ON volume.id = volume_id ORDER BY path"
         ).fetchall()
         return [
             _RootRow(
@@ -505,6 +569,7 @@ class Catalog:
                 updated_ns=row[6],
                 issues=tuple(Issue(**issue) for issue in json.loads(row[7])),
                 mode=row[8],
+                rules=_rules_of(row[9]),
             )
             for row in rows
         ]
@@ -689,6 +754,7 @@ def _loaded_root(  # pylint: disable=too-many-arguments,too-many-positional-argu
         updated_ns=row.updated_ns,
         mounted=mounted,
         mode=row.mode,
+        rules=row.rules,
     )
 
 
@@ -743,13 +809,14 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
         """The path in its file system of each directory holding files keyed by path."""
         self.last = time.monotonic()
 
-    def run(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    def run(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
         self,
         roots: list[str],
         cross_mounts: bool,
         excludes: Excludes,
         rehash: bool,
         modes: tuple[str | None, tuple[str, ...]],
+        rules: Rules,
     ) -> ScanResult:
         """Scan ``roots`` and store them."""
         mounts = read_mounts()
@@ -761,7 +828,9 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
         root_modes = self._modes(*modes, mounts)
         replacements = self._replacements()
         reused_files, reused_bytes = (0, 0) if rehash else self._reuse()
-        self._find_externals(replacements, mounts)
+        masks = Masks(self.tree, rules)
+        files = files_to_read(self.tree, masks, root_modes)
+        self._find_externals(replacements, mounts, files, rules)
         read_contents(
             self.tree,
             mode=root_modes,
@@ -770,15 +839,22 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
             hooks=hooks,
             on_result=self.add,
             mounts=mounts,
+            files=files,
         )
         self.flush()
-        self._store(replacements, root_modes)
+        self._store(replacements, root_modes, rules)
         tree = self.tree
         tree.roots = [
-            root if root.node is None else dataclasses.replace(root, mode=root_modes[root.node])
+            (
+                root
+                if root.node is None
+                else dataclasses.replace(root, mode=root_modes[root.node], rules=rules)
+            )
             for root in tree.roots
         ]
-        return ScanResult(tree, reused_files, reused_bytes, self.catalog.path, self.other_files)
+        return ScanResult(
+            tree, reused_files, reused_bytes, self.catalog.path, self.other_files, masks
+        )
 
     def _volume(self, info: VolumeInfo) -> _Volume:
         return _Volume(
@@ -893,12 +969,16 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
         return files, size
 
     def _find_externals(  # pylint: disable=too-many-locals
-        self, replacements: dict[int, _Replacement], mounts: list[Mount] | None
+        self,
+        replacements: dict[int, _Replacement],
+        mounts: list[Mount] | None,
+        indexes: list[int],
+        rules: Rules,
     ) -> None:
-        """The files of the other snapshots whose size is that of a file scanned: they take
-        part in the comparisons (and are read if their volume is mounted at their path)."""
+        """The files of the other snapshots whose size is that of a file of ``indexes`` (the
+        files of the scan to be read), but those that ``rules`` ignore: they take part in the
+        comparisons (and are read if their volume is mounted at their path)."""
         tree, db = self.tree, self.db
-        indexes = files_to_hash(tree)
         if not indexes:
             return
         db.execute("CREATE TEMP TABLE IF NOT EXISTS sizes (size INTEGER PRIMARY KEY)")
@@ -920,6 +1000,7 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
         rows = {row.id: row for row in self.catalog._roots()}  # pylint: disable=protected-access
         readable: dict[int, tuple[bool, Device]] = {}
         known: dict[tuple[int, ...], int] = {}
+        ignored = _IgnoredFiles(rules)
         for root_id, key, volume_id, ino, size, mtime_ns, ctime_ns, *rest in db.execute(
             query, parameters
         ):
@@ -938,7 +1019,7 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
                     self.externals.digest.setdefault(number, digest)
                 if partial is not None:
                     self.externals.partial.setdefault(number, partial)
-            else:
+            elif not ignored(root_id, rows[root_id].display, key):
                 if root_id not in readable:
                     readable[root_id] = self._readable(rows[root_id], mounts)
                 mounted, device = readable[root_id]
@@ -1018,7 +1099,9 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
         self.rows = []
         self.updates = []
 
-    def _store(self, replacements: dict[int, _Replacement], modes: dict[int, str]) -> None:
+    def _store(
+        self, replacements: dict[int, _Replacement], modes: dict[int, str], rules: Rules
+    ) -> None:
         """Replace the snapshots of what the tree covers, in one transaction: the roots that it
         covers are replaced, and so is the part of a root that it scanned again."""
         tree = self.tree
@@ -1029,7 +1112,9 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
             for root in tree.roots:
                 if root.node is not None:
                     replacement = replacements[root.node]
-                    root_id, key = self._replace(root, replacement, modes[root.node], aliases)
+                    root_id, key = self._replace(
+                        root, replacement, (modes[root.node], rules), aliases
+                    )
                     self.db.executemany(
                         f"INSERT INTO node (root_id, {_NODE_COLUMNS})"
                         f" VALUES ({', '.join('?' * 13)})",
@@ -1037,11 +1122,12 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
                     )
 
     def _replace(  # pylint: disable=too-many-locals
-        self, root: Root, replacement: _Replacement, mode: str, aliases: str
+        self, root: Root, replacement: _Replacement, how: tuple[str, Rules], aliases: str
     ) -> tuple[int, bytes]:
         """Remove what the scanned ``root`` replaces; return the root to store it in, and its
-        key there."""
+        key there. ``how``: the mode and the rules of its scan."""
         catalog, node = self.catalog, root.node or 0
+        mode, rules = how
         for row_id in replacement.deleted:
             catalog._delete_root(row_id)  # pylint: disable=protected-access
         if replacement.splice is not None:
@@ -1050,15 +1136,15 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
             self.db.execute(f"DELETE FROM node WHERE root_id = ?{where}", (outer.id, *parameters))
             weakest = min(outer.mode, mode, key=_mode_order)
             self.db.execute(
-                "UPDATE root SET updated_ns = ?, mode = ? WHERE id = ?",
-                (self.started, weakest, outer.id),
+                "UPDATE root SET updated_ns = ?, mode = ?, rules = ? WHERE id = ?",
+                (self.started, weakest, _rules_json(_merged_rules(outer.rules, rules)), outer.id),
             )
             return outer.id, key
         volume = self.volumes[node]
         fs_path = os.fsencode(volume.info.fs_path(root.real_path))
         cursor = self.db.execute(
-            "INSERT INTO root (volume_id, fs_path, path, scan_id, scanned_ns, issues, mode)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO root (volume_id, fs_path, path, scan_id, scanned_ns, issues, mode, rules)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 volume.id,
                 fs_path,
@@ -1067,6 +1153,7 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
                 self.started,
                 aliases,
                 mode,
+                _rules_json(rules),
             ),
         )
         return int(cursor.lastrowid or 0), b""
@@ -1079,6 +1166,57 @@ class _ScanRun:  # pylint: disable=too-many-instance-attributes
             "SELECT kind, status FROM node WHERE root_id = ? AND key = ?", (root_id, parent)
         ).fetchone()
         return row is not None and tuple(row) == (Kind.DIRECTORY, Status.OK)
+
+
+class _IgnoredFiles:  # pylint: disable=too-few-public-methods
+    """Whether the files of other snapshots, known by their keys, are ignored by ``rules``: as
+    in :class:`~pydfm.rules.Masks`, the first entry from their root down that matches an
+    ignore rule or an atomic rule decides (ignored, or a unit: the rules do not apply inside),
+    and a root is never ignored, but is a unit when its name matches."""
+
+    def __init__(self, rules: Rules) -> None:
+        self.ignore = Patterns(rules.ignore)
+        self.atomic = Patterns(rules.atomic_patterns)
+        self.paths = self.ignore.has_paths or self.atomic.has_paths
+        self.states: dict[tuple[int, bytes], int] = {}
+        """The state of the directories met (:data:`~pydfm.rules.PLAIN`,
+        :data:`~pydfm.rules.IGNORED`, or :data:`~pydfm.rules.UNIT` for a unit or a directory
+        inside one), by snapshot and key."""
+
+    def __call__(self, root_id: int, root: str, key: bytes) -> bool:
+        """Whether the file ``key`` of the snapshot ``root_id``, at ``root``, is ignored."""
+        if not self.ignore:
+            return False
+        parent, _, name = key.rpartition(b"\0")
+        state = self._state(root_id, root, parent)
+        if state != PLAIN:
+            return state == IGNORED
+        return self.ignore.match(self._path(root, key), os.fsdecode(name)) is not None
+
+    def _state(self, root_id: int, root: str, key: bytes) -> int:
+        found = self.states.get((root_id, key))
+        if found is not None:
+            return found
+        if not key:
+            unit = self.atomic.match(root, os.path.basename(root), True) is not None
+            found = UNIT if unit else PLAIN
+        else:
+            parent, _, name = key.rpartition(b"\0")
+            found = self._state(root_id, root, parent)
+            if found == PLAIN:
+                path, text = self._path(root, key), os.fsdecode(name)
+                if self.ignore.match(path, text, True) is not None:
+                    found = IGNORED
+                elif self.atomic.match(path, text, True) is not None:
+                    found = UNIT
+        self.states[(root_id, key)] = found
+        return found
+
+    def _path(self, root: str, key: bytes) -> str:
+        """The path of ``key`` below ``root`` (only when some patterns match paths)."""
+        if not self.paths:
+            return ""
+        return os.path.join(root, *(os.fsdecode(name) for name in key.split(b"\0")))
 
 
 def _not_replaced(replacements: dict[int, _Replacement]) -> tuple[str, list[int | bytes]]:

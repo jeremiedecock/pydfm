@@ -267,6 +267,7 @@ def test_catalog_of_version_1_is_upgraded(tree: TreeBuilder, tmp_path: Path) -> 
     db = sqlite3.connect(path)
     db.executescript(  # Back to the schema of version 1 (phase 2).
         """
+        ALTER TABLE root DROP COLUMN rules;
         ALTER TABLE root DROP COLUMN mode;
         ALTER TABLE node DROP COLUMN partial;
         CREATE TABLE content_v1 (

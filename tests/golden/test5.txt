@@ -2,6 +2,7 @@ Roots:
   test5 (scanned DATE)
 Scanned: 3 directories, 2 files (4 B), 0 symbolic links, 0 special files.
 Read and hashed with SHA-256: 2 files (4 B).
+Rules: ignoring nothing; atomic units: '*.git', '.hg', '.svn', '.bzr'.
 
 *** 1 GROUP OF DUPLICATED DIRECTORIES, UP TO 2 B RECOVERABLE ***
 

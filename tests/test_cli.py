@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from conftest import TreeBuilder
-from support import run_cli, scan_and_report, skip_if_root
+from support import Entry, run_cli, scan_and_report, skip_if_root
 
 from pydfm import __version__
 from pydfm.cli import (
@@ -18,6 +18,9 @@ from pydfm.cli import (
 )
 
 COMMON = {"common.txt": "common content\n", "other.txt": "other content\n"}
+
+RULES = "Rules: ignoring nothing; atomic units: '*.git', '.hg', '.svn', '.bzr'."
+"""The rules line of the reports without rules of the user."""
 
 
 def catalog_of(home: Path) -> Path:
@@ -236,6 +239,130 @@ def test_configuration_file(tree: TreeBuilder, home: Path) -> None:
     assert b"exclude must be a list of strings" in bad.stderr
 
 
+def test_rules(tree: TreeBuilder, home: Path) -> None:
+    """The ignore rules of the configuration and of the options, in the scan summary and the
+    reports (PLAN.md 2.3.10)."""
+    pkg: dict[str, Entry] = {"m.py": "m = 1\n"}
+    generated: dict[str, Entry] = {
+        "pkg": {**pkg, "__pycache__": {"m.cpython-313.pyc": "compiled code\n"}},
+        ".mypy_cache": {"m.data.json": "{}\n"},
+    }
+    base = tree({"c1": {**COMMON, **generated}, "c2": {**COMMON, "pkg": pkg}})
+    config = home / ".config" / "pydfm" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('[rules]\nignore = ["__pycache__/"]\n')
+    scanned = run_cli(["scan", "--ignore", ".mypy_cache/", "."], cwd=base, home=home)
+    assert scanned.returncode == EXIT_NOTHING, scanned.stderr
+    assert b"Read and hashed with SHA-256: 6 files (70 B)" in scanned.stdout
+    assert b"Not read, ignored by the rules: 2 files (17 B).\n" in scanned.stdout
+    rules = "Rules: ignoring '__pycache__/', '.mypy_cache/'; atomic units: '*.git', '.hg', "
+    assert f"{rules}'.svn', '.bzr'.\n".encode() in scanned.stdout
+
+    report = run_cli(["report", "--ignore", ".mypy_cache/", "."], cwd=base, home=home)
+    assert report.returncode == EXIT_DUPLICATES, report.stderr
+    assert f"  {base} (scanned ".encode() in report.stdout
+    assert b"other rules" not in report.stdout
+    assert f"{rules}'.svn', '.bzr'.\n".encode() in report.stdout
+    assert (
+        "2 copies of 35 B (3 files each), identical except ignored entries, names identical:\n"
+        f"  {base}/c1 (+ 2 ignored entries of 17 B)\n"
+        f"  {base}/c2\n"
+    ).encode() in report.stdout
+    assert (
+        "*** 2 IGNORED ENTRIES OF 17 B, ANALYZED AS IF DELETED ***\n\n"
+        "By rule (the top-most entries matching it, with what they hold):\n"
+        "  '__pycache__/': 1 entry of 14 B\n"
+        "  '.mypy_cache/': 1 entry of 3 B\n\n"
+        "The directories holding the most of them:\n"
+        f"  {base}/c1/pkg: 1 entry of 14 B\n"
+        f"  {base}/c1: 1 entry of 3 B\n"
+    ).encode() in report.stdout
+    as_json = json.loads(
+        run_cli(["report", "--json", "--ignore", ".mypy_cache/", "."], cwd=base, home=home).stdout
+    )
+    assert as_json["rules"]["ignore"] == as_json["roots"][0]["rules"]["ignore"]
+    assert as_json["rules"]["ignore"] == ["__pycache__/", ".mypy_cache/"]
+    assert [(m["ignored"], m["ignored_bytes"]) for m in as_json["groups"][0]["members"]] == [
+        (2, 17),
+        (0, 0),
+    ]
+    assert as_json["ignored_totals"] == [
+        {"pattern": "__pycache__/", "entries": 1, "bytes": 14},
+        {"pattern": ".mypy_cache/", "entries": 1, "bytes": 3},
+    ]
+    assert [item["path"] for item in as_json["ignored_directories"]] == [
+        str(base / "c1" / "pkg"),
+        str(base / "c1"),
+    ]
+
+    where = run_cli(["where", "--ignore", ".mypy_cache/", "c1"], cwd=base, home=home)
+    assert where.returncode == EXIT_DUPLICATES, where.stderr
+    assert (
+        f"{base}/c1: directory of 35 B (3 files) + 2 ignored entries of 17 B, 1 other copy\n"
+    ).encode() in where.stdout
+    diff = run_cli(["diff", "--json", "--ignore", ".mypy_cache/", "c1", "c2"], cwd=base, home=home)
+    assert diff.returncode == EXIT_NOTHING, diff.stderr
+    assert json.loads(diff.stdout)["a"]["ignored"] == 2
+
+    # The configuration only: .mypy_cache is compared, its file never hashed (a unique size).
+    other = run_cli(["report", "."], cwd=base, home=home)
+    assert other.returncode == EXIT_DUPLICATES, other.stderr
+    assert (
+        f"  {base} (scanned ".encode() in other.stdout
+        and b", scanned with other rules: ignoring '__pycache__/', '.mypy_cache/')\n"
+        in other.stdout
+    )
+    assert f"  {base}/c1/pkg (+ 1 ignored entry of 14 B)\n  {base}/c2/pkg\n".encode() in (
+        other.stdout
+    )
+    # The rule of the configuration dropped: the .pyc file is compared, never hashed although
+    # other.txt has its size.
+    unverified = run_cli(
+        ["report", "--no-ignore", "--ignore", ".mypy_cache/", "."], cwd=base, home=home
+    )
+    assert unverified.returncode == EXIT_PARTIAL, unverified.stderr
+    assert b"Rules: ignoring '.mypy_cache/'; atomic units" in unverified.stdout
+    assert b"the other rules of its scan, which ignored '__pycache__/', '.mypy_cache/'" in (
+        unverified.stdout
+    )
+
+
+def test_atomic_units_in_the_reports(tree: TreeBuilder, home: Path) -> None:
+    """Units and the entries inside them are flagged, the groups only inside units counted."""
+    library = {"x.jpg": "picture 1\n", "y.jpg": "picture 2\n"}
+    base = tree(
+        {
+            "a": {"Photos.lib": library, "x.jpg": "picture 1\n"},
+            "b": {"Photos.lib": library},
+            "c": {"Other.lib": {"y.jpg": "picture 2\n"}},
+        }
+    )
+    run_cli(["scan", "."], cwd=base, home=home)
+    completed = run_cli(["report", "--atomic", "*.lib/", "."], cwd=base, home=home)
+    assert completed.returncode == EXIT_DUPLICATES, completed.stderr
+    assert b"atomic units: '*.git', '.hg', '.svn', '.bzr', '*.lib/'.\n" in completed.stdout
+    assert b"Duplicates only inside atomic units, not listed: 1 group.\n" in completed.stdout
+    assert f"  {base}/a/Photos.lib (atomic unit)\n".encode() in completed.stdout
+    assert f"  {base}/b/Photos.lib (atomic unit)\n".encode() in completed.stdout
+    assert f"  {base}/a/Photos.lib/x.jpg (inside an atomic unit)\n".encode() in completed.stdout
+    assert f"{base}/c/Other.lib/y.jpg".encode() not in completed.stdout
+    as_json = json.loads(
+        run_cli(["report", "--json", "--atomic", "*.lib/", "."], cwd=base, home=home).stdout
+    )
+    assert as_json["groups_inside_units"] == 1
+    flags = {
+        member["path"]: (member["unit"], member["inside_unit"])
+        for group in as_json["groups"]
+        for member in group["members"]
+    }
+    assert flags[str(base / "a" / "Photos.lib")] == (True, False)
+    assert flags[str(base / "a" / "Photos.lib" / "x.jpg")] == (False, True)
+    plain = run_cli(["report", "."], cwd=base, home=home)
+    assert b"(atomic unit)" not in plain.stdout
+    assert b"(inside an atomic unit)" not in plain.stdout
+    assert f"  {base}/c/Other.lib/y.jpg\n".encode() in plain.stdout
+
+
 def test_explicit_catalog(tree: TreeBuilder, home: Path) -> None:
     base = tree({"data": {"P1": COMMON, "P2": COMMON}})
     catalog = base / "data" / "catalog.sqlite"
@@ -262,6 +389,8 @@ def test_where(tree: TreeBuilder, home: Path) -> None:
     completed = run_cli(["where", "photos", "unique/c.jpg"], cwd=base, home=home)
     assert completed.returncode == EXIT_DUPLICATES, completed.stderr
     assert completed.stdout.decode() == (
+        f"{RULES}\n"
+        "\n"
         f"{base}/photos: directory of 20 B (2 files), 2 other copies\n"
         f"  {base}/backup/photos\n"
         f"  {base}/renamed (names differ)\n"
@@ -291,11 +420,13 @@ def test_similar(tree: TreeBuilder, home: Path) -> None:
     completed = run_cli(["similar"], cwd=base, home=home)
     assert completed.returncode == EXIT_DUPLICATES, completed.stderr
     lines = completed.stdout.decode().split("\n")
-    assert lines[3:5] == [
+    assert lines[2:6] == [
+        RULES,
+        "",
         "*** 1 PAIR OF SIMILAR DIRECTORIES (AT LEAST 50% ALIKE), BY BYTES IN COMMON ***",
         "",
     ]
-    assert lines[7:10] == [
+    assert lines[8:11] == [
         "98% alike, 400 B in common (4 files):",
         f"  {base}/backup: 400 B (4 files), 100% in the other",
         f"  {base}/photos: 406 B (5 files), 98% in the other",
@@ -327,9 +458,10 @@ def test_diff(tree: TreeBuilder, home: Path) -> None:
     run_cli(["scan", "."], cwd=base, home=home)
     completed = run_cli(["diff", "a", "b"], cwd=base, home=home)
     assert completed.returncode == EXIT_DUPLICATES, completed.stderr
-    assert completed.stdout.decode().split("\n")[:7] == [
+    assert completed.stdout.decode().split("\n")[:8] == [
         f"A: {base}/a: 16 B (3 files)",
         f"B: {base}/b: 11 B (2 files)",
+        RULES,
         "In common: 11 B (2 files), 68% of A and 100% of B (68% alike); identical at the same "
         "paths: 5 B (1 file).",
         "",

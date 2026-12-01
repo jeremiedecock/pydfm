@@ -27,6 +27,7 @@ __all__ = [
     "NO_RULES",
     "PLAIN",
     "UNIT",
+    "IgnoredDirectory",
     "IgnoredTotal",
     "Masks",
     "Rules",
@@ -68,6 +69,13 @@ class Rules:
         """The atomic rules in effect: the built-in ones, then :attr:`atomic`."""
         return tuple(dict.fromkeys((*BUILTIN_ATOMIC, *self.atomic)))
 
+    def equivalent(self, other: "Rules") -> bool:
+        """Whether ``other`` ignores the same entries and makes the same units: the same
+        patterns, in any order (only the counts by rule depend on their order)."""
+        return set(self.ignore) == set(other.ignore) and set(self.atomic_patterns) == set(
+            other.atomic_patterns
+        )
+
 
 NO_RULES = Rules()
 
@@ -79,6 +87,18 @@ class IgnoredTotal:
     pattern: str
     entries: int
     """The top-most entries matching it (none below another one counted, by any rule)."""
+    bytes: int
+    """The bytes of the regular files at or below them."""
+
+
+@dataclass(frozen=True)
+class IgnoredDirectory:
+    """A directory holding ignored entries."""
+
+    path: str
+    entries: int
+    """The entries that it holds (its children) among those counted by the rules (see
+    :attr:`IgnoredTotal.entries`)."""
     bytes: int
     """The bytes of the regular files at or below them."""
 
@@ -205,6 +225,20 @@ class Masks:  # pylint: disable=too-many-instance-attributes
         return tuple(
             IgnoredTotal(pattern, count, size)
             for pattern, count, size in zip(self.rules.ignore, counts, sizes)
+        )
+
+    def holders(self, tree: Tree) -> list[tuple[int, int, int]]:
+        """The directories holding entries of :attr:`counted` (as children), with the number of
+        these entries and their bytes, by decreasing bytes, then in preorder."""
+        totals: dict[int, list[int]] = {}
+        before = self._bytes_before
+        for position, entry in enumerate(self.counted):
+            total = totals.setdefault(tree.parent[entry], [0, 0])
+            total[0] += 1
+            total[1] += before[position + 1] - before[position]
+        return sorted(
+            ((directory, count, size) for directory, (count, size) in totals.items()),
+            key=lambda item: (-item[2], item[0]),
         )
 
     def unit_of(self, entry: int) -> int | None:

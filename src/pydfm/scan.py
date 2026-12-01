@@ -73,7 +73,10 @@ from array import array
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
+
+if TYPE_CHECKING:
+    from pydfm.rules import Rules
 
 HASH_NAME = "sha256"
 """The content hash (PLAN.md I4, decision 13)."""
@@ -205,6 +208,10 @@ class Root:  # pylint: disable=too-many-instance-attributes
     mode: str | None = None
     """What was read of its files (``preview``, ``analysis`` or ``inventory``, see
     :mod:`pydfm.contents`), when scanned into a catalog."""
+    rules: "Rules | None" = None
+    """The rules of its scans (PLAN.md 2.3.10), when scanned into a catalog: in the
+    ``analysis`` mode, the files that they ignore were not read (see
+    :meth:`pydfm.catalog.Catalog.scan`)."""
 
 
 @dataclass(frozen=True)

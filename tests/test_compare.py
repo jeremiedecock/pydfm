@@ -150,6 +150,7 @@ def test_similar_reports(tree: TreeBuilder) -> None:
     analysis = analyze([base])
     found = similar(analysis)
     assert format_similar(analysis, found, min_similarity=0.5, total=1).split("\n")[2:] == [
+        "Rules: ignoring nothing; atomic units: '*.git', '.hg', '.svn', '.bzr'.",
         "",
         "*** 1 PAIR OF SIMILAR DIRECTORIES (AT LEAST 50% ALIKE), BY BYTES IN COMMON ***",
         "",

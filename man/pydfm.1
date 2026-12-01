@@ -1,4 +1,4 @@
-.TH PYDFM 1 "November 2026" "pydfm 4.0.dev0" "User Commands"
+.TH PYDFM 1 "December 2026" "pydfm 4.0.dev0" "User Commands"
 .SH NAME
 pydfm \- find duplicated files and directories
 .SH SYNOPSIS
@@ -26,7 +26,9 @@ pydfm \- find duplicated files and directories
 .B pydfm
 \fB\-\-help\fR | \fB\-\-version\fR
 .PP
-Every command also takes \fB\-\-catalog\fR \fIPATH\fR and \fB\-\-config\fR \fIPATH\fR.
+Every command also takes \fB\-\-catalog\fR \fIPATH\fR and \fB\-\-config\fR \fIPATH\fR; all
+but \fBforget\fR take the rules: [\fB\-\-ignore\fR \fIPATTERN\fR]... [\fB\-\-no\-ignore\fR]
+[\fB\-\-atomic\fR \fIPATTERN\fR]... (see IGNORED ENTRIES AND ATOMIC UNITS).
 .SH DESCRIPTION
 .B pydfm scan
 walks the directory trees rooted at the given \fIROOT\fR arguments into a catalog, a SQLite
@@ -101,11 +103,53 @@ hard\-linked copies of a directory, are reported as the same data, not as duplic
 An entry that cannot be read, that vanishes or changes during the scan, a mount point not
 entered, an entry excluded, or a directory met twice (bind mount, or moved between the scans
 of two roots) makes every directory holding it unique: such a directory is never reported as
-a duplicate. These entries are listed at the end of the report.
+a duplicate, unless the ignore rules ignore that entry. These entries are listed at the end of
+the report.
 .PP
 The scanned trees are only read: files and directories are opened with \fBO_NOATIME\fR when
 allowed (their access time is kept); only the catalog is written, and never scanned.
 The trees may change after their scans, so check before deleting anything.
+.SH IGNORED ENTRIES AND ATOMIC UNITS
+The \fIignore rules\fR (\fB\-\-ignore\fR, and \fBignore\fR in the \fB[rules]\fR of the
+configuration) name the entries whose absence or difference does not matter, such as generated
+files and caches: an entry matching one, everything below it, and a directory holding only
+such entries are analyzed as if they had been deleted beforehand. They are never compared,
+never a copy of anything, never make their directories incomplete nor the analysis partial (an
+unreadable cache is no error), and a scan does not read their files (but in the
+\fBinventory\fR mode). Two copies of a project, one of them holding Python caches, are then
+duplicates, "identical except ignored entries", each copy shown with the number and bytes of
+its ignored entries; the report gives what each rule ignores and the directories holding the
+most of it. Nothing is ignored unless asked, and a root never is. A recommended list (Python
+caches, then the litter of file managers):
+.PP
+.RS
+.nf
+[rules]
+ignore = ["__pycache__/", "*.py[co]", ".mypy_cache/", ".pytest_cache/",
+          ".ruff_cache/", ".DS_Store", "Thumbs.db", "desktop.ini", ".directory"]
+.fi
+.RE
+.PP
+The \fIatomic units\fR are compared whole, names included, as single contents: the
+version\-control directories, always (\fB*.git\fR: \fB.git\fR directories, bare repositories
+\fINAME\fB.git\fR and the \fB.git\fR file of a submodule; \fB.hg\fR, \fB.svn\fR and
+\fB.bzr\fR), and the entries matching an atomic rule (\fB\-\-atomic\fR, and \fBatomic\fR in the
+configuration: photo libraries, database clusters, virtual machines). Nothing inside a unit is
+reported by itself: the duplicates found only inside units are counted, a copy inside a unit
+and a unit in a group are flagged, a unit is never a redundant directory, and a directory
+holding one is redundant only if an identical unit exists elsewhere. The ignore rules do not
+apply inside a unit. Two clones of a repository are not duplicates (their \fB.git\fR differ),
+but their working trees may be.
+.PP
+The patterns have the syntax of \fB\-\-exclude\fR: shell wildcards matching the whole name of
+an entry, or its absolute path for a pattern holding a \fB/\fR (where \fB*\fR also matches
+\fB/\fR: \fB*/docs/_build/\fR), a trailing \fB/\fR restricting a pattern to directories. Every
+report states the rules in effect. Each snapshot records the rules of its scans: a report with
+other rules sees the files that a scan ignored as never hashed (unverified when other files
+have their size: the analysis is then partial) and names the rules of that scan; scan again
+with the rules of the report. An excluded entry that the ignore rules ignore does not make its
+directories incomplete: the fast way for huge generated trees (\fBnode_modules/\fR), neither
+walked nor compared.
 .SH OPTIONS
 .TP
 \fB\-\-catalog\fR \fIPATH\fR
@@ -119,6 +163,19 @@ the configuration file (default: \fI$XDG_CONFIG_HOME/pydfm/config.toml\fR)
 matches it for a pattern holding a \fB/\fR (shell wildcards, \fB~\fR expanded); a trailing
 \fB/\fR restricts it to directories (\fBbuild/\fR); repeatable.
 Their directories are never reported as duplicates.
+.TP
+\fB\-\-ignore\fR \fIPATTERN\fR
+(all but forget) analyze the entries matching \fIPATTERN\fR as if they had been deleted, and
+do not read their files when scanning; added to the ignore rules of the configuration;
+repeatable
+.TP
+\fB\-\-no\-ignore\fR
+(all but forget) drop the ignore rules of the configuration (those of \fB\-\-ignore\fR still
+apply)
+.TP
+\fB\-\-atomic\fR \fIPATTERN\fR
+(all but forget) compare the entries matching \fIPATTERN\fR whole, as atomic units, besides the
+built\-in ones and those of the configuration; repeatable
 .TP
 \fB\-\-cross\-mounts\fR
 (scan) enter the mount points found below the roots (by default, they are listed and not
@@ -190,8 +247,10 @@ the configuration (\fI~/.config/pydfm/\fR by default), all keys optional:
 \fBcatalog\fR = "\fIPATH\fR"; in \fB[scan]\fR, \fBexclude\fR = [\fIPATTERN\fR, ...],
 \fBcross_mounts\fR = \fBtrue\fR|\fBfalse\fR, \fBmode\fR = "\fIMODE\fR" and \fBinventory\fR =
 [\fIDIRECTORY\fR, ...] (the roots inside them are inventoried by default); in \fB[report]\fR,
-\fBmin_size\fR = "\fISIZE\fR" (also the default of \fBsimilar\fR).
-The options take precedence; \fB\-\-exclude\fR adds patterns.
+\fBmin_size\fR = "\fISIZE\fR" (also the default of \fBsimilar\fR); in \fB[rules]\fR,
+\fBignore\fR = [\fIPATTERN\fR, ...] and \fBatomic\fR = [\fIPATTERN\fR, ...].
+The options take precedence; \fB\-\-exclude\fR, \fB\-\-ignore\fR and \fB\-\-atomic\fR add
+patterns, \fB\-\-no\-ignore\fR drops the ignore rules of the file.
 .SH BUGS
 This is a development version: the number of readers per kind of disk is not calibrated yet,
 no action is proposed yet (deletion plans), and a moved or renamed file is read again

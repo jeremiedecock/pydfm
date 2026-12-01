@@ -7,7 +7,9 @@ Subcommands: ``scan`` (walk trees into the catalog, reading only the new and cha
 that may have a copy),
 ``report`` (the duplicates among what the catalog knows), ``similar`` (the pairs of similar
 directories), ``diff`` (what differs between two directories), ``where`` (every copy of some
-files or directories) and ``forget`` (remove roots from the catalog).
+files or directories) and ``forget`` (remove roots from the catalog). The rules of PLAN.md
+2.3.10 (the ``[rules]`` of the configuration, ``--ignore``, ``--no-ignore`` and ``--atomic``)
+apply to all of them but ``forget``.
 """
 
 __all__ = [
@@ -35,6 +37,7 @@ from pydfm.catalog import Catalog, CatalogError
 from pydfm.compare import MIN_SIMILARITY, compare, similar
 from pydfm.config import Config, ConfigError, load_config, parse_size
 from pydfm.contents import MODES
+from pydfm.core import Analysis
 from pydfm.devices import ReadPolicy
 from pydfm.report import (
     comparison_to_json,
@@ -48,6 +51,7 @@ from pydfm.report import (
     similar_to_json,
     to_json,
 )
+from pydfm.rules import BUILTIN_ATOMIC, Rules
 from pydfm.scan import Hooks, Kind, Progress
 
 EXIT_NOTHING = 0
@@ -170,16 +174,42 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="the configuration file (default: $XDG_CONFIG_HOME/pydfm/config.toml)",
     )
+    rules = argparse.ArgumentParser(add_help=False)
+    rules.add_argument(
+        "--ignore",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="analyze the entries whose name (or absolute path, for a pattern with a /) matches "
+        "PATTERN as if they had been deleted: never compared, never a copy, their files not read "
+        "by a scan (shell wildcards; a trailing / for directories only; added to the ignore "
+        "rules of the configuration; repeatable)",
+    )
+    rules.add_argument(
+        "--no-ignore",
+        action="store_true",
+        help="drop the ignore rules of the configuration (those of --ignore still apply)",
+    )
+    rules.add_argument(
+        "--atomic",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="compare the entries matching PATTERN whole, as single contents, and report "
+        "nothing inside them by itself (atomic units, added to the built-in "
+        f"{', '.join(BUILTIN_ATOMIC)} and to those of the configuration; repeatable)",
+    )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
     scan = commands.add_parser(
         "scan",
-        parents=[common],
+        parents=[common, rules],
         help="scan directory trees into the catalog",
         description="Scan directory trees into the catalog: only the files that are new or "
         "changed since a previous scan, and that may have a copy (another file has the same "
-        "size), are read; by their head and tail first when large. An interrupted scan resumes "
-        "when run again. The trees are only read.",
+        "size), are read; by their head and tail first when large; never the files that the "
+        "ignore rules ignore (but with --mode inventory). An interrupted scan resumes when run "
+        "again. The trees are only read.",
         epilog=EPILOG,
     )
     scan.add_argument(
@@ -222,7 +252,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = commands.add_parser(
         "report",
-        parents=[common],
+        parents=[common, rules],
         help="report the duplicates known to the catalog",
         description="Report the duplicated directories and files among PATHs (scanned "
         "directories, or directories inside them), or in the whole catalog, as of their scans.",
@@ -240,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     similar_parser = commands.add_parser(
         "similar",
-        parents=[common],
+        parents=[common, rules],
         help="list the pairs of similar directories",
         description="List the pairs of similar directories among PATHs (scanned directories, or "
         "directories inside them), or in the whole catalog, as of their scans, by decreasing "
@@ -278,7 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     diff = commands.add_parser(
         "diff",
-        parents=[common],
+        parents=[common, rules],
         help="list what differs between two directories",
         description="List what differs between the contents of two directories of the "
         "catalog, as of their scans: the entries renamed or moved (the same contents at another "
@@ -293,7 +323,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     where = commands.add_parser(
         "where",
-        parents=[common],
+        parents=[common, rules],
         help="list every copy of files or directories",
         description="List every copy, in the whole catalog, of the contents of each PATH (a "
         "file or a directory in the catalog), as of their scans.",
@@ -318,6 +348,12 @@ def _catalog_path(args: argparse.Namespace, config: Config) -> str:
     return args.catalog or config.catalog or Catalog.default_path()
 
 
+def _rules(args: argparse.Namespace, config: Config) -> Rules:
+    """The rules of the configuration and of the options."""
+    ignore = () if args.no_ignore else config.ignore
+    return Rules((*ignore, *args.ignore), (*config.atomic, *args.atomic))
+
+
 def _write(output: str) -> None:
     sys.stdout.write(output)
     sys.stdout.flush()
@@ -333,6 +369,7 @@ def _scan(args: argparse.Namespace, config: Config) -> int:
             raise _UsageError(f"{path} is not a directory")
     progress = _ProgressLine(sys.stderr)
     cross_mounts = config.cross_mounts if args.cross_mounts is None else args.cross_mounts
+    rules = _rules(args, config)
     with Catalog(_catalog_path(args, config)) as catalog:
         try:
             result = catalog.scan(
@@ -344,6 +381,8 @@ def _scan(args: argparse.Namespace, config: Config) -> int:
                 inventory=config.inventory,
                 policy=ReadPolicy(device_type=args.device_type, readers=args.readers),
                 hooks=Hooks(progress=progress),
+                ignore=rules.ignore,
+                atomic=rules.atomic,
             )
         finally:
             progress.clear()
@@ -351,9 +390,15 @@ def _scan(args: argparse.Namespace, config: Config) -> int:
     return EXIT_PARTIAL if result.partial else EXIT_NOTHING
 
 
-def _report(args: argparse.Namespace, config: Config) -> int:
+def _analyze(args: argparse.Namespace, config: Config, paths: Sequence[str] | None) -> Analysis:
+    """The analysis of ``paths`` (or of the whole catalog) under the rules of the options."""
+    rules = _rules(args, config)
     with Catalog(_catalog_path(args, config), readonly=True) as catalog:
-        analysis = catalog.analyze(args.paths or None)
+        return catalog.analyze(paths, ignore=rules.ignore, atomic=rules.atomic)
+
+
+def _report(args: argparse.Namespace, config: Config) -> int:
+    analysis = _analyze(args, config, args.paths or None)
     min_size = config.min_size if args.min_size is None else args.min_size
     if min_size:
         analysis = analysis.with_min_size(min_size)
@@ -367,8 +412,7 @@ def _report(args: argparse.Namespace, config: Config) -> int:
 
 
 def _similar(args: argparse.Namespace, config: Config) -> int:
-    with Catalog(_catalog_path(args, config), readonly=True) as catalog:
-        analysis = catalog.analyze(args.paths or None)
+    analysis = _analyze(args, config, args.paths or None)
     min_size = config.min_size if args.min_size is None else args.min_size
     analysis = analysis.with_min_size(min_size) if min_size else analysis
     pairs = similar(analysis, min_similarity=args.min_similarity, min_size=min_size)
@@ -387,8 +431,7 @@ def _similar(args: argparse.Namespace, config: Config) -> int:
 
 
 def _diff(args: argparse.Namespace, config: Config) -> int:
-    with Catalog(_catalog_path(args, config), readonly=True) as catalog:
-        analysis = catalog.analyze([args.dir_a, args.dir_b])
+    analysis = _analyze(args, config, [args.dir_a, args.dir_b])
     nodes = []
     for path, root in zip((args.dir_a, args.dir_b), analysis.roots):
         if root.status == "error":
@@ -400,21 +443,22 @@ def _diff(args: argparse.Namespace, config: Config) -> int:
         nodes.append(root.node)
     comparison = compare(analysis, nodes[0], nodes[1])
     if args.json:
-        _write_json(comparison_to_json(comparison))
+        _write_json(comparison_to_json(comparison, rules=analysis.rules))
     else:
-        _write(format_comparison(comparison))
+        _write(format_comparison(comparison, rules=analysis.rules))
     if comparison.partial:
         return EXIT_PARTIAL
     return EXIT_DUPLICATES if comparison.differences else EXIT_NOTHING
 
 
 def _where(args: argparse.Namespace, config: Config) -> int:
+    rules = _rules(args, config)
     with Catalog(_catalog_path(args, config), readonly=True) as catalog:
-        locations = catalog.locate(args.paths)
+        locations = catalog.locate(args.paths, ignore=rules.ignore, atomic=rules.atomic)
     if args.json:
-        _write_json(locations_to_json(locations))
+        _write_json(locations_to_json(locations, rules=rules))
     else:
-        _write(format_locations(locations))
+        _write(format_locations(locations, rules=rules))
     if any(location.found for location in locations):
         return EXIT_DUPLICATES
     if any(

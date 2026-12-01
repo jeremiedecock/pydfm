@@ -560,22 +560,27 @@ def read_contents(  # pylint: disable=too-many-arguments
     hooks: Hooks = NO_HOOKS,
     on_result: OnResult | None = None,
     mounts: list[Mount] | None = None,
+    files: Sequence[int] | None = None,
 ) -> None:
     """Read what the classes of the files of ``tree`` need (sets ``tree.digest`` and
     ``tree.partial``), comparing them with ``externals`` too.
 
     ``mode`` is that of every root, or a mode by root (its entry; ``analysis`` by default).
-    The digests already in ``tree`` are not computed again. ``on_result`` is called after each
-    successful read (:data:`OnResult`). A file that cannot be read gets its status (all its
-    hard links), never fatal; an interruption stops the readers and is raised again.
-    ``mounts`` (by default :func:`~pydfm.scan.read_mounts`) gives the devices.
+    ``files`` are the files to classify (first links, in preorder), by default every one
+    (:func:`~pydfm.scan.files_to_hash`): the others are neither read nor compared (the files
+    that the rules ignore, :func:`pydfm.core.files_to_read`). The digests already in ``tree``
+    are not computed again. ``on_result`` is called after each successful read
+    (:data:`OnResult`). A file that cannot be read gets its status (all its hard links), never
+    fatal; an interruption stops the readers and is raised again. ``mounts`` (by default
+    :func:`~pydfm.scan.read_mounts`) gives the devices.
     """
     if mounts is None:
         mounts = read_mounts()
     reads = _Reads(
         tree, externals, _modes(tree, mode), tree_devices(tree, mounts, policy), hooks, on_result
     )
-    refs = files_to_hash(tree) + [-1 - number for number in range(len(externals))]
+    refs = files_to_hash(tree) if files is None else list(files)
+    refs += [-1 - number for number in range(len(externals))]
     try:
         reads.run(refs)
     finally:
