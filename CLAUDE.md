@@ -47,12 +47,14 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
   read-only analyzer, the catalog and incremental scans, scale and speed (whose measurements on
   the developer's real disks remain to be made), then similarity and containment, and phase
   4b, ignored entries and atomic units, with the cache directories of `CACHEDIR.TAG`; phase
-  5a, the TUI, under way: its browsing layer, step 5a.1, done; next: the Textual application,
-  steps 5a.2 to 5a.6). Published on PyPI as `pydfm`
+  5a, the TUI, under way: its browsing layer (step 5a.1) and the skeleton of the Textual
+  application (step 5a.2: the `tui` command, the load, the overview, the paged lists) done;
+  next: its views, steps 5a.3 to 5a.6). Published on PyPI as `pydfm`
   (only the 3.0 development versions of 2016 so far; release procedure in `docs/developer.rst`),
   source on GitHub
   (`jeremiedecock/pydfm`, branch `master`). MIT license.
-- Pure Python ≥ 3.13, standard library only at runtime.
+- Pure Python ≥ 3.13, standard library only at runtime, but for the TUI (`pydfm tui`), which
+  needs Textual (`python3-textual`, imported by that subcommand only).
 - Target platform: Linux (Debian 13); Windows/macOS are explicitly out of scope and must not
   drive technical choices.
 
@@ -66,20 +68,21 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 | `src/pydfm/devices.py` | The storage of a file system (`device_of()`: hdd, ssd, nvme or unknown, from mountinfo and sysfs), the `PROFILES` (readers, whole-read limit) and `ReadPolicy` (overrides). |
 | `src/pydfm/core.py` | The analysis: `analyze_tree(tree, rules)` returns an `Analysis` (plain data): exact classes, groups at their distinct positions, hard links, empty items, statistics, the containment (`Containment`, and the `Redundant` directories whose contents all, or almost all, exist elsewhere), the entries of every class (`ClassIndex`), the ignored entries as if deleted and the atomic units as single contents (2.3.10); `analyze()` scans and reads in memory first (no catalog); `locate()` lists every copy of one entry (from `ClassIndex`; `state_of()`, `copy_of()`). The objects of an analysis hold the index of their entries in `Analysis.tree` (`entry`, never compared: they compare by paths). |
 | `src/pydfm/browse.py` | The browsing layer of the TUI (phase 5a, no UI import): a `Browser` built once per analysis (prefix sums of the sizes, the group of every class, the members of each section sorted by entry) answers the queries of the views as plain data, paged (`Page`, `PAGE` rows): the figures of any entry (`Item`: size, files, unknown, unique, lost, freed, ignored, dup, copied, group, flags), the children of a directory in each of `ORDERS` (`Listing`, the others totalled in `Total`), the `SECTIONS` of groups filtered by size, names and directory, the members, `group_of()`, the redundant directories, `where()` (copies paged), the issues, `similar()` and `compare()` kept, `differences()`. |
+| `src/pydfm/tui.py` | The TUI (`pydfm tui`, phase 5a, Textual): `TuiApp` loads the analysis and its `Browser` in a thread worker (its own read-only catalog connection; the garbage collector disabled meanwhile, the objects loaded then frozen), behind `LoadingScreen` (phase, work done, a bar, time elapsed; quitting cancels the load through its progress hook), then shows the views (Textual modes; so far `OverviewScreen`: the roots, the head of the report, the findings, the directories holding ignored entries, the issues); `PagedTable`, a `DataTable` holding one page of a query (`Column`s, one flexible for the paths, cropped by their beginning; string cells always escaped by `quote()`, never markup); a notice below 80 × 24; `run()`. |
 | `src/pydfm/compare.py` | `similar()`: the pairs of similar directories (byte-weighted Jaccard of their recursive contents; candidates from an inverted index, then their pairs of ancestors); `compare()`: what differs between two directories (renamed, modified, only in one, unknown). |
 | `src/pydfm/catalog.py` | The catalog (SQLite, schema version 3): `Catalog.scan()` (walk, reuse the valid digests, find the externals, read what the funnel needs with checkpoints but what the rules ignore, store the snapshots with their rules and the directories tagged as caches), `load()`, `analyze()` and `locate()` (load snapshots into a `Tree`, analyze them under the rules; progress phases `load` and `analyze`), `forget()`. |
 | `src/pydfm/volumes.py` | Volume identification: `identify_volume()` (file-system UUID by `FS_IOC_GETFSUUID` or udev, path inside the file system, whether inode numbers are stable). |
 | `src/pydfm/config.py` | The TOML configuration file (`$XDG_CONFIG_HOME/pydfm/config.toml`: `catalog`, `[scan]`, `[report]`, `[rules]`) and `parse_size()`. |
-| `src/pydfm/report.py` | Every report states the rules in effect. `format_text()` (paths escaped by `quote()`) and `to_json()` of an `Analysis`; `format_scan()`; `format_similar()` and `similar_to_json()`; `format_comparison()` and `comparison_to_json()` (diff); `format_locations()` and `locations_to_json()` (where). |
-| `src/pydfm/cli.py` | The `pydfm` command: subcommands `scan`, `report`, `similar`, `diff`, `where`, `forget` (the rules for all but `forget`; argparse, `main(argv) -> int`, console entry point, exit statuses, progress on stderr). `python3 -m pydfm` runs it too (`__main__.py`). |
+| `src/pydfm/report.py` | Every report states the rules in effect. `format_text()` (paths escaped by `quote()`; its head shared with the TUI: `root_notes()`, `summary_lines()`) and `to_json()` of an `Analysis`; `format_scan()`; `format_similar()` and `similar_to_json()`; `format_comparison()` and `comparison_to_json()` (diff); `format_locations()` and `locations_to_json()` (where). |
+| `src/pydfm/cli.py` | The `pydfm` command: subcommands `scan`, `report`, `similar`, `diff`, `where`, `tui` (imports `pydfm.tui`, hence Textual, only when run), `forget` (the rules for all but `forget`; argparse, `main(argv) -> int`, console entry point, exit statuses, progress on stderr). `python3 -m pydfm` runs it too (`__main__.py`). |
 | `src/pydfm/__init__.py` | `__version__`, the single source of the version (read by `pyproject.toml` and `docs/conf.py`). |
 | `benchmarks/calibrate.py` | Measurements to run on the host, on each real disk: cold reads by size class and number of readers, and `pydfm scan` times (to calibrate `PROFILES`). |
 | `tests/` | The test suite (see below); `tests/data/` holds the hand-made trees `test1` … `test6` and the files of the hash tests. |
-| `pyproject.toml` | Packaging (setuptools, `src/` layout, `pydfm` entry point), the `dev` dependency group (the development tools, each `~=` its Debian 13 version) and the configuration of pytest, coverage, black, isort, mypy (strict) and pylint. |
+| `pyproject.toml` | Packaging (setuptools, `src/` layout, `pydfm` entry point), the `dev` dependency group (the development tools and Textual, each `~=` its Debian 13 version) and the configuration of pytest, coverage, black, isort, mypy (strict) and pylint. |
 | `justfile` | Development recipes (`just` lists them). |
 | `debian/` | Debian packaging (dh-python + pybuild-plugin-pyproject, native format `4.0~dev0`); the tests run during the build, scale tests excluded. |
 | `.devcontainer/` | The development container: `debian:trixie`, Debian packages only, plus the reference duplicate finders and benchmark tools. |
-| `.github/workflows/ci.yml` | CI. Job `check`, in `debian:trixie` (and `debian:testing`, non-blocking), Debian packages only: lint, mypy, tests, `.deb` build, the installation with Debian 13 packages and `pip install --dry-run --no-index --group dev` (Debian 13 satisfies every requirement). Job `classic`, on GitHub's Ubuntu runner with python.org's Python 3.13 (and 3.14, non-blocking), everything from PyPI: the user installation, then the editable one with the dev group and `just check`. |
+| `.github/workflows/ci.yml` | CI. Job `check`, in `debian:trixie` (and `debian:testing`, non-blocking), Debian packages only (`python3-textual` included, and `python3-mdit-py-plugins`, which the metadata of Textual requires): lint, mypy, tests, `.deb` build, the installation with Debian 13 packages and `pip install --dry-run --no-index --group dev` (Debian 13 satisfies every requirement). Job `classic`, on GitHub's Ubuntu runner with python.org's Python 3.13 (and 3.14, non-blocking), everything from PyPI: the user installation, then the editable one with the dev group and `just check`. |
 | `docs/` | Sphinx skeleton (introduction from the README, developer notes: contributing, release procedure); not built anywhere yet. |
 | `man/pydfm.1` | The man page, installed by the `.deb` (copied by hand in the installation with Debian 13 packages only, see the README). |
 
@@ -240,15 +243,18 @@ invisible characters, undecodable bytes as `\xNN`). The order is deterministic.
 `pydfm report [--json] [--min-size SIZE] [PATH...]`,
 `pydfm similar [--json] [--min-similarity PERCENT] [--min-size SIZE] [--limit N] [PATH...]`,
 `pydfm diff [--json] DIR_A DIR_B`, `pydfm where [--json] PATH...`,
-`pydfm forget ROOT...`, each with `--catalog PATH` and `--config PATH`, all but `forget` with
+`pydfm tui [--min-size SIZE] [PATH...]`, `pydfm forget ROOT...`, each with `--catalog PATH` and `--config PATH`, all but `forget` with
 the rules `--ignore PATTERN`, `--ignore-cache-tags`, `--no-ignore` (drops those of the
 configuration) and `--atomic PATTERN` (`[rules]` of the configuration). Exit status: 0 complete
 (nothing found), 1 duplicates, similar pairs, differences or copies found, 2 usage or internal
 error (a top-level handler prints the traceback), 3 partial (some issue other than a mount point
 not entered or an excluded entry, e.g. unverified files; for `where`, also never-hashed files of
-the same sizes; for `diff`, contents not known), 130 on Ctrl-C. Live progress on stderr only
-when it is a terminal. Only `scan` and `forget` write, and only to the catalog; `report`,
-`similar`, `diff` and `where` open it with `PRAGMA query_only`.
+the same sizes; for `diff`, contents not known), 130 on Ctrl-C; `tui`: 0 once quit, 2 when
+Textual is missing, standard input or output is not a terminal, the catalog cannot be opened
+(checked before the screen is taken over), or after an error (its message printed once the
+terminal is restored). Live progress on stderr only when it is a terminal. Only `scan` and
+`forget` write, and only to the catalog; `report`, `similar`, `diff`, `where` and `tui` open it
+with `PRAGMA query_only`.
 
 ## Running and Testing
 
@@ -282,6 +288,7 @@ when it is a terminal. Only `scan` and `forget` write, and only to the catalog; 
 | `test_golden.py`, `golden/` | Golden text reports of `tests/data/test1` … `test6` (paths relative to `tests/data`). |
 | `test_scale.py` | Synthetic scale tests under time limits (marker `scale`); `test_analysis_at_scale`, `test_rules_at_scale` (the cost of the rules, on a tree holding caches and repositories) and `test_browser_at_scale` (the browsing layer: `Browser()` and the time of each query) take `PYDFM_SCALE_FILES` files (10⁵ by default; 10⁷: about 90 s and 5 GiB each). |
 | `test_browse.py` | The browsing layer: the figures and flags of hand-made trees (copies, hard links inside and outside a directory, symbolic links, empty items, entries not known, previews, ignored entries and units, roots not mounted), the pages of children in every order and window, the paths; properties against the oracle (figures, sums, pages, sections and their filters, redundant directories, `where` equal to `locate`, `group_of`) on any trees with hard links and on previews under rules; the progress hooks of every phase, and their cancellation. |
+| `test_tui.py` | The TUI (skipped without Textual), headless through `App.run_test()` at 80 × 24 and 120 × 40, assertions on the data of the widgets: the command (help, Textual missing, no terminal, no catalog, its options and the configuration reaching the analysis, the errors of the load), the load (its progress, quitting with `q`, Ctrl-C and Ctrl-Q during it and after it within a second, the objects frozen), the overview against the library (`to_json()`, `summary_lines()`, the issues paged), names shown literally and escaped, `PagedTable` (page boundaries, an empty list, paths cropped by their beginning), the keys panel, the notice below 80 × 24. |
 | `test_rules.py` | Ignored entries and atomic units (PLAN.md 2.3.10): the two motivating cases (generated files, clones of one repository), the rules, the names matched together as one by one, the scans not reading the ignored files, analyses with other rules than their scans, the cache directories (`CACHEDIR.TAG`). |
 | `test_compare.py` | Similar directories (threshold, exclusions, climbing, pairs shown once) and the differences between two directories (each kind of change), with their reports. |
 | `test_contents.py` | The funnel (`small_blocks` fixture: heads and tails of 4 bytes), the modes, the externals, unplugged volumes, the migration of version 1, reader processes (`processes` fixture), devices on a fake sysfs. |

@@ -21,7 +21,9 @@ __all__ = [
     "format_text",
     "locations_to_json",
     "quote",
+    "root_notes",
     "similar_to_json",
+    "summary_lines",
     "to_json",
 ]
 
@@ -178,30 +180,42 @@ def _time(ns: int) -> str:
 _MODE_NOTES = {"preview": "preview: contents not read", "inventory": "inventory"}
 
 
+_NOT_SCANNED_BY_ITSELF = ("same-directory", "inside", "error")
+
+
+def root_notes(root: Root, rules: Rules | None = None) -> list[str]:
+    """What the reports say of ``root`` after its path: why it was not scanned by itself (its
+    status), or its scan times, its mode, whether it is mounted at its path now and the rules
+    of its scans when they are not ``rules`` (paths escaped by :func:`quote`)."""
+    if root.status == "same-directory":
+        return [f"the same directory as {quote(root.other or '')}, scanned once"]
+    if root.status == "inside":
+        return [f"inside {quote(root.other or '')}, scanned once"]
+    if root.status == "error":
+        return ["not scanned (see the errors)"]
+    notes = []
+    if root.scanned_ns is not None:
+        notes.append(f"scanned {_time(root.scanned_ns)}")
+    if root.updated_ns is not None:
+        notes.append(f"partly rescanned {_time(root.updated_ns)}")
+    if root.mode in _MODE_NOTES:
+        notes.append(_MODE_NOTES[root.mode])
+    if root.mounted is False:
+        notes.append(_NOT_MOUNTED)
+    if rules is not None and root.rules is not None and not root.rules.equivalent(rules):
+        notes.append(_scan_rules(root.rules, rules))
+    return notes
+
+
 def _root_lines(roots: Sequence[Root], rules: Rules | None = None) -> list[str]:
     """The roots, with the rules of their scans when they are not ``rules``."""
     lines = ["Roots:"]
     for root in roots:
         line = f"  {quote(root.real_path)}"
-        notes = []
-        if root.status == "same-directory":
-            line += f": the same directory as {quote(root.other or '')}, scanned once"
-        elif root.status == "inside":
-            line += f": inside {quote(root.other or '')}, scanned once"
-        elif root.status == "error":
-            line += ": not scanned (see the errors)"
-        else:
-            if root.scanned_ns is not None:
-                notes.append(f"scanned {_time(root.scanned_ns)}")
-            if root.updated_ns is not None:
-                notes.append(f"partly rescanned {_time(root.updated_ns)}")
-            if root.mode in _MODE_NOTES:
-                notes.append(_MODE_NOTES[root.mode])
-            if root.mounted is False:
-                notes.append(_NOT_MOUNTED)
-            if rules is not None and root.rules is not None and not root.rules.equivalent(rules):
-                notes.append(_scan_rules(root.rules, rules))
-        if notes:
+        notes = root_notes(root, rules)
+        if root.status in _NOT_SCANNED_BY_ITSELF:
+            line += f": {notes[0]}"
+        elif notes:
             line += f" ({', '.join(notes)})"
         lines.append(line)
     return lines
@@ -223,14 +237,16 @@ def _hash_title(hash_name: str) -> str:
     return hash_name.upper().replace("SHA", "SHA-")
 
 
-def _roots_lines(analysis: Analysis) -> list[str]:
-    lines = _root_lines(analysis.roots, analysis.rules)
+def summary_lines(analysis: Analysis) -> list[str]:
+    """The head of the text report after its roots: the entries scanned, the files read and
+    hashed or not, the rules in effect, the duplicates only inside atomic units, and the
+    minimum size of the groups shown."""
     stats = analysis.stats
-    lines.append(
+    lines = [
         _scanned_line(
             stats.directories, stats.files, stats.bytes, stats.symlinks, stats.special_files
         )
-    )
+    ]
     read = f"{_count(stats.read_files, 'file')} ({format_size(stats.read_bytes)})"
     lines.append(f"Read and hashed with {_hash_title(analysis.hash_name)}: {read}.")
     if stats.unique_files:
@@ -250,7 +266,7 @@ def _roots_lines(analysis: Analysis) -> list[str]:
 
 def format_text(analysis: Analysis) -> str:
     """Return the text report of ``analysis``."""
-    lines = _roots_lines(analysis)
+    lines = [*_root_lines(analysis.roots, analysis.rules), *summary_lines(analysis)]
     for position, (empty_title, title, selected) in enumerate(_SECTIONS):
         if position == 1:  # After the duplicated directories.
             lines += _redundant_lines(analysis.redundant)

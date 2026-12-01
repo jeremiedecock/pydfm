@@ -40,10 +40,13 @@ jobs:
         set -euxo pipefail
         export DEBIAN_FRONTEND=noninteractive
         apt-get update
+        # python3-textual: the TUI (its lint, type checks and tests); python3-mdit-py-plugins:
+        # required by the metadata of Textual (markdown-it-py[plugins]) but not by the Debian
+        # package, for the check of the dev group below.
         apt-get install -y --no-install-recommends \
           black debhelper dh-python dpkg-dev git isort just mount mypy pybuild-plugin-pyproject \
-          pylint python3 python3-all python3-hypothesis python3-pytest python3-pytest-cov \
-          python3-setuptools python3-venv util-linux
+          pylint python3 python3-all python3-hypothesis python3-mdit-py-plugins python3-pytest \
+          python3-pytest-cov python3-setuptools python3-textual python3-venv util-linux
         useradd --create-home ci
         cp -a /src /home/ci/pydfm
         chown -R ci:ci /home/ci/pydfm

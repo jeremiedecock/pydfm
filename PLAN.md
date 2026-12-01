@@ -1873,7 +1873,7 @@ priorities (integrity, then scale, then comfort).
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
 | **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; done on 2026-12-01, its optional step 4b.4 included) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; the cache directories of `CACHEDIR.TAG` (`ignore_cache_tags`) as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
-| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; step 5a.1 (the browsing layer) done on 2026-12-01. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
+| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; steps 5a.1 (the browsing layer) and 5a.2 (the skeleton of the application: the command, the load, the overview, the paged lists) done on 2026-12-01. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
 | **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
@@ -2251,8 +2251,8 @@ the containment property of the oracle holds (no `xfail` left).
   - The containment, the class index and the measures are Python loops (about 0.5 µs per
     entry); `where` does not report the contents of a directory found nowhere else yet.
 
-**Phase 5a: the TUI (specified on 2026-11-29, step 5a.0; step 5a.1 done on 2026-12-01, its
-status after the steps; steps 5a.2 to 5a.6 to do).** What it
+**Phase 5a: the TUI (specified on 2026-11-29, step 5a.0; steps 5a.1 and 5a.2 done on
+2026-12-01, their statuses after the steps; steps 5a.3 to 5a.6 to do).** What it
 shows is in 2.7; how it is built is specified below, in steps that each fit one session and end
 with all checks passing (`just lint`, `just mypy`, `just test`, `just deb`), this plan updated.
 
@@ -2703,6 +2703,98 @@ specified above, with what phase 4b adds; no Textual import. 337 tests (23 new),
   files never hashed costs the subtree of the entry (the TUI runs it in a worker beyond 10⁵
   entries, as planned).
 
+**Status of step 5a.2 (done, 2026-12-01).** The skeleton of the application, as specified
+above: the `tui` subcommand, the application, its loading screen, the overview, quitting, the
+`PagedTable`; `python3-textual` in the CI. 365 tests (28 new), about 100 s.
+- *Code:*
+  - `tui.py` (new). `TuiApp`: the Textual modes `loading` (the default one, removed once
+    loaded) and `overview`; the keys `q`, Ctrl-C and Ctrl-Q (priority bindings), `?` and F1
+    (the help panel), Escape (closes it, or a screen pushed on a view), `1` (disabled during
+    the load); no command palette. Its thread worker opens the catalog read-only in its own
+    thread, analyzes the selection under the rules, applies the minimum size and builds the
+    `Browser`, the garbage collector disabled meanwhile (the residual limit of 5a.1), then
+    freezes the objects loaded (`gc.freeze()`): no later collection walks through them while
+    browsing (a full collection takes about 1 s at 10⁷ entries; a load leaves no garbage
+    cycle: none found by `gc.collect()` right after one). Its progress hook keeps the last
+    report, and raises once quitting: the worker ends at its next report (Textual waits for
+    its thread workers when exiting). `LoadingScreen`: the catalog, the selection, the phase
+    in words ("Loading the snapshots of the catalog: N entries", "Analyzing, pass P: N of T",
+    "Preparing the views, pass P: ..."), a bar when the total is known, the time elapsed,
+    refreshed ten times a second from the last report. `OverviewScreen`, on a base of the
+    views (a title line, a scrollable body, the line describing the highlighted row of the
+    list focused, the keys; the body and that line replaced by a notice below 80 × 24, by a
+    class of the application and CSS): the roots (path, the notes of the report), the head of
+    the report (its rules in effect included), the findings (the five sections with their
+    counts and bytes, the redundant directories with the bytes freed "each alone", the empty
+    items, the entries ignored by each rule), the directories holding the most ignored
+    entries (when any), the issues by kind (and whether the analysis is partial), then the
+    issues (kind, path, detail); each list a `PagedTable`. `PagedTable`: a `DataTable` of one
+    page of a query (`fetch(offset, limit)`), its rows built by `cells()` (a string always
+    through `quote()` into a `Text`, a `Text` as it is), one flexible column (the paths),
+    cropped by its beginning to the width left (`…/end/of/it`, wide characters counted;
+    again on a resize, without querying again), the rows shown on its bottom border ("rows
+    201–400 of 804,798"), Up, Down, Page Up and Page Down across the pages, Ctrl-Home and
+    Ctrl-End to the first and the last page. `run()` runs the application, prints the message
+    of an error that ended it once the terminal is restored, and returns its return code.
+  - `cli.py`: the `tui` subcommand (`--min-size`, the paths, the rules), its checks before the
+    screen is taken over (Textual importable: a failing import of `textual` or `rich` says
+    "the TUI needs Textual (apt install python3-textual)", any other one stays an internal
+    error; standard input and output terminals; the catalog opened read-only, then closed),
+    and every nonzero return code of the application mapped to 2.
+  - `report.py`: `root_notes()` and `summary_lines()`, extracted from the head of the text
+    report (unchanged: golden reports) for the overview.
+  - `pyproject.toml`: `textual~=2.1.2` in the `dev` group; `ci.yml`: `python3-textual` and
+    `python3-mdit-py-plugins` in the job `check` (the metadata of Textual requires
+    `markdown-it-py[plugins]`, hence `mdit-py-plugins`, which Debian's `python3-textual` does not
+    depend on: the dry run of the dev group needs it).
+- *Tests:* `test_tui.py` (28 tests, about 15 s, skipped without Textual): the command (`--help`,
+  Textual missing, another failing import, no terminal on either stream, no catalog or not a
+  catalog, its options and the `min_size` and rules of the configuration reaching the
+  analysis, the catalog left byte for byte, an internal error and a catalog error during the
+  load: status 2 and their messages), the load (the loading screen phase by phase; quitting
+  with `q`, Ctrl-C and Ctrl-Q during the load and after it: the application ends within a
+  second, its worker cancelled; the objects frozen once loaded), the overview at 80 × 24 and
+  120 × 40 against the library (`to_json()`, `summary_lines()`, the issues in the order of
+  `issues()`, the lines describing the rows), 250 issues paged, names (markup, a newline, an
+  undecodable byte, wide characters) shown literally and escaped, `PagedTable` (the page
+  boundaries of 450 rows at both sizes, each page fetched once and at most a page held; an
+  empty list; paths cropped by their beginning, again after a resize), the keys panel, the
+  notice below 80 × 24.
+- *Checked:* `just lint`, `just mypy`, `just test`; `just deb -d` (`dpkg-checkbuilddeps` misses
+  `build-essential` and `python3-all` in the meta repository's devcontainer, not needed by this
+  `Architecture: all` package; the tests of the build pass, those of the TUI included where
+  `python3-textual` is installed); the dev group against Debian's Python (`pip install --dry-run
+  --no-index --group dev`, pip 26.3 with `--python`, the metadata of `python3-mdit-py-plugins`
+  0.4.2 stood in): satisfied. A change of page of a `PagedTable` of six columns (its query and
+  200 rows filled) takes 9 ms, a move within the page 0.04 ms (before rendering).
+- *Choices made within the plan (to confirm):*
+  - Textual in the `dev` dependency group, so that the job `classic` lints, type-checks and
+    tests the TUI; no `tui` extra for the classic user installations yet (with the README,
+    5a.6);
+  - the rules options on `pydfm tui` too, as on every command but `forget` (the
+    specification names `--catalog`, `--config` and `--min-size`);
+  - after an error, the application exits with return code 1 (Textual's convention, also for
+    its own crashes) and the command maps any nonzero code to 2; a `CatalogError` of the load
+    prints "pydfm: error: ...", any other error "pydfm: internal error" and its traceback,
+    printed by `run()` as it is once the terminal is restored, rather than through
+    `App.exit(message=...)` (Rich wraps such a message to the width of its console: 80 columns
+    when the standard error is not a terminal);
+  - the objects loaded stay frozen until the end (the final collection at exit skips them
+    too); the tests unfreeze them after each test;
+  - the rows shown on the bottom border of each list rather than on a line of their own; the
+    findings are a `PagedTable` too; Home and End keep the bindings of `DataTable`
+    (horizontal: nothing to scroll here);
+  - Enter does nothing yet in the overview: the views it opens come with steps 5a.3 and 5a.4.
+- *Found (not fixed: outside the step):* the text reports print the details of the issues
+  unescaped (`report._issues_lines()`: `{kind}: {quote(path)}: {detail}`), and some details hold
+  paths (an alias: "same directory as PATH"; a possible alias: mount points and their sources):
+  a name holding a newline or a control character reaches the terminal as it is. The TUI
+  escapes them; to escape with `quote()` in the reports too.
+- *Residual limits:* each list is filled twice when its view opens (at its mount with the
+  narrowest flexible column, then at its first resize, without querying again); the mouse
+  wheel scrolls within the page shown (the keys cross the pages); a failing import of `rich`
+  alone is reported as Textual missing (`python3-textual` depends on it).
+
 ## 3. Prospective: Changes of Technical Stack
 
 Reference point: the *corrected* Python version of section 2 (I/O funnel, device-aware
@@ -2892,9 +2984,10 @@ status of phase 4), to be confirmed by the developer.
    status of phase 4). Phase 4b (ignored entries and atomic units, 2.3.10) specified and
    decided on 2026-11-30, before phase 5a (decision 14); its step 4b.1 (the tests) done the
    same day, its steps 4b.2 (the analysis), 4b.3 (the interfaces) and 4b.4 (`CACHEDIR.TAG`) on
-   2026-12-01 (statuses at the end of 2.3.10). Step 5a.1 (the browsing layer, without Textual)
-   done on 2026-12-01 (status in 2.10, after the steps of phase 5a). Next: step 5a.2, one
-   session per step, once both devcontainer images are rebuilt with `python3-textual`.
+   2026-12-01 (statuses at the end of 2.3.10). Steps 5a.1 (the browsing layer, without Textual)
+   and 5a.2 (the skeleton of the Textual application) done on 2026-12-01 (statuses in 2.10,
+   after the steps of phase 5a). Next: step 5a.3 (the tree browser and "where else is this?"),
+   one session per step.
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 

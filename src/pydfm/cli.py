@@ -7,9 +7,10 @@ Subcommands: ``scan`` (walk trees into the catalog, reading only the new and cha
 that may have a copy),
 ``report`` (the duplicates among what the catalog knows), ``similar`` (the pairs of similar
 directories), ``diff`` (what differs between two directories), ``where`` (every copy of some
-files or directories) and ``forget`` (remove roots from the catalog). The rules of PLAN.md
-2.3.10 (the ``[rules]`` of the configuration, ``--ignore``, ``--ignore-cache-tags``,
-``--no-ignore`` and ``--atomic``) apply to all of them but ``forget``.
+files or directories), ``tui`` (browse them in the terminal: :mod:`pydfm.tui`, which needs
+Textual) and ``forget`` (remove roots from the catalog). The rules of PLAN.md 2.3.10 (the
+``[rules]`` of the configuration, ``--ignore``, ``--ignore-cache-tags``, ``--no-ignore`` and
+``--atomic``) apply to all of them but ``forget``.
 """
 
 __all__ = [
@@ -72,6 +73,10 @@ found), {EXIT_DUPLICATES} duplicates, similar directories, differences or copies
 {EXIT_INTERRUPTED} interrupted. Files: the catalog in $XDG_DATA_HOME/pydfm/catalog.sqlite \
 (~/.local/share/pydfm/), the configuration in $XDG_CONFIG_HOME/pydfm/config.toml \
 (~/.config/pydfm/)."""
+
+TUI_EPILOG = f"""\
+exit status: {EXIT_NOTHING} once quit, {EXIT_ERROR} usage or internal error (Textual missing, no \
+terminal, no catalog). Files: as for the other commands (see pydfm --help)."""
 
 
 class _ProgressLine:
@@ -342,6 +347,25 @@ def build_parser() -> argparse.ArgumentParser:
     where.add_argument("paths", nargs="+", metavar="PATH", help="a file or directory")
     where.set_defaults(run=_where)
 
+    tui = commands.add_parser(
+        "tui",
+        parents=[common, rules],
+        help="browse the duplicates known to the catalog in the terminal",
+        description="Browse in the terminal what report, similar, diff and where tell of PATHs "
+        "(scanned directories, or directories inside them), or of the whole catalog, as of "
+        "their scans: an interactive and read-only front-end, which needs Textual (apt install "
+        "python3-textual). Keys: q, Ctrl-C or Ctrl-Q quit, ? or F1 shows the keys of the view.",
+        epilog=TUI_EPILOG,
+    )
+    tui.add_argument(
+        "--min-size",
+        type=_size,
+        metavar="SIZE",
+        help="leave out the groups of less than SIZE per copy (e.g. 1MiB)",
+    )
+    tui.add_argument("paths", nargs="*", metavar="PATH", help="a directory in the catalog")
+    tui.set_defaults(run=_tui)
+
     forget = commands.add_parser(
         "forget",
         parents=[common],
@@ -488,6 +512,25 @@ def _where(args: argparse.Namespace, config: Config) -> int:
     ):
         return EXIT_PARTIAL
     return EXIT_NOTHING
+
+
+def _tui(args: argparse.Namespace, config: Config) -> int:
+    try:
+        from pydfm import tui  # pylint: disable=import-outside-toplevel
+    except ModuleNotFoundError as error:
+        if str(error.name).partition(".")[0] not in ("textual", "rich"):
+            raise
+        raise _UsageError("the TUI needs Textual (apt install python3-textual)") from error
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise _UsageError("the TUI needs a terminal (its standard input and output)")
+    path = _catalog_path(args, config)
+    # Checked before the screen is taken over (the worker loading the analysis opens it again,
+    # in its own thread).
+    Catalog(path, readonly=True).close()
+    min_size = config.min_size if args.min_size is None else args.min_size
+    status = tui.run(path, args.paths or None, rules=_rules(args, config), min_size=min_size)
+    # Never 1 (found) after an error.
+    return EXIT_NOTHING if status == 0 else EXIT_ERROR
 
 
 def _forget(args: argparse.Namespace, config: Config) -> int:
