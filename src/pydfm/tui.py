@@ -8,9 +8,11 @@
 The application loads one analysis from the catalog (:meth:`~pydfm.catalog.Catalog.analyze`,
 then a :class:`~pydfm.browse.Browser` over it) in a thread worker, behind a screen showing its
 progress, then shows its views (the overview, the tree, the duplicate groups, the redundant
-directories), and the screens pushed on them ("where else is this?", a group, a redundant
-directory), whose data all come from the browser. Every list is a :class:`PagedTable`, which
-holds one page of a query at a time: no widget holds a whole list.
+directories, the similar directories), and the screens pushed on them ("where else is this?",
+a group, a redundant directory, the differences between two directories), whose data all come
+from the browser; the computations whose cost grows with what they compare (the similar
+directories, the differences) run in thread workers, cancellable. Every list is a
+:class:`PagedTable`, which holds one page of a query at a time: no widget holds a whole list.
 
 Nothing is written: the catalog is opened read-only (``PRAGMA query_only``) and closed once the
 analysis is loaded. Every path is shown escaped by :func:`~pydfm.report.quote`, in a
@@ -25,7 +27,9 @@ need Textual.
 __all__ = [
     "MIN_HEIGHT",
     "MIN_WIDTH",
+    "SIMILAR_LIMIT",
     "Column",
+    "DifferencesScreen",
     "GroupScreen",
     "GroupsScreen",
     "LoadingScreen",
@@ -34,6 +38,7 @@ __all__ = [
     "PathLine",
     "RedundantDirectoryScreen",
     "RedundantScreen",
+    "SimilarScreen",
     "TreeScreen",
     "TuiApp",
     "WhereScreen",
@@ -42,6 +47,7 @@ __all__ = [
 
 import bisect
 import dataclasses
+import functools
 import gc
 import itertools
 import os
@@ -52,6 +58,7 @@ import threading
 import time
 import traceback
 from array import array
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -79,8 +86,9 @@ from textual.widgets import (
 from textual.worker import Worker, WorkerState
 
 from pydfm import __version__
-from pydfm.browse import NAMES, ORDERS, PAGE, SECTIONS, Browser, Item, Page, Where
+from pydfm.browse import CHANGES, NAMES, ORDERS, PAGE, SECTIONS, Browser, Item, Page, Where
 from pydfm.catalog import Catalog, CatalogError
+from pydfm.compare import MIN_SIMILARITY, Comparison, DiffEntry, Difference, Side, Similar
 from pydfm.config import parse_size
 from pydfm.core import (
     ALMOST_REDUNDANT,
@@ -110,10 +118,17 @@ _PHASES = {
     "browse": "Preparing the views",
 }
 
+SIMILAR_LIMIT = 50
+"""The pairs of similar directories shown at most, by default (as ``pydfm similar``)."""
+
 _LOAD = "load"
 """The name of the worker loading the analysis."""
 _WHERE = "where"
 """The name of the worker counting the files never hashed of "where else is this?"."""
+_SIMILAR = "similar"
+"""The name of the worker searching the similar directories."""
+_DIFF = "diff"
+"""The name of the worker comparing two directories."""
 
 _NO_ENTRY = "This row names no entry of the analysis."
 
@@ -140,6 +155,12 @@ def _duration(seconds: float) -> str:
     return f"{whole // 3600}:{whole // 60 % 60:02}:{whole % 60:02}"
 
 
+def _passes(progress: Progress) -> str:
+    """The pass of a computation reported by ``progress`` and the work done in it."""
+    text = f"pass {progress.step}: {progress.entries:,}"
+    return text + f" of {progress.total:,}" if progress.total else text
+
+
 def _crop_start(text: Text, width: int) -> Text:
     """``text`` cropped to ``width`` cells by its beginning, ``…`` in its place (a path keeps
     its end: ``…/end/of/it``)."""
@@ -150,6 +171,15 @@ def _crop_start(text: Text, width: int) -> Text:
         start -= 1
         used += get_character_cell_size(plain[start])
     return Text.assemble("…", text[start:])
+
+
+def _crop_lines(text: Text, width: int) -> Text:
+    """Each line of ``text`` cropped to ``width`` cells by its beginning (see
+    :func:`_crop_start`)."""
+    if "\n" not in text.plain:
+        return _crop_start(text, width)
+    lines = text.split("\n", allow_blank=True)
+    return Text("\n").join(_crop_start(line, width) for line in lines)
 
 
 def _slices[T](items: Sequence[T]) -> Callable[[int, int], Page[T]]:
@@ -170,15 +200,17 @@ class Column:
 
     label: str
     width: int | None = None
-    """Its width (cells); ``None``: the width that the other columns leave (one such column at
-    most), its texts cropped by their beginning when too long (the paths)."""
+    """Its width (cells); ``None``: the width that the other columns leave (shared equally by
+    such columns), its texts cropped by their beginning when too long (the paths), line by
+    line."""
     right: bool = False
     """Whether its texts are aligned on the right (the figures)."""
 
 
 type Cell = str | Text
 """A cell of a :class:`PagedTable`: a string, shown escaped by :func:`~pydfm.report.quote` (a
-path), or a :class:`~rich.text.Text` shown as it is (already escaped where needed)."""
+path), or a :class:`~rich.text.Text` shown as it is (already escaped where needed; its lines
+are the lines of the row, when its rows have several)."""
 
 _SCROLLBAR = 2
 """The cells of a vertical scrollbar, always left to it by the flexible column."""
@@ -188,10 +220,10 @@ _MIN_FLEXIBLE = 12
 
 class PagedTable[T](DataTable[Text]):  # pylint: disable=too-many-instance-attributes
     """A list shown one page at a time (:data:`~pydfm.browse.PAGE` rows): the rows of a query
-    ``fetch(offset, limit)``, each shown as the ``cells`` of the ``columns``, ``describe``
-    giving the line under the list (the whole path of the row, its kind, its state), ``entry``
-    the entry of the analysis that a row names, if the rows name entries (the keys of an entry
-    then apply to them), the row ``position`` highlighted first.
+    ``fetch(offset, limit)``, each shown as the ``cells`` of the ``columns`` (on ``row_height``
+    lines), ``describe`` giving the line under the list (the whole path of the row, its kind,
+    its state), ``entry`` the entry of the analysis that a row names, if the rows name entries
+    (the keys of an entry then apply to them), the row ``position`` highlighted first.
 
     Moving past the end or the beginning of the page loads the next or the previous one;
     Ctrl-Home and Ctrl-End load the first and the last page. The bottom border says which rows
@@ -223,6 +255,7 @@ class PagedTable[T](DataTable[Text]):  # pylint: disable=too-many-instance-attri
         entry: Callable[[T], int | None] | None = None,
         position: int = 0,
         page_size: int = PAGE,
+        row_height: int = 1,
         id: str | None = None,  # pylint: disable=redefined-builtin
     ) -> None:
         super().__init__(cursor_type="row", id=id)
@@ -233,10 +266,12 @@ class PagedTable[T](DataTable[Text]):  # pylint: disable=too-many-instance-attri
         self._entry = entry
         self._start = position
         self.page_size = page_size
+        self.row_height = row_height
+        """The lines of each row."""
         self.page: Page[T] = Page((), 0, 0)
         """The page shown."""
         self._flexible = 0
-        """The width of the flexible column of the rows shown."""
+        """The width of each flexible column of the rows shown."""
 
     def on_mount(self) -> None:
         """Show the page of the row highlighted first."""
@@ -304,7 +339,8 @@ class PagedTable[T](DataTable[Text]):  # pylint: disable=too-many-instance-attri
         for column in self._columns:
             label = Text(column.label, justify="right" if column.right else "left")
             self.add_column(label, width=self._flexible if column.width is None else column.width)
-        self.add_rows(self._row(row) for row in page.rows)
+        for row in page.rows:
+            self.add_row(*self._row(row), height=self.row_height)
         if page.total:
             last = page.offset + len(page.rows)
             self.border_subtitle = Text(f"rows {page.offset + 1:,}–{last:,} of {page.total:,}")
@@ -316,19 +352,21 @@ class PagedTable[T](DataTable[Text]):  # pylint: disable=too-many-instance-attri
         for column, cell in zip(self._columns, self._cells(row), strict=True):
             text = cell.copy() if isinstance(cell, Text) else Text(quote(cell))
             if column.width is None:
-                text = _crop_start(text, self._flexible)
+                text = _crop_lines(text, self._flexible)
             text.no_wrap, text.overflow = True, "ellipsis"
             text.justify = "right" if column.right else "left"
             texts.append(text)
         return texts
 
     def _flexible_width(self) -> int:
-        """The width that the fixed columns leave to the flexible one (cells, padding of every
+        """The width that the fixed columns leave to each flexible one (cells, padding of every
         column and a scrollbar aside)."""
         padding = 2 * self.cell_padding
         widths = [column.width for column in self._columns]
-        taken = sum(width + padding for width in widths if width is not None) + padding
-        return max(self.size.width - _SCROLLBAR - taken, _MIN_FLEXIBLE)
+        flexible = widths.count(None)
+        taken = sum(width + padding for width in widths if width is not None)
+        left = self.size.width - _SCROLLBAR - taken - padding * flexible
+        return max(left // max(flexible, 1), _MIN_FLEXIBLE)
 
     def on_resize(self, _: events.Resize) -> None:
         """Crop the flexible column again to its new width."""
@@ -347,7 +385,7 @@ class PagedTable[T](DataTable[Text]):  # pylint: disable=too-many-instance-attri
 
     def _rows_shown(self) -> int:
         header = self.header_height if self.show_header else 0
-        return max(self.scrollable_content_region.height - header, 1)
+        return max((self.scrollable_content_region.height - header) // self.row_height, 1)
 
     def action_cursor_down(self) -> None:
         self.go(self.position + 1)
@@ -565,10 +603,28 @@ def _copy_detail(copy: Copy, kind: str) -> Text:
 # THE APPLICATION ##############################################################
 
 
-def _app(node: Screen[Any]) -> "TuiApp":
+def _app(node: Widget) -> "TuiApp":
     app = node.app
     assert isinstance(app, TuiApp)
     return app
+
+
+class _TitleLine(Widget):
+    """The title of a view: pydfm, its version and the name of the view ``name``, then the
+    directory marked for a diff, if any (cropped by its beginning)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(id="title")
+        self.view_name = name
+
+    def render(self) -> Text:
+        app = _app(self)
+        text = Text(f"pydfm {__version__} · {self.view_name}")
+        if app.mark is not None and app.browser is not None:
+            text.append(" · marked: ")
+            path = Text(_path(app.browser, app.mark, "directory"))
+            text.append_text(_crop_start(path, max(self.content_size.width - text.cell_len, 1)))
+        return text
 
 
 class LoadingScreen(Screen[None]):
@@ -606,8 +662,7 @@ class LoadingScreen(Screen[None]):
             if progress.phase == "load":
                 phase += f": {_count(progress.entries, 'entry', 'entries')}"
             else:
-                phase += f", pass {progress.step}: {progress.entries:,}"
-                phase += f" of {progress.total:,}" if progress.total else ""
+                phase += f", {_passes(progress)}"
         progress_bar.display = progress is not None and progress.total > 0
         if progress is not None and progress.total:
             progress_bar.update(total=progress.total, progress=progress.entries)
@@ -616,26 +671,37 @@ class LoadingScreen(Screen[None]):
         self.query_one("#elapsed", Static).update(Text(f"Elapsed: {elapsed}"))
 
 
-_ENTRY_ACTIONS = frozenset({"show_in_tree", "where", "group", "copy_path", "open_directory"})
+_ENTRY_ACTIONS = frozenset(
+    {"show_in_tree", "where", "group", "copy_path", "open_directory", "mark", "diff"}
+)
 """The actions of the keys of an entry (on a row naming one)."""
+
+_DIFF_KEYS = (
+    "m marks this directory for a diff, d shows what differs between the marked directory and "
+    "this one, M clears the mark"
+)
 
 
 class _View(Screen[None]):
-    """A view, or a screen pushed on one: its title, its body (replaced by a notice while the
-    terminal is too small), the line describing the highlighted row of the list focused (or
-    the field focused), and the keys; on a row naming an entry, Enter opens it (a directory in
-    the tree, anything else in "where else is this?"), and the keys of an entry apply to it."""
+    """A view, or a screen pushed on one: its title (with the directory marked for a diff),
+    its body (replaced by a notice while the terminal is too small), the line describing the
+    highlighted row of the list focused (or the field focused), and the keys; on a row naming
+    an entry, Enter opens it (a directory in the tree, anything else in "where else is
+    this?"), and the keys of an entry apply to it."""
 
     NAME: ClassVar[str] = ""
     SCROLLS: ClassVar[bool] = True
     """Whether its body scrolls (several lists), or its lists fill it (one list, of ``height:
     1fr``)."""
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("t", "show_in_tree", "In tree"),
+        Binding("t", "show_in_tree", "Tree"),
         Binding("w", "where", "Where"),
         Binding("g", "group", "Group"),
         Binding("c", "copy_path", "Copy"),
-        Binding("o", "open_directory", "Open"),
+        Binding("o", "open_directory", "Open", show=False),
+        Binding("m", "mark", "Diff", key_display="m d", tooltip=_DIFF_KEYS),
+        Binding("d", "diff", "Diff with the mark", show=False, system=True),
+        Binding("M", "clear_mark", "Clear the mark", show=False, system=True),
     ]
 
     @property
@@ -646,7 +712,7 @@ class _View(Screen[None]):
         return browser
 
     def compose(self) -> ComposeResult:
-        yield Static(Text(f"pydfm {__version__} · {self.NAME}"), id="title")
+        yield _TitleLine(self.NAME)
         view = VerticalScroll(id="view", can_focus=False) if self.SCROLLS else Vertical(id="view")
         with view:
             yield from self.compose_view()
@@ -659,6 +725,10 @@ class _View(Screen[None]):
     def compose_view(self) -> ComposeResult:
         """The widgets of the view."""
         raise NotImplementedError
+
+    def on_screen_resume(self, _: events.ScreenResume) -> None:
+        """Show the directory marked for a diff (it may have changed meanwhile)."""
+        self.query_one("#title", _TitleLine).refresh()
 
     @on(PagedTable.Moved)
     def _moved(self, event: PagedTable.Moved) -> None:
@@ -721,6 +791,20 @@ class _View(Screen[None]):
         """``o``: open the directory of the entry of the row in the file manager."""
         if (entry := self._named()) is not None:
             _app(self).open_directory(entry)
+
+    def action_mark(self) -> None:
+        """``m``: mark the directory of the row for a diff."""
+        if (entry := self._named()) is not None:
+            _app(self).mark_directory(entry)
+
+    def action_diff(self) -> None:
+        """``d``: what differs between the marked directory and the directory of the row."""
+        if (entry := self._named()) is not None:
+            _app(self).diff_with_mark(entry)
+
+    def action_clear_mark(self) -> None:
+        """``M``: clear the mark."""
+        _app(self).clear_mark()
 
     @on(DataTable.RowSelected)
     async def _selected(self, event: DataTable.RowSelected) -> None:
@@ -1183,20 +1267,51 @@ class WhereScreen(_View):
 # FILTERED VIEWS ###############################################################
 
 
-class _Filtered(_View):  # pylint: disable=abstract-method
-    """A view of one list with fields above it, among which "under the directory of the
-    tree" (the checkbox ``#under``: the rows at or below the directory that the tree view
-    shows, followed when it changes); Tab and Shift-Tab move between the fields and the list,
-    Escape leaves a field for the list."""
+class _Fields(_View):  # pylint: disable=abstract-method
+    """A screen of lists with fields: Tab and Shift-Tab move between the fields and the lists,
+    Escape leaves a field for the main list; the line under the lists describes the field
+    focused."""
 
     SCROLLS = False
     LIST: ClassVar[str] = ""
-    """The id of its list."""
+    """The id of its main list."""
     FIELDS: ClassVar[dict[str, str]] = {}
     """The line describing each field, by id."""
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "leave_field", "Leave field"),
     ]
+
+    def table(self) -> PagedTable[Any]:
+        """The main list of the screen."""
+        return self.query_one(f"#{self.LIST}", PagedTable)
+
+    def field_detail(self) -> Text:
+        """The line describing the field focused (or the one holding the widget focused, the
+        options of a choice)."""
+        node = self.focused
+        while node is not None and node is not self:
+            if node.id in self.FIELDS:
+                return Text(self.FIELDS[node.id])
+            node = node.parent if isinstance(node.parent, Widget) else None
+        return Text()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Escape leaves a field only in a field (elsewhere, it closes the keys, or the
+        screen)."""
+        if action == "leave_field":
+            focused = self.focused
+            return focused is not None and not isinstance(focused, PagedTable)
+        return super().check_action(action, parameters)
+
+    def action_leave_field(self) -> None:
+        """Escape: leave the field focused for the main list."""
+        self.table().focus()
+
+
+class _Filtered(_Fields):  # pylint: disable=abstract-method
+    """A view of one list with fields above it, among which "under the directory of the
+    tree" (the checkbox ``#under``: the rows at or below the directory that the tree view
+    shows, followed when it changes)."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -1217,31 +1332,6 @@ class _Filtered(_View):  # pylint: disable=abstract-method
     def on_mount(self) -> None:
         """Hide the line of the directory (no filter yet)."""
         self.query_one("#under-path", PathLine).display = False
-
-    def table(self) -> PagedTable[Any]:
-        """The list of the view."""
-        return self.query_one(f"#{self.LIST}", PagedTable)
-
-    def field_detail(self) -> Text:
-        """The line describing the field focused (or the one holding the widget focused, the
-        options of a choice)."""
-        node = self.focused
-        while node is not None and node is not self:
-            if node.id in self.FIELDS:
-                return Text(self.FIELDS[node.id])
-            node = node.parent if isinstance(node.parent, Widget) else None
-        return Text()
-
-    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """Escape leaves a field only in a field (elsewhere, it closes the keys)."""
-        if action == "leave_field":
-            focused = self.focused
-            return focused is not None and not isinstance(focused, PagedTable)
-        return super().check_action(action, parameters)
-
-    def action_leave_field(self) -> None:
-        """Escape: leave the field focused for the list."""
-        self.table().focus()
 
     @on(Checkbox.Changed, "#under")
     def _under_changed(self, event: Checkbox.Changed) -> None:
@@ -1377,7 +1467,7 @@ class _GroupsTable(PagedTable[int]):  # pylint: disable=too-many-ancestors
     HELP = _GROUPS_HELP
 
 
-class GroupsScreen(_Filtered):
+class GroupsScreen(_Filtered):  # pylint: disable=too-many-ancestors
     """The duplicate groups of a section (:data:`~pydfm.browse.SECTIONS`), in the order of the
     report, filtered by the minimum size of a copy, by their names and by the directory of the
     tree: fields above the list; ``[`` and ``]`` change the section; Enter opens a group (its
@@ -1805,7 +1895,7 @@ class _RedundantTable(PagedTable[int]):  # pylint: disable=too-many-ancestors
     HELP = _REDUNDANT_HELP
 
 
-class RedundantScreen(_Filtered):
+class RedundantScreen(_Filtered):  # pylint: disable=too-many-ancestors
     """The redundant directories (whose contents all, or almost all, exist elsewhere), as in
     the report, filtered by the directory of the tree; Enter opens one (its witnesses, its
     contents found nowhere else)."""
@@ -1956,6 +2046,663 @@ class RedundantDirectoryScreen(_View):
         return Text(f"{_path(self.browser, unique.entry, unique.kind)}: {'; '.join(words)}")
 
 
+# SIMILAR DIRECTORIES ##########################################################
+
+_SIMILAR_COLUMNS = (
+    Column("Alike", 5, right=True),
+    Column("Shared", 12, right=True),
+    Column("In other", 8, right=True),
+    Column("", 1),
+    Column("Directories"),
+)
+
+_SIMILAR_HELP = """\
+**Alike**: the bytes in common over the bytes of either directory (the contents of their \
+files: names and organization ignored). **Shared**: the bytes in common, then the files. **In \
+other**: the share of the bytes of each directory found in the other one.
+
+Each pair takes two lines, the directory A then B. Exact copies (see the groups), a directory \
+and its own subdirectories, and the pairs inside a similar pair are left out. Enter shows what \
+differs between the two directories.
+"""
+
+_DEFAULT_SIMILARITY = f"{MIN_SIMILARITY * 100:g}%"
+
+_SIMILARITY_FIELD = (
+    "The bytes in common over the bytes of either directory, at least: a percentage, e.g. 50 or "
+    f"66.5% (empty: {_DEFAULT_SIMILARITY}). Enter searches, Escape returns to the list."
+)
+_SIMILAR_SIZE_FIELD = (
+    "The minimum size of both directories, e.g. 1000, 4 KiB, 1.5G or 2 MB (empty: that of the "
+    "selection; 0: any size). Enter searches, Escape returns to the list."
+)
+_LIMIT_FIELD = (
+    f"The pairs shown at most, the first ones by bytes in common (empty: {SIMILAR_LIMIT}; 0: all "
+    "of them). Enter applies it, Escape returns to the list."
+)
+_INVALID_SIMILARITY = (
+    "Invalid minimum similarity: give a percentage more than 0 and at most 100, e.g. 50 or 66.5% "
+    f"(empty: {_DEFAULT_SIMILARITY})."
+)
+_INVALID_SIMILAR_SIZE = (
+    "Invalid minimum size: give e.g. 1000, 4 KiB, 1.5G or 2 MB (empty: that of the selection)."
+)
+_INVALID_LIMIT = f"Invalid limit: give a number of pairs, 0 for all (empty: {SIMILAR_LIMIT})."
+
+
+def _parse_similarity(text: str) -> float:
+    """A minimum similarity given as a percentage (``50``, ``66.5%``), more than 0 and at most
+    100, as a fraction."""
+    value = float(text.removesuffix("%"))
+    if not 0 < value <= 100:
+        raise ValueError(f"not a percentage more than 0 and at most 100: {text!r}")
+    return value / 100
+
+
+def _parse_limit(text: str) -> int:
+    """A number of pairs shown (0: all of them)."""
+    value = int(text)
+    if value < 0:
+        raise ValueError(f"not a number of pairs: {text!r}")
+    return value
+
+
+def _pairs_words(key: tuple[float, int]) -> str:
+    """The minimum similarity and size of a search, in words."""
+    words = f"at least {key[0] * 100:g}% alike"
+    return words + f", of {format_size(key[1])} or more each" if key[1] else words
+
+
+def _side_path(browser: Browser, side: Side) -> Text:
+    """The path of the directory ``side`` of a pair, then whether it is incomplete or not
+    mounted."""
+    text = Text(_path(browser, side.entry, "directory"))
+    if not side.complete:
+        text.append(" (incomplete)", style="red")
+    if not browser.mounted(side.entry):
+        text.append(" (not mounted)", style="dim")
+    return text
+
+
+def _side_words(side: Side) -> list[str]:
+    """The size, files and ignored entries of the directory ``side`` of a pair or of a diff,
+    and whether it is incomplete, in words."""
+    words = [f"{format_size(side.size)} in {_count(side.files, 'file')}"]
+    if side.ignored:
+        ignored = _count(side.ignored, "ignored entry", "ignored entries")
+        words.append(f"+ {ignored} of {format_size(side.ignored_bytes)}, never compared")
+    if not side.complete:
+        words.append("incomplete: only its known part is compared (see the issues)")
+    return words
+
+
+class _Search:  # pylint: disable=too-few-public-methods
+    """A search of the similar directories with the minimum similarity and size ``key``, in a
+    worker: the event cancelling it, and its last progress report."""
+
+    def __init__(self, key: tuple[float, int]) -> None:
+        self.key = key
+        self.cancelled = threading.Event()
+        self.progress: Progress | None = None
+        self.worker: Worker[tuple[Similar, ...]] | None = None
+
+
+class _SimilarTable(PagedTable[Similar]):  # pylint: disable=too-many-ancestors
+    """The rows of the similar directories (its help: the columns)."""
+
+    HELP = _SIMILAR_HELP
+
+
+class SimilarScreen(_Fields):  # pylint: disable=too-many-instance-attributes
+    """The pairs of similar directories (:meth:`~pydfm.browse.Browser.similar`), by bytes in
+    common: searched in a worker when the view is first shown, then whenever Enter applies the
+    fields above the list (the minimum similarity, the minimum size, the limit), Escape
+    cancelling a search; each pair on two lines, A then B; Enter shows what differs between
+    them."""
+
+    NAME = "similar directories"
+    LIST = "similar"
+    AUTO_FOCUS = "#similar"
+    FIELDS = {
+        "similarity": _SIMILARITY_FIELD,
+        "min-size": _SIMILAR_SIZE_FIELD,
+        "limit": _LIMIT_FIELD,
+    }
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "cancel_search", "Cancel"),
+        Binding("escape", "leave_field", "Leave field"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.min_similarity = MIN_SIMILARITY
+        self.min_size = 0
+        """The minimum size of the directories of a pair (by default, that of the
+        selection)."""
+        self.limit = SIMILAR_LIMIT
+        """The pairs shown at most (0: all of them)."""
+        self.pairs: tuple[Similar, ...] = ()
+        """The pairs found by the last search, all of them (:meth:`shown`: those shown)."""
+        self.searched: tuple[float, int] | None = None
+        """The minimum similarity and size of :attr:`pairs`, once found."""
+        self.running: _Search | None = None
+        """The search running."""
+        self._timer: Timer | None = None
+
+    def compose_view(self) -> ComposeResult:
+        min_size = self.browser.analysis.min_size
+        with Horizontal(classes="fields"):
+            yield Static(Text("Min. similarity"), classes="label")
+            yield Input(placeholder=_DEFAULT_SIMILARITY, id="similarity")
+            yield Static(Text("Min. size"), classes="label")
+            yield Input(placeholder=format_size(min_size) if min_size else "any", id="min-size")
+            yield Static(Text("Limit"), classes="label")
+            yield Input(placeholder=str(SIMILAR_LIMIT), id="limit")
+        yield Static(id="similar-status")
+        yield _SimilarTable(
+            self._fetch,
+            _SIMILAR_COLUMNS,
+            self._cells,
+            self._describe,
+            row_height=2,
+            id=self.LIST,
+        )
+
+    def on_mount(self) -> None:
+        """Search the pairs with the default values (those of ``pydfm similar``)."""
+        self.min_size = self.browser.analysis.min_size
+        self._timer = self.set_interval(0.1, self._show_status, pause=True)
+        self.start_search()
+
+    def shown(self) -> tuple[Similar, ...]:
+        """The pairs shown: the first :attr:`limit` ones (all of them with 0)."""
+        return self.pairs[: self.limit] if self.limit else self.pairs
+
+    def _fetch(self, offset: int, limit: int) -> Page[Similar]:
+        shown = self.shown()
+        return Page(shown[offset : offset + limit], offset, len(shown))
+
+    def _cells(self, pair: Similar) -> tuple[Cell, ...]:
+        browser, shared, a, b = self.browser, pair.shared, pair.a, pair.b
+        return (
+            _percent(shared, a.size + b.size - shared),
+            Text(f"{format_size(shared)}\n{_count(pair.shared_files, 'file')}"),
+            Text(f"{_percent(shared, a.size)}\n{_percent(shared, b.size)}"),
+            Text("A\nB"),
+            Text("\n").join((_side_path(browser, a), _side_path(browser, b))),
+        )
+
+    def _describe(self, pair: Similar) -> Text:
+        """Each directory of ``pair`` on a line: its whole path, size, files, the share of its
+        bytes in the other one, and its notes."""
+        browser, lines = self.browser, []
+        for name, side, other in (("A", pair.a, "B"), ("B", pair.b, "A")):
+            words = [*_side_words(side), f"{_percent(pair.shared, side.size)} of it in {other}"]
+            if not browser.mounted(side.entry):
+                words.append(_NOT_MOUNTED)
+            lines.append(f"{name}: {_path(browser, side.entry, 'directory')}: {', '.join(words)}")
+        return Text("\n".join(lines))
+
+    def start_search(self) -> None:
+        """Search the pairs with :attr:`min_similarity` and :attr:`min_size` in a worker (a
+        search running for other values cancelled), unless they are those of the pairs found:
+        then only the limit changed."""
+        key = (self.min_similarity, self.min_size)
+        running = self.running
+        if running is not None:
+            if running.key == key:
+                return
+            running.cancelled.set()
+        elif self.searched == key:
+            self.table().reload()
+            self._show_status()
+            return
+        self.pairs, self.searched = (), None
+        search = _Search(key)
+        search.worker = self.run_worker(
+            functools.partial(self._search, search),
+            name=_SIMILAR,
+            thread=True,
+            exit_on_error=False,
+        )
+        self.running = search
+        if self._timer is not None:
+            self._timer.resume()
+        self.refresh_bindings()  # Escape cancels it.
+        self.table().reload()
+        self._show_status()
+
+    def _search(self, search: _Search) -> tuple[Similar, ...]:
+        """The pairs of ``search`` (in a thread worker)."""
+
+        def report(progress: Progress) -> None:
+            search.progress = progress
+
+        hooks = _app(self).hooks(search.cancelled, report)
+        similarity, min_size = search.key
+        return self.browser.similar(min_similarity=similarity, min_size=min_size, hooks=hooks)
+
+    def _stop(self) -> None:
+        self.running = None
+        if self._timer is not None:
+            self._timer.pause()
+        self.refresh_bindings()
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        """Show the pairs found, or end the application after an error."""
+        worker = event.worker
+        if worker.name != _SIMILAR:
+            return
+        if event.state == WorkerState.ERROR and not isinstance(worker.error, _Cancelled):
+            _app(self).fail(worker.error)
+            return
+        running = self.running
+        if event.state != WorkerState.SUCCESS or running is None or worker is not running.worker:
+            return  # A search cancelled.
+        assert isinstance(worker.result, tuple)
+        self._stop()
+        self.pairs, self.searched = worker.result, running.key
+        self.table().reload()
+        self._show_status()
+
+    def _show_status(self) -> None:
+        """The line above the list: the progress of the search, or the pairs found."""
+        running, searched = self.running, self.searched
+        if running is not None:
+            progress = running.progress
+            done = "" if progress is None else f": {_passes(progress)}"
+            text = f"Searching the pairs {_pairs_words(running.key)}{done}… (Escape cancels)"
+        elif searched is None:
+            text = "Search cancelled: Enter in a field searches again."
+        elif not self.pairs:
+            text = f"No similar directories {_pairs_words(searched)}."
+        else:
+            total, shown = len(self.pairs), len(self.shown())
+            text = f"{_count(total, 'pair')} of similar directories {_pairs_words(searched)}, "
+            text += "by bytes in common"
+            text += f": the first {shown:,} shown (Limit 0 shows all)." if shown < total else "."
+        self.query_one("#similar-status", Static).update(Text(text))
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Escape cancels a search only while one runs (else it leaves a field)."""
+        if action == "cancel_search":
+            return self.running is not None
+        return super().check_action(action, parameters)
+
+    def action_cancel_search(self) -> None:
+        """Escape: cancel the search running (its worker ends at its next progress report)."""
+        if self.running is not None:
+            self.running.cancelled.set()
+            self._stop()
+            self._show_status()
+
+    def _field[V](self, name: str, parse: Callable[[str], V], default: V, invalid: str) -> V | None:
+        """The value of the field ``name`` (empty: ``default``), or none after saying that it
+        is ``invalid`` (a notification never repeats what was typed: it is markup)."""
+        text = self.query_one(f"#{name}", Input).value.strip()
+        try:
+            return parse(text) if text else default
+        except ValueError:
+            self.notify(invalid, severity="warning", timeout=10)
+            return None
+
+    @on(Input.Submitted)
+    def _submitted(self, _: Input.Submitted) -> None:
+        similarity = self._field(
+            "similarity", _parse_similarity, MIN_SIMILARITY, _INVALID_SIMILARITY
+        )
+        if similarity is None:
+            return
+        selection = self.browser.analysis.min_size
+        min_size = self._field("min-size", parse_size, selection, _INVALID_SIMILAR_SIZE)
+        if min_size is None:
+            return
+        limit = self._field("limit", _parse_limit, SIMILAR_LIMIT, _INVALID_LIMIT)
+        if limit is None:
+            return
+        self.min_similarity, self.min_size, self.limit = similarity, min_size, limit
+        self.start_search()
+
+    async def open_row(self, table: PagedTable[Any]) -> None:
+        """Enter: what differs between the two directories of the pair highlighted."""
+        pair = table.current()
+        if isinstance(pair, Similar):
+            _app(self).push_screen(DifferencesScreen(pair.a.entry, pair.b.entry))
+
+
+# DIFFERENCES ##################################################################
+
+_CHANGE_NAMES = {
+    "renamed": "renamed",
+    "modified": "modified",
+    "only-a": "only in A",
+    "only-b": "only in B",
+    "unknown": "unknown",
+}
+"""The kinds of change (:data:`~pydfm.browse.CHANGES`), as shown."""
+
+_SIDE_COLUMNS = (
+    Column("Side", 4),
+    Column("Size", 10, right=True),
+    Column("Files", 7, right=True),
+    Column("Mounted", 7),
+    Column("Notes", 12),
+    Column("Directory"),
+)
+
+_SIDES_HELP = """\
+**Size**, **Files**: those of its files compared (the ignored ones aside). **Mounted**: whether \
+its volume is at the path of its scan now. **Notes**: `incomplete` only its known part is \
+compared (see the issues); `+N ignored` the ignored entries that it holds, never compared.
+"""
+
+_DIFFERENCES_HELP = """\
+**Change**: `renamed` the same contents at another path (renamed, moved, or another copy); \
+`modified` the same path, other contents; `only in A`, `only in B` contents found nowhere in \
+the other directory; `unknown` contents not known (see the issues). **Size**: the bytes of the \
+entry (in A when it is there). **In A**, **In B**: its paths in each directory.
+
+The keys of an entry act on its path in the column marked • (b switches to the other one, for \
+the rows with a path there).
+"""
+
+_CHANGE_FIELD = (
+    "The kind of the changes listed: all of them, renamed, modified, only in A, only in B, "
+    "unknown."
+)
+
+_DIFF_KINDS = {
+    "symlink": "a symbolic link",
+    "special": "a special file",
+    "unknown": "an entry of unknown kind",
+}
+
+
+def _relative(entry: DiffEntry | None) -> str:
+    """The path of ``entry`` in its directory, escaped, ``/`` after a directory (nothing
+    without entry)."""
+    if entry is None:
+        return ""
+    path = quote(entry.path) or "."
+    return path + "/" if entry.kind == "directory" and not path.endswith("/") else path
+
+
+def _entry_words(entry: DiffEntry) -> str:
+    """The kind and the size of ``entry``, in words."""
+    if entry.kind == "directory":
+        return f"a directory, {format_size(entry.size)} in {_count(entry.files, 'file')}"
+    if entry.kind == "file":
+        return f"a file, {format_size(entry.size)}"
+    return _DIFF_KINDS.get(entry.kind, entry.kind)
+
+
+def _change_words(difference: Difference, side: str) -> str:
+    """What ``difference`` is, in words, from its side ``side`` (``A`` or ``B``)."""
+    first, second = difference.a, difference.b
+    if difference.change == "renamed" and first is not None and second is not None:
+        other, name = (second, "B") if side == "A" else (first, "A")
+        words = f"renamed: the same contents at {_relative(other)} in {name} (renamed, moved, "
+        words += "or another copy)"
+        if difference.names_differ:
+            words += ", the names inside differ"
+        return f"{words}; {_entry_words(first)}"
+    if difference.change == "modified" and first is not None and second is not None:
+        return (
+            f"modified: the same path, other contents: {format_size(first.size)} in A, "
+            f"{format_size(second.size)} in B"
+        )
+    entry = first or second
+    assert entry is not None
+    if difference.change == "unknown":
+        return f"unknown: its contents are not known ({quote(difference.detail)})"
+    elsewhere = "B" if side == "A" else "A"
+    return f"only in {side}: its contents are found nowhere in {elsewhere}; {_entry_words(entry)}"
+
+
+@dataclass(frozen=True)
+class _SideRow:
+    """A row of the sides of a diff: the directory ``entry``, ``A`` or ``B`` (``name``), as the
+    comparison describes it (``side``) once done."""
+
+    name: str
+    entry: int
+    side: Side | None
+
+
+class _SidesTable(PagedTable[_SideRow]):  # pylint: disable=too-many-ancestors
+    """The two directories of a diff (its help: the columns)."""
+
+    HELP = _SIDES_HELP
+
+
+class _DifferencesTable(PagedTable[Difference]):  # pylint: disable=too-many-ancestors
+    """The differences of a diff (its help: the columns, and ``b``)."""
+
+    HELP = _DIFFERENCES_HELP
+
+
+class DifferencesScreen(_Fields):  # pylint: disable=too-many-instance-attributes
+    """What differs between the directories ``first`` (A) and ``second`` (B), neither inside
+    the other (:meth:`~pydfm.browse.Browser.compare`, in a worker: closing the screen cancels
+    it): the two directories, the bytes in common and identical, then the differences, of the
+    kind of change chosen in the field above them; the keys of an entry act on the path of a
+    difference in A, or in B after ``b`` (when it has one there)."""
+
+    NAME = "differences"
+    LIST = "differences"
+    AUTO_FOCUS = "#differences"
+    FIELDS = {"change": _CHANGE_FIELD}
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("b", "switch_side", "Side"),
+        Binding("escape", "leave_field", "Leave field"),
+        Binding("escape", "app.close", "Back"),
+    ]
+
+    def __init__(self, first: int, second: int) -> None:
+        super().__init__()
+        self.first = first
+        self.second = second
+        self.comparison: Comparison | None = None
+        """The comparison, once done."""
+        self.change: str | None = None
+        """The kind of the changes listed (:data:`~pydfm.browse.CHANGES`; none: all)."""
+        self.side = 0
+        """The side of the differences whose entries the keys act on: 0 (A) or 1 (B)."""
+        self._progress: Progress | None = None
+        self._cancelled = threading.Event()
+        self._timer: Timer | None = None
+
+    def compose_view(self) -> ComposeResult:
+        yield _SidesTable(
+            self._sides,
+            _SIDE_COLUMNS,
+            self._side_cells,
+            self._side_detail,
+            entry=lambda row: row.entry,
+            id="sides",
+        )
+        yield Static(id="diff-summary")
+        with Horizontal(classes="fields"):
+            yield Static(Text("Change"), classes="label")
+            # Its options once compared (a change of value relabels a Select: not its options).
+            yield Select(
+                [("comparing…", "")], value="", allow_blank=False, id="change", disabled=True
+            )
+        yield _DifferencesTable(
+            self._fetch,
+            self._columns(),
+            self._cells,
+            self._describe,
+            entry=lambda difference: self._acted(difference)[1].entry,
+            id=self.LIST,
+        )
+
+    def on_mount(self) -> None:
+        """Compare the two directories, in a worker."""
+        self.run_worker(self._compare, name=_DIFF, thread=True, exit_on_error=False)
+        self._timer = self.set_interval(0.1, self._show_summary)
+        self._show_summary()
+
+    def on_unmount(self) -> None:
+        """Cancel the comparison (its worker ends at its next progress report)."""
+        self._cancelled.set()
+
+    def _compare(self) -> Comparison:
+        hooks = _app(self).hooks(self._cancelled, self._report)
+        return self.browser.compare(self.first, self.second, hooks=hooks)
+
+    def _report(self, progress: Progress) -> None:
+        self._progress = progress
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        """Show the comparison once done, or end the application after an error."""
+        worker = event.worker
+        if worker.name != _DIFF:
+            return
+        if event.state == WorkerState.SUCCESS:
+            assert isinstance(worker.result, Comparison)
+            self.comparison = worker.result
+            if self._timer is not None:
+                self._timer.stop()
+            self._show_summary()
+            sides = self.query_one("#sides", PagedTable)
+            sides.reload(sides.position)
+            select: Select[str] = self.query_one("#change", Select)
+            select.set_options(self._change_options(self.comparison))
+            select.disabled = False
+            self.table().reload()
+        elif event.state == WorkerState.ERROR and not isinstance(worker.error, _Cancelled):
+            _app(self).fail(worker.error)
+
+    def _change_options(self, comparison: Comparison) -> list[tuple[str, str]]:
+        """The kinds of change of ``comparison``, each with its number."""
+        counts = Counter(difference.change for difference in comparison.differences)
+        return [
+            (f"all ({len(comparison.differences):,})", "all"),
+            *((f"{name} ({counts[change]:,})", change) for change, name in _CHANGE_NAMES.items()),
+        ]
+
+    def _show_summary(self) -> None:
+        """The line between the lists: the progress of the comparison, or the bytes in common
+        and identical."""
+        comparison = self.comparison
+        if comparison is None:
+            progress = self._progress
+            done = "" if progress is None else f": {_passes(progress)}"
+            text = f"Comparing the two directories{done}…"
+        else:
+            shared, a, b = comparison.shared, comparison.a, comparison.b
+            files = _count(comparison.identical_files, "file")
+            text = (
+                f"In common: {format_size(shared)} ({_count(comparison.shared_files, 'file')}), "
+                f"{_percent(shared, a.size)} of A and {_percent(shared, b.size)} of B "
+                f"({_percent(shared, a.size + b.size - shared)} alike); identical at the same "
+                f"paths: {format_size(comparison.identical)} ({files})."
+            )
+            if not comparison.differences:
+                text += " No difference: the same contents and names."
+            elif comparison.partial:
+                text += " Some contents are not known (the unknown changes)."
+        self.query_one("#diff-summary", Static).update(Text(text))
+
+    def _sides(self, offset: int, limit: int) -> Page[_SideRow]:
+        comparison = self.comparison
+        rows = (
+            _SideRow("A", self.first, None if comparison is None else comparison.a),
+            _SideRow("B", self.second, None if comparison is None else comparison.b),
+        )
+        return Page(rows[offset : offset + limit], offset, len(rows))
+
+    def _side_cells(self, row: _SideRow) -> tuple[Cell, ...]:
+        browser, side = self.browser, row.side
+        path = Text(_path(browser, row.entry, "directory"))
+        mounted = "yes" if browser.mounted(row.entry) else "no"
+        if side is None:
+            return (row.name, "", "", mounted, "", path)
+        notes = [] if side.complete else ["incomplete"]
+        if side.ignored:
+            notes.append(f"+{side.ignored:,} ignored")
+        return (
+            row.name,
+            format_size(side.size),
+            f"{side.files:,}",
+            mounted,
+            ", ".join(notes),
+            path,
+        )
+
+    def _side_detail(self, row: _SideRow) -> Text:
+        words = [] if row.side is None else _side_words(row.side)
+        if not self.browser.mounted(row.entry):
+            words.append(_NOT_MOUNTED)
+        text = f"{row.name}: {_path(self.browser, row.entry, 'directory')}"
+        return Text(f"{text}: {'; '.join(words)}" if words else text)
+
+    def _columns(self) -> list[Column]:
+        """The columns, the side that the keys act on marked."""
+        marks = ("•", "") if self.side == 0 else ("", "•")
+        return [
+            Column("Change", 9),
+            Column("Size", 10, right=True),
+            Column(f"In A{marks[0]}"),
+            Column(f"In B{marks[1]}"),
+        ]
+
+    def _fetch(self, offset: int, limit: int) -> Page[Difference]:
+        comparison = self.comparison
+        if comparison is None:
+            return Page((), offset, 0)
+        return self.browser.differences(comparison, change=self.change, offset=offset, limit=limit)
+
+    def _cells(self, difference: Difference) -> tuple[Cell, ...]:
+        entry = difference.a or difference.b
+        assert entry is not None
+        size = format_size(entry.size)
+        if difference.change == "unknown" or entry.kind not in ("file", "directory"):
+            size = ""
+        return (
+            _CHANGE_NAMES[difference.change],
+            size,
+            Text(_relative(difference.a)),
+            Text(_relative(difference.b)),
+        )
+
+    def _acted(self, difference: Difference) -> tuple[str, DiffEntry]:
+        """The side (``A`` or ``B``) and the entry of ``difference`` that the keys act on: that
+        of :attr:`side`, else that of the other side."""
+        sides = [("A", difference.a), ("B", difference.b)]
+        for name, entry in sides[self.side :] + sides[: self.side]:
+            if entry is not None:
+                return name, entry
+        raise AssertionError("a difference without entry")
+
+    def _describe(self, difference: Difference) -> Text:
+        name, entry = self._acted(difference)
+        path = _path(self.browser, entry.entry, entry.kind)
+        return Text(f"{name}: {path}: {_change_words(difference, name)}")
+
+    @on(Select.Changed, "#change")
+    def _change_changed(self, event: Select.Changed) -> None:
+        change = event.value if isinstance(event.value, str) and event.value in CHANGES else None
+        if change != self.change:
+            self.change = change
+            self.table().reload()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """``b`` on the differences only."""
+        if action == "switch_side":
+            focused = self.focused
+            return isinstance(focused, PagedTable) and focused.id == self.LIST
+        return super().check_action(action, parameters)
+
+    def action_switch_side(self) -> None:
+        """``b``: the keys of an entry act on the other side of the differences."""
+        table = self.table()
+        self.side = 1 - self.side
+        table.set_columns(self._columns())
+        table.reload(table.position)
+
+
 def _graphical() -> bool:
     """Whether a graphical session is reachable."""
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
@@ -2016,7 +2763,8 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
     #issues {{
         max-height: 14;
     }}
-    #tree-path, #tree-figures, #where-count, #under-path, #redundant-note {{
+    #tree-path, #tree-figures, #where-count, #under-path, #redundant-note, #similar-status,
+    #diff-summary {{
         padding: 0 1;
     }}
     #other-witnesses {{
@@ -2032,7 +2780,7 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
         padding: 0 1;
         text-style: bold;
     }}
-    #tree, #copies, #groups, #members, #redundant, #unique {{
+    #tree, #copies, #groups, #members, #redundant, #unique, #similar, #differences {{
         height: 1fr;
     }}
     #witnesses {{
@@ -2053,6 +2801,9 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
     .fields > Select#names {{
         width: 15;
     }}
+    .fields > Select#change {{
+        width: 24;
+    }}
     .fields > Select > SelectCurrent, .fields > Select:focus > SelectCurrent {{
         border: none;
         padding: 0 1;
@@ -2066,6 +2817,9 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
         width: 14;
         padding: 0 1;
         margin: 0 2 0 0;
+    }}
+    .fields > Input#similarity, .fields > Input#limit {{
+        width: 9;
     }}
     .fields > Checkbox, .fields > Checkbox:focus {{
         border: none;
@@ -2090,17 +2844,20 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
             "1",
             "view('overview')",
             "Views",
-            key_display="1-4",
-            tooltip="1 the overview, 2 the tree, 3 the groups, 4 the redundant directories",
+            key_display="1-5",
+            tooltip="1 the overview, 2 the tree, 3 the groups, 4 the redundant directories, 5 "
+            "the similar directories",
         ),
         Binding("2", "view('tree')", "Tree", show=False, system=True),
         Binding("3", "view('groups')", "Groups", show=False, system=True),
         Binding("4", "view('redundant')", "Redundant", show=False, system=True),
+        Binding("5", "view('similar')", "Similar", show=False, system=True),
     ]
     MODES: ClassVar[dict[str, str | Callable[[], Screen[Any]]]] = {
         "loading": LoadingScreen,
         "overview": OverviewScreen,
         "redundant": RedundantScreen,
+        "similar": SimilarScreen,
     }
     DEFAULT_MODE: ClassVar[str] = "loading"
 
@@ -2130,6 +2887,8 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
         self.groups_screen: GroupsScreen | None = None
         """The groups view, once shown."""
         self._groups_start = SECTIONS[0]
+        self.mark: int | None = None
+        """The directory marked for a diff (``m``)."""
         self._quitting = threading.Event()
         self.add_mode("tree", self._new_tree)
         self.add_mode("groups", self._new_groups)
@@ -2319,6 +3078,54 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
             self.notify("This is its group.")
             return
         self.push_screen(GroupScreen(group, asked=(entry, holder)))
+
+    def mark_directory(self, entry: int) -> None:
+        """Mark the directory ``entry`` for a diff (``d`` on another directory then shows what
+        differs between them), shown in the title of the views."""
+        if self._browser().item(entry).kind != "directory":
+            self.notify(
+                "Not marked: only a directory can be marked for a diff.", severity="warning"
+            )
+            return
+        self.mark = entry
+        self._show_mark()
+        self.notify("Marked for a diff: d on another directory shows what differs (M: unmark).")
+
+    def clear_mark(self) -> None:
+        """Clear the mark of the directory marked for a diff."""
+        if self.mark is None:
+            self.notify("No directory is marked for a diff.")
+            return
+        self.mark = None
+        self._show_mark()
+        self.notify("The mark is cleared.")
+
+    def _show_mark(self) -> None:
+        """Show the mark in the title of the screen shown (the other screens show it again when
+        shown)."""
+        for title in self.screen.query(_TitleLine):
+            title.refresh()
+
+    def diff_with_mark(self, entry: int) -> None:
+        """Show what differs between the directory marked for a diff (A) and the directory
+        ``entry`` (B), neither inside the other, on the current view; or say why not."""
+        browser, mark = self._browser(), self.mark
+        end = browser.analysis.tree.end
+        reason = None
+        if mark is None:
+            reason = "no directory is marked: m marks one, then d on another one shows what "
+            reason += "differs."
+        elif browser.item(entry).kind != "directory":
+            reason = "d compares the marked directory with another directory."
+        elif entry == mark:
+            reason = "this is the marked directory: d on another one shows what differs."
+        elif mark < entry < end[mark] or entry < mark < end[entry]:
+            reason = "one of the two directories is inside the other."
+        if reason is not None:
+            self.notify(f"No diff: {reason}", severity="warning", timeout=10)
+            return
+        assert mark is not None
+        self.push_screen(DifferencesScreen(mark, entry))
 
     async def open_entry(self, entry: int) -> None:
         """Open the entry ``entry``: a directory in the tree (its children), anything else in

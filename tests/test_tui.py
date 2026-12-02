@@ -27,11 +27,19 @@ from conftest import TreeBuilder
 from support import Entry, HardLink, Symlink, Unreadable, skip_if_root
 
 import pydfm
-from pydfm.browse import ORDERS, PAGE, SECTIONS, Browser, Page
+from pydfm.browse import CHANGES, ORDERS, PAGE, SECTIONS, Browser, Page
 from pydfm.catalog import Catalog, CatalogError
 from pydfm.cli import main
+from pydfm.compare import compare, similar
 from pydfm.core import Analysis
-from pydfm.report import format_size, quote, summary_lines, to_json
+from pydfm.report import (
+    comparison_to_json,
+    format_size,
+    quote,
+    similar_to_json,
+    summary_lines,
+    to_json,
+)
 from pydfm.rules import Rules
 from pydfm.scan import Progress
 
@@ -47,6 +55,7 @@ try:
     import pydfm.tui  # pylint: disable=ungrouped-imports
     from pydfm.tui import (
         Column,
+        DifferencesScreen,
         GroupScreen,
         GroupsScreen,
         LoadingScreen,
@@ -55,6 +64,7 @@ try:
         PathLine,
         RedundantDirectoryScreen,
         RedundantScreen,
+        SimilarScreen,
         TreeScreen,
         TuiApp,
         WhereScreen,
@@ -137,8 +147,12 @@ def cells(table: PagedTable[Any]) -> list[list[str]]:
 
 
 def shows(cell: str, text: str) -> bool:
-    """Whether ``cell`` shows ``text``, maybe cropped by its beginning."""
-    return cell == text or (cell.startswith("…") and text.endswith(cell[1:]))
+    """Whether ``cell`` shows ``text``, each of its lines maybe cropped by its beginning."""
+    lines, wanted = cell.split("\n"), text.split("\n")
+    return len(lines) == len(wanted) and all(
+        line == want or (line.startswith("…") and want.endswith(line[1:]))
+        for line, want in zip(lines, wanted)
+    )
 
 
 def detail(screen: Screen[Any]) -> str:
@@ -1742,6 +1756,537 @@ def test_overview_opens_findings(tree: TreeBuilder, monkeypatch: pytest.MonkeyPa
     ]
 
 
+# SIMILAR DIRECTORIES AND DIFFERENCES ##########################################
+
+FILES = [bytes([65 + number]) * 1000 for number in range(8)]
+"""Eight files of 1,000 bytes."""
+
+SIMILAR: dict[str, Entry] = {
+    "r": {
+        "a": {**{f"{number}.bin": FILES[number] for number in range(6)}, "x": b"x" * 1000},
+        "b": {**{f"{number}.bin": FILES[number] for number in range(6)}, "y": b"y" * 2000},
+        "[b]c": {"s1": b"s1" * 50, "s2": b"s2" * 50},
+        "d\ne": {"s1": b"s1" * 50, "s2": b"s2" * 50, "t": b"t" * 50},
+        "v1": {
+            "same": FILES[0],
+            "old.txt": FILES[1],
+            "conf": b"1" * 10,
+            "gone": {"g": FILES[2]},
+            "locked": Unreadable({"f": b"f"}),
+        },
+        "v2": {
+            "same": FILES[0],
+            "sub": {"new.txt": FILES[1]},
+            "conf": b"2" * 20,
+            "added": FILES[3],
+        },
+    }
+}
+"""Two pairs of similar directories (a and b, 66% alike; ``[b]c`` and ``d\\ne``, 80%), and two
+directories differing in every way, not similar (v1 and v2: a file renamed and moved, a file
+modified, a directory only in v1, a file only in v2, an unreadable directory in v1)."""
+
+PAIRS_ROWS = [  # Alike, Shared, In other, the sides, Directories (r/ in its place).
+    ["66%", "5.9 KiB\n6 files", "85%\n75%", "A\nB", "r/a/\nr/b/"],
+    ["80%", "200 B\n2 files", "100%\n80%", "A\nB", "r/[b]c/\nr/d\\ne/"],
+]
+
+V1_V2_ROWS = [  # Change, Size, In A, In B.
+    ["only in B", "1000 B", "", "added"],
+    ["modified", "10 B", "conf", "conf"],
+    ["only in A", "1000 B", "gone/", ""],
+    ["unknown", "", "locked/", ""],
+    ["renamed", "1000 B", "old.txt", "sub/new.txt"],
+]
+
+
+def rooted(rows: list[list[str]], r: str) -> list[list[str]]:
+    """``rows`` with ``r/`` at the start of each line of their cells replaced by ``r``, the
+    path of the root."""
+    return [
+        [
+            "\n".join(
+                f"{r}{line[1:]}" if line.startswith("r/") else line for line in cell.split("\n")
+            )
+            for cell in row
+        ]
+        for row in rows
+    ]
+
+
+async def similar_view(pilot: Pilot[Any]) -> SimilarScreen:
+    """Wait until the analysis is loaded, show the similar directories with ``5``, wait until
+    their search ends, and return the view."""
+    await loaded(pilot)
+    await pilot.press("5")
+    screen = await showing(pilot, SimilarScreen)
+    await until(pilot, lambda: screen.running is None)
+    await pilot.pause()
+    return screen
+
+
+async def compared(pilot: Pilot[Any]) -> DifferencesScreen:
+    """Wait until the screen of the differences is shown and its comparison done; return
+    it."""
+    screen = await showing(pilot, DifferencesScreen)
+    await until(pilot, lambda: screen.comparison is not None)
+    await pilot.pause()
+    return screen
+
+
+def title_of(screen: Screen[Any]) -> str:
+    """The title line of ``screen``."""
+    rendered = screen.query_one("#title").render()
+    assert isinstance(rendered, Text)
+    return rendered.plain
+
+
+def similar_shown(screen: SimilarScreen) -> dict[str, Any]:
+    """What the similar directories view shows: the line above the list, the labels of its
+    columns, its rows, the bottom line of the list and the line describing the pair
+    highlighted."""
+    table = screen.query_one("#similar", PagedTable)
+    return {
+        "status": text_of(screen.query_one("#similar-status", Static)),
+        "labels": [str(column.label) for column in table.ordered_columns],
+        "rows": cells(table),
+        "subtitle": str(table.border_subtitle),
+        "detail": detail(screen),
+    }
+
+
+def differences_shown(screen: DifferencesScreen) -> dict[str, Any]:
+    """What the screen of the differences shows: its title, the two directories, the line
+    between the lists, the kind of change chosen, the labels of the columns of the
+    differences, their rows and the line describing the row highlighted."""
+    table = screen.query_one("#differences", PagedTable)
+    return {
+        "title": title_of(screen),
+        "sides": cells(screen.query_one("#sides", PagedTable)),
+        "summary": text_of(screen.query_one("#diff-summary", Static)),
+        "change": text_of(screen.query_one("#change").query_one("#label", Static)),
+        "labels": [str(column.label) for column in table.ordered_columns],
+        "rows": cells(table),
+        "detail": detail(screen),
+    }
+
+
+def analyzed(catalog: Path) -> Analysis:
+    """The analysis of the whole catalog at ``catalog``."""
+    with Catalog(catalog, readonly=True) as opened:
+        return opened.analyze(None)
+
+
+def changes_of(analysis: Analysis, first: Path, second: Path) -> list[list[str]]:
+    """What differs between the directories ``first`` and ``second`` of ``analysis``, as
+    ``pydfm diff --json`` says: the change, the path in A, the path in B."""
+    browser = Browser(analysis)
+    comparison = compare(analysis, entry_at(browser, first), entry_at(browser, second))
+    return [
+        [item["change"], (item["a"] or {}).get("path", ""), (item["b"] or {}).get("path", "")]
+        for item in comparison_to_json(comparison)["differences"]
+    ]
+
+
+@pytest.mark.parametrize("size", SIZES)
+def test_similar_view(size: tuple[int, int], tree: TreeBuilder) -> None:
+    """``5`` shows the pairs of similar directories that ``pydfm similar`` finds, searched in
+    a worker, each on two lines (A, then B), names shown literally and escaped; the line under
+    the list describes the pair highlighted; Enter shows what differs between its two
+    directories, as ``pydfm diff`` says."""
+    base = tree(SIMILAR).resolve()
+    catalog = scanned(base, ["r"])
+    app = TuiApp(str(catalog))
+    seen: dict[str, Any] = {}
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        screen = await similar_view(pilot)
+        seen["view"] = similar_shown(screen)
+        seen["focused"] = screen.focused
+        await pilot.press("down")
+        seen["second"] = detail(screen)
+        await pilot.press("up", "enter")
+        seen["differences"] = differences_shown(await compared(pilot))
+        await pilot.press("escape")
+        seen["back"] = (await showing(pilot, SimilarScreen)) is screen
+        await pilot.press("q")
+
+    run_app(app, scenario, size)
+    r = quote(str(base / "r"))
+    rows = rooted(PAIRS_ROWS, r)
+    assert uncropped(seen["view"].pop("rows"), rows) == rows
+    assert seen["view"] == {
+        "status": "2 pairs of similar directories at least 50% alike, by bytes in common.",
+        "labels": ["Alike", "Shared", "In other", "", "Directories"],
+        "subtitle": "rows 1–2 of 2",
+        "detail": f"A: {r}/a/: 6.8 KiB in 7 files, 85% of it in B\n"
+        f"B: {r}/b/: 7.8 KiB in 7 files, 75% of it in A",
+    }
+    assert seen["focused"] is not None and seen["focused"].id == "similar"
+    analysis = analyzed(catalog)
+    pairs = similar_to_json(analysis, similar(analysis), min_similarity=0.5, total=2)["pairs"]
+    for row, pair in zip(rows, pairs, strict=True):  # As pydfm similar finds them.
+        assert row[4] == f"{quote(pair['a']['path'])}/\n{quote(pair['b']['path'])}/"
+        assert row[0] == f"{int(pair['similarity'] * 100)}%"
+        assert row[1].startswith(format_size(pair["shared"]))
+    assert seen["second"] == (
+        f"A: {r}/[b]c/: 200 B in 2 files, 100% of it in B\n"
+        f"B: {r}/d\\ne/: 250 B in 3 files, 80% of it in A"
+    )
+    sides = [
+        ["A", "6.8 KiB", "7", "yes", "", f"{r}/a/"],
+        ["B", "7.8 KiB", "7", "yes", "", f"{r}/b/"],
+    ]
+    assert uncropped(seen["differences"].pop("sides"), sides) == sides
+    assert seen["differences"] == {
+        "title": f"pydfm {pydfm.__version__} · differences",
+        "summary": "In common: 5.9 KiB (6 files), 85% of A and 75% of B (66% alike); identical "
+        "at the same paths: 5.9 KiB (6 files).",
+        "change": "all (2)",
+        "labels": ["Change", "Size", "In A•", "In B"],
+        "rows": [["only in A", "1000 B", "x", ""], ["only in B", "2.0 KiB", "", "y"]],
+        "detail": f"A: {r}/a/x: only in A: its contents are found nowhere in B; a file, 1000 B",
+    }
+    assert changes_of(analysis, base / "r" / "a", base / "r" / "b") == [
+        ["only-a", "x", ""],
+        ["only-b", "", "y"],
+    ]
+    assert seen["back"]
+
+
+def test_similar_fields(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fields of the minimum similarity, the minimum size and the limit search again when
+    Enter applies them (the printable keys typed into them), as the options of ``pydfm
+    similar`` do; a new limit only shows more or fewer pairs; an invalid value is refused,
+    saying which field; Tab moves to the fields, Escape back to the list."""
+    base = tree(SIMILAR).resolve()
+    app = TuiApp(str(scanned(base, ["r"])))
+    notices: list[str] = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: notices.append(message))
+    seen: dict[str, Any] = {}
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        screen = await similar_view(pilot)
+        table = screen.query_one("#similar", PagedTable)
+        fields = {
+            name: screen.query_one(f"#{name}", Input)
+            for name in ("similarity", "min-size", "limit")
+        }
+
+        async def search(name: str, *keys: str) -> tuple[list[list[str]], str]:
+            fields[name].focus()
+            await pilot.press(*keys)
+            await until(pilot, lambda: screen.running is None)
+            await pilot.pause()
+            return cells(table), similar_shown(screen)["status"]
+
+        await pilot.press("tab")
+        seen["tab"] = (screen.focused, detail(screen))
+        seen["75%"] = await search("similarity", "7", "5", "%", "enter")  # Typed: not a view.
+        fields["similarity"].value = ""
+        seen["1 KiB"] = await search("min-size", "1", " ", "K", "i", "B", "enter")
+        fields["min-size"].value = ""
+        await search("similarity", "enter")
+        fields["limit"].focus()
+        await pilot.press("1", "enter")  # The same pairs: no search.
+        seen["limit"] = (screen.running, cells(table), similar_shown(screen)["status"])
+        await pilot.press("backspace", "0", "enter")
+        seen["all"] = cells(table)
+        for name, value in (("limit", "x"), ("similarity", "0"), ("min-size", "big")):
+            fields[name].value = value
+            fields[name].focus()
+            await pilot.press("enter")
+            fields[name].value = ""
+        seen["refused"] = (list(notices), screen.running, cells(table))
+        await pilot.press("escape")
+        seen["escape"] = screen.focused
+        await pilot.press("q")
+
+    run_app(app, scenario, (120, 40))
+    rows = rooted(PAIRS_ROWS, quote(str(base / "r")))
+    focused, shown = seen["tab"]
+    assert focused.id == "similarity" and shown.startswith("The bytes in common over the bytes")
+    assert uncropped(seen["75%"][0], rows[1:]) == rows[1:]
+    assert seen["75%"][1] == (
+        "1 pair of similar directories at least 75% alike, by bytes in common."
+    )
+    assert uncropped(seen["1 KiB"][0], rows[:1]) == rows[:1]
+    assert seen["1 KiB"][1] == (
+        "1 pair of similar directories at least 50% alike, of 1.0 KiB or more each, by bytes in "
+        "common."
+    )
+    running, shown_rows, status = seen["limit"]
+    assert running is None and uncropped(shown_rows, rows[:1]) == rows[:1]
+    assert status == (
+        "2 pairs of similar directories at least 50% alike, by bytes in common: the first 1 shown "
+        "(Limit 0 shows all)."
+    )
+    assert uncropped(seen["all"], rows) == rows
+    tui = pydfm.tui
+    assert seen["refused"] == (
+        [
+            tui._INVALID_LIMIT,  # pylint: disable=protected-access
+            tui._INVALID_SIMILARITY,  # pylint: disable=protected-access
+            tui._INVALID_SIMILAR_SIZE,  # pylint: disable=protected-access
+        ],
+        None,
+        seen["all"],
+    )
+    assert seen["escape"] is not None and seen["escape"].id == "similar"
+
+
+def until_cancelled(phase: str, raised: list[BaseException]) -> Callable[..., Any]:
+    """A computation reporting its progress in ``phase`` until cancelled (its exception
+    appended to ``raised``), for 20 s at most."""
+
+    def compute(*_: Any, **kwargs: Any) -> Any:
+        deadline = time.monotonic() + 20
+        try:
+            while time.monotonic() < deadline:
+                kwargs["hooks"].progress(Progress(phase, 12, step=2, total=34))
+                time.sleep(0.01)
+        except BaseException as error:
+            raised.append(error)
+            raise
+        raise AssertionError("never cancelled")
+
+    return compute
+
+
+def test_similar_search_cancelled(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A search of the similar directories shows its progress; Escape cancels it (its worker
+    ends), Enter in a field searches again, and quitting cancels the search running: the
+    application ends within a second."""
+    base = tree(SIMILAR).resolve()
+    raised: list[BaseException] = []
+    monkeypatch.setattr(Browser, "similar", until_cancelled("similar", raised))
+    shown: list[tuple[str, list[list[str]]]] = []
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        await loaded(pilot)
+        await pilot.press("5")
+        screen = await showing(pilot, SimilarScreen)
+        status = screen.query_one("#similar-status", Static)
+        await until(pilot, lambda: "12 of 34" in text_of(status))
+        shown.append((text_of(status), cells(screen.query_one("#similar", PagedTable))))
+        await pilot.press("escape")
+        await until(pilot, lambda: len(raised) == 1)
+        shown.append((text_of(status), cells(screen.query_one("#similar", PagedTable))))
+        screen.query_one("#similarity", Input).focus()
+        await pilot.press("enter")
+        await until(pilot, lambda: "12 of 34" in text_of(status))
+        await pilot.press("ctrl+q")
+
+    assert run_app(TuiApp(str(scanned(base, ["r"]))), scenario) < 1
+    assert [type(error).__name__ for error in raised] == ["_Cancelled", "_Cancelled"]
+    assert shown == [
+        ("Searching the pairs at least 50% alike: pass 2: 12 of 34… (Escape cancels)", []),
+        ("Search cancelled: Enter in a field searches again.", []),
+    ]
+
+
+async def diff_v1_v2(pilot: Pilot[Any], app: TuiApp, base: Path) -> DifferencesScreen:
+    """In the tree, mark ``r/v1`` (``m``), then show what differs from ``r/v2`` (``d``): return
+    the screen of the differences once compared."""
+    browser = app.browser
+    assert browser is not None
+    await app.show_in_tree(entry_at(browser, base / "r" / "v1"))
+    await pilot.press("m")
+    await app.show_in_tree(entry_at(browser, base / "r" / "v2"))
+    await pilot.press("d")
+    return await compared(pilot)
+
+
+@skip_if_root
+@pytest.mark.parametrize("size", SIZES)
+def test_differences(size: tuple[int, int], tree: TreeBuilder) -> None:
+    """``m`` marks a directory (shown in the title of the views), ``d`` on another one shows
+    what differs between them as ``pydfm diff`` says, computed in a worker: the two
+    directories, the bytes in common and identical, then the differences, of the kind of
+    change chosen in the field (each with its number)."""
+    base = tree(SIMILAR).resolve()
+    catalog = scanned(base, ["r"])
+    app = TuiApp(str(catalog))
+    seen: dict[str, Any] = {}
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        await tree_view(pilot)
+        differences = await diff_v1_v2(pilot, app, base)
+        seen["all"] = differences_shown(differences)
+        select = differences.query_one("#change", Select)
+        for change in CHANGES:
+            select.value = change
+            await pilot.pause()
+            seen[change] = differences_shown(differences)["rows"]
+        await pilot.press("q")
+
+    run_app(app, scenario, size)
+    r = quote(str(base / "r"))
+    shown = seen["all"]
+    title = shown.pop("title")
+    assert title.startswith(f"pydfm {pydfm.__version__} · differences · marked: ")
+    assert shows(title.partition("· marked: ")[2], f"{r}/v1/")
+    sides = [
+        ["A", "2.9 KiB", "4", "yes", "incomplete", f"{r}/v1/"],
+        ["B", "2.9 KiB", "4", "yes", "", f"{r}/v2/"],
+    ]
+    assert uncropped(shown.pop("sides"), sides) == sides
+    assert shown == {
+        "summary": "In common: 2.0 KiB (2 files), 66% of A and 66% of B (49% alike); identical "
+        "at the same paths: 1000 B (1 file). Some contents are not known (the unknown changes).",
+        "change": "all (5)",
+        "labels": ["Change", "Size", "In A•", "In B"],
+        "rows": V1_V2_ROWS,
+        "detail": f"B: {r}/v2/added: only in B: its contents are found nowhere in A; a file, "
+        "1000 B",
+    }
+    names = {"only-a": "only in A", "only-b": "only in B"}
+    expected = changes_of(analyzed(catalog), base / "r" / "v1", base / "r" / "v2")
+    assert [[names.get(change, change), *paths] for change, *paths in expected] == [
+        [row[0], row[2].removesuffix("/"), row[3]] for row in V1_V2_ROWS
+    ]
+    for change in CHANGES:
+        assert seen[change] == [row for row in V1_V2_ROWS if row[0] == names.get(change, change)]
+
+
+@skip_if_root
+def test_differences_keys(tree: TreeBuilder) -> None:
+    """On the differences, the keys of an entry act on its path in A, or in B after ``b``
+    (the column marked), Enter opens it; Escape leaves the field of the change, then closes
+    the screen."""
+    base = tree(SIMILAR).resolve()
+    app = TuiApp(str(scanned(base, ["r"])))
+    seen: dict[str, Any] = {}
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        await tree_view(pilot)
+        differences = await diff_v1_v2(pilot, app, base)
+        differences.query_one("#differences", PagedTable).go(4)  # The file renamed and moved.
+        await pilot.press("b")
+        seen["b"] = differences_shown(differences)
+        await pilot.press("t")
+        seen["t"] = tree_shown(await showing(pilot, TreeScreen))
+        differences = await diff_v1_v2(pilot, app, base)
+        differences.query_one("#differences", PagedTable).go(2)
+        await pilot.press("enter")  # gone/, only in A: opened in the tree.
+        seen["enter"] = tree_shown(await showing(pilot, TreeScreen))
+        differences = await diff_v1_v2(pilot, app, base)
+        differences.query_one("#change", Select).focus()
+        await pilot.press("escape")
+        seen["escape"] = (type(pilot.app.screen).__name__, differences.focused)
+        await pilot.press("escape")
+        seen["closed"] = type(await showing(pilot, TreeScreen)).__name__
+        await pilot.press("q")
+
+    run_app(app, scenario, (120, 40))
+    r = quote(str(base / "r"))
+    assert seen["b"]["labels"] == ["Change", "Size", "In A", "In B•"]
+    assert seen["b"]["detail"] == (
+        f"B: {r}/v2/sub/new.txt: renamed: the same contents at old.txt in A (renamed, moved, or "
+        "another copy); a file, 1000 B"
+    )
+    assert seen["t"]["path"] == f"{r}/v2/sub/"
+    assert seen["t"]["rows"][seen["t"]["position"]][5] == "new.txt"
+    assert seen["enter"]["path"] == f"{r}/v1/gone/"
+    assert seen["escape"][0] == "DifferencesScreen" and seen["escape"][1].id == "differences"
+    assert seen["closed"] == "TreeScreen"
+
+
+def test_marks(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``m`` marks a directory only, shown in the title of every view; ``d`` refuses without
+    mark, on anything but a directory, on the marked directory, and on a directory inside the
+    marked one or holding it; ``M`` clears the mark."""
+    base = tree(SIMILAR).resolve()
+    app = TuiApp(str(scanned(base, ["r"])))
+    notices: list[str] = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: notices.append(message))
+    seen: list[tuple[str, str, int]] = []
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        screen = await tree_view(pilot)
+        browser = screen.browser
+        for path, key in [
+            ("a", "d"),
+            ("a/x", "m"),
+            ("v1", "m"),
+            ("v1", "d"),
+            ("v1/conf", "d"),
+            ("v1/gone", "d"),
+            ("", "d"),
+            ("b", "M"),
+            ("b", "M"),
+        ]:
+            await app.show_in_tree(entry_at(browser, base / "r" / path))
+            await pilot.pause()
+            await pilot.press(key)
+            await pilot.pause()
+            seen.append((notices[-1], title_of(pilot.app.screen), len(pilot.app.screen_stack)))
+            if path == "v1" and key == "m":
+                await pilot.press("1")
+                seen.append(("overview", title_of(await showing(pilot, OverviewScreen)), 1))
+                await pilot.press("2")
+                await showing(pilot, TreeScreen)
+        await pilot.press("q")
+
+    run_app(app, scenario, (120, 40))
+    r = quote(str(base / "r"))
+    version = pydfm.__version__
+    tree_title, marked = f"pydfm {version} · tree", f"pydfm {version} · tree · marked: {r}/v1/"
+    assert seen == [
+        (
+            "No diff: no directory is marked: m marks one, then d on another one shows what "
+            "differs.",
+            tree_title,
+            1,
+        ),
+        ("Not marked: only a directory can be marked for a diff.", tree_title, 1),
+        (
+            "Marked for a diff: d on another directory shows what differs (M: unmark).",
+            marked,
+            1,
+        ),
+        ("overview", f"pydfm {version} · overview · marked: {r}/v1/", 1),
+        ("No diff: this is the marked directory: d on another one shows what differs.", marked, 1),
+        ("No diff: d compares the marked directory with another directory.", marked, 1),
+        ("No diff: one of the two directories is inside the other.", marked, 1),
+        ("No diff: one of the two directories is inside the other.", marked, 1),
+        ("The mark is cleared.", tree_title, 1),
+        ("No directory is marked for a diff.", tree_title, 1),
+    ]
+
+
+def test_differences_cancelled(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A comparison shows its progress; closing its screen cancels it (its worker ends), and
+    so does quitting: the application ends within a second."""
+    base = tree(SIMILAR).resolve()
+    raised: list[BaseException] = []
+    monkeypatch.setattr(Browser, "compare", until_cancelled("compare", raised))
+    shown: list[tuple[str, list[list[str]]]] = []
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        screen = await tree_view(pilot)
+        await app.show_in_tree(entry_at(screen.browser, base / "r" / "a"))
+        await pilot.press("m", "down")  # b, the next one by size.
+        for _ in range(2):
+            await pilot.press("d")
+            differences = await showing(pilot, DifferencesScreen)
+            summary = differences.query_one("#diff-summary", Static)
+            await until(pilot, lambda: "12 of 34" in text_of(summary))  # pylint: disable=W0640
+            shown.append(
+                (text_of(summary), cells(differences.query_one("#differences", PagedTable)))
+            )
+            if not raised:
+                await pilot.press("escape")  # Closing the screen cancels its comparison.
+                await until(pilot, lambda: len(raised) == 1)
+                await showing(pilot, TreeScreen)
+        await pilot.press("q")
+
+    app = TuiApp(str(scanned(base, ["r"])))
+    assert run_app(app, scenario) < 1  # Quitting cancels the second one.
+    assert [type(error).__name__ for error in raised] == ["_Cancelled", "_Cancelled"]
+    assert shown == [("Comparing the two directories: pass 2: 12 of 34…", [])] * 2
+
+
 # JUMPS AND OUTSIDE INTERACTIONS ###############################################
 
 
@@ -2073,7 +2618,8 @@ def test_keys_panel(tree: TreeBuilder) -> None:
 
 def test_footers_fit_80_columns(tree: TreeBuilder) -> None:
     """The keys shown at the bottom of every view, and of every screen pushed on a view, fit in
-    80 columns (the keys of the views ``2`` to ``4`` are shown as one, ``1-4``)."""
+    80 columns (the keys of the views ``2`` to ``5`` are shown as one, ``1-5``, and so are
+    ``m`` and ``d``)."""
     base = tree(GROUPS).resolve()
     catalog = scanned(base, ["r"])
     app = TuiApp(str(catalog), rules=GROUPS_RULES)
@@ -2090,6 +2636,7 @@ def test_footers_fit_80_columns(tree: TreeBuilder) -> None:
         ("enter", GroupScreen),
         ("4", RedundantScreen),
         ("enter", RedundantDirectoryScreen),
+        ("5", SimilarScreen),
     ]
 
     async def scenario(pilot: Pilot[Any]) -> None:
@@ -2100,10 +2647,13 @@ def test_footers_fit_80_columns(tree: TreeBuilder) -> None:
         await pilot.press("3", "escape", "tab")  # A field of the groups.
         await pilot.pause()
         footer("field", pilot.app.screen)
+        await pilot.press("escape", "2", "escape")  # The tree, "where else" closed.
+        await pilot.press("m", "down", "d")  # B marked, compared with A.
+        footer("DifferencesScreen", await compared(pilot))
         await pilot.press("q")
 
     run_app(app, scenario)
-    assert len(seen) == 8
+    assert len(seen) == 10
     assert all(right <= 80 for right, _ in seen.values()), seen
 
 

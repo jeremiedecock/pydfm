@@ -1873,7 +1873,7 @@ priorities (integrity, then scale, then comfort).
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
 | **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; done on 2026-12-01, its optional step 4b.4 included) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; the cache directories of `CACHEDIR.TAG` (`ignore_cache_tags`) as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
-| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; steps 5a.1 (the browsing layer), 5a.2 (the skeleton of the application: the command, the load, the overview, the paged lists) and 5a.3 (the tree browser, "where else is this?", copying and opening) done on 2026-12-01, step 5a.4 (the duplicate groups, the redundant directories and the jumps between views) on 2026-12-02. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
+| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; steps 5a.1 (the browsing layer), 5a.2 (the skeleton of the application: the command, the load, the overview, the paged lists) and 5a.3 (the tree browser, "where else is this?", copying and opening) done on 2026-12-01, steps 5a.4 (the duplicate groups, the redundant directories and the jumps between views) and 5a.5 (the similar directories and the differences, marks included) on 2026-12-02. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
 | **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
@@ -2252,7 +2252,7 @@ the containment property of the oracle holds (no `xfail` left).
     entry); `where` does not report the contents of a directory found nowhere else yet.
 
 **Phase 5a: the TUI (specified on 2026-11-29, step 5a.0; steps 5a.1 to 5a.3 done on
-2026-12-01, step 5a.4 on 2026-12-02, their statuses after the steps; steps 5a.5 and 5a.6 to
+2026-12-01, steps 5a.4 and 5a.5 on 2026-12-02, their statuses after the steps; step 5a.6 to
 do).** What it
 shows is in 2.7; how it is built is specified below, in steps that each fit one session and end
 with all checks passing (`just lint`, `just mypy`, `just test`, `just deb`), this plan updated.
@@ -3010,6 +3010,103 @@ directories, and the jumps between views, as specified above. 391 tests (12 new)
   render of a page by Textual (60 to 80 ms at 120 × 40) and the one `Moved` per row filled
   (see *Measured*) are left to the measurements of 5a.6.
 
+**Status of step 5a.5 (done, 2026-12-02).** The similar directories and the differences,
+marks included, as specified above. 400 tests (9 new), about 175 s.
+- *Code:*
+  - `tui.py`: `SimilarScreen` (the mode `similar`, key `5`): the pairs of similar directories
+    of `Browser.similar()`, by bytes in common, each on two lines (A, then B): Alike, Shared
+    (the bytes, then the files), In other (the share of the bytes of each directory found in
+    the other one), the side and the directories (` (incomplete)` and ` (not mounted)` after
+    a path); fields above the list: the minimum similarity (a percentage, empty: 50%), the
+    minimum size of both directories (the syntax of `parse_size()`, empty: that of the
+    selection) and the limit (empty: 50, 0: all of them); searched in a worker when the view is
+    first shown, then whenever Enter applies the fields (a search running for other values
+    cancelled; a new limit only slices the pairs found, as the CLI does), its progress on the
+    line above the list; Escape cancels it ("Search cancelled", Enter in a field searches
+    again); an invalid value is refused by a notification naming the field. Enter on a pair:
+    `DifferencesScreen` (pushed on the view; Escape leaves its field, then returns): the two
+    directories as rows naming their entries (Side, Size, Files, Mounted, Notes `incomplete`
+    and `+N ignored`, Directory), the bytes in common and identical at the same paths (as
+    `pydfm diff`, and whether some contents are not known), the field of the kind of change
+    (all, renamed, modified, only in A, only in B, unknown, each with its number), then the
+    differences (Change, Size, In A, In B: their paths in each directory), compared in a worker
+    (its progress shown; closing the screen or quitting cancels it). The keys of an entry act
+    on the path in A of a difference (else in B); `b` switches to B (else A), the label of the
+    column acted upon marked `•`. The marks: `m` on a row naming a directory marks it for a
+    diff (named in the title of every view, cropped by its beginning: `_TitleLine`), `d` on
+    another directory shows what differs between the marked one (A) and it (B), refused without
+    mark, on anything but a directory, on the marked directory and when one is inside the other
+    (a notification says why), `M` clears the mark (`TuiApp.mark`, `mark_directory()`,
+    `diff_with_mark()`, `clear_mark()`). `_Fields`, the base of the screens with fields (Tab,
+    Escape leaving a field, the line describing the field), extracted from `_Filtered`, which
+    keeps the filter by the directory of the tree. `PagedTable`: rows of `row_height` lines (Page
+    Up and Page Down move by the rows shown), several flexible columns sharing the width left,
+    each line of their cells cropped by its beginning. The footers: `1-5 Views`, and `m d Diff`
+    as one entry (`d` and `M` named in its tooltip).
+  - No change of the library: the browsing layer of 5a.1 answers `similar()`, `compare()` and
+    `differences()`.
+- *Tests:* `test_tui.py` (9 new, 62 in all): the similar view at 80 × 24 and 120 × 40
+  against `similar()` and `similar_to_json()` (two lines per pair, the names `[b]c` and `d\ne`
+  shown literally and escaped, the lines describing the pairs), Enter on a pair against
+  `compare()`; its fields (Tab, the printable keys typed into them, 75%, 1 KiB, a limit of 1
+  then 0 without a new search, the invalid values refused naming their field, Escape back to
+  the list); a search shown in progress, cancelled by Escape and by quitting (within a
+  second); the differences at both sizes (`m` then `d`, the mark in the title, the two
+  directories, the bytes in common and identical, each kind of change against
+  `comparison_to_json()`), their keys (`b` then `t` landing on the path in B, Enter on a
+  directory only in A, Escape leaving the field then closing the screen), the marks (`m` on a
+  file, `d` without mark, on a file, on the marked directory, inside it and above it, `M`
+  twice, the mark in the title of another view), a comparison cancelled by closing its screen
+  and by quitting; the footers of the similar view and of the differences within 80 columns.
+  Four deliberate mutations (`b` without effect on the side acted upon, a limit of 0
+  showing no pair, `d` accepting a directory holding the marked one, the lines of a cell
+  cropped as one text) are each caught.
+- *Measured* (the realistic tree of `test_scale.py` at 10⁶ files: 1.03·10⁶ entries, 409 similar
+  pairs; 120 × 40, headless): `similar()` 0.37 to 0.51 s; the view shows its pairs 1.0 to
+  1.2 s after `5` the first time (the view made, the search in its worker; 0.3 s when the
+  pairs are kept); the first page of 50 pairs is filled in 16 to 17 ms; a page of 200 pairs
+  (the query and its 200 rows of two lines filled) 63 to 70 ms, half of it building the cells
+  (Rich texts: 31 ms), then Textual's rendering and the messages of the fill 117 to 146 ms
+  more, of which 4.5 ms for the 200 lines describing the row (the groups, measured the same
+  way: 36 to 41 ms, then 144 to 199 ms); a move within the page 0.9 ms. The differences of a
+  pair (two directories of 30 files, 33 differences) are shown 0.33 s after Enter, of which
+  `compare()` 6 to 10 ms (0 ms once kept) and the filling of the differences 6 ms: on a small
+  tree, pushing the screen of the differences takes 0.09 to 0.12 s and its comparison shows
+  0.05 s later, pushing "where else" 0.06 to 0.13 s, costs of Textual left to the
+  measurements of 5a.6, as its first render of a page.
+- *Checked:* `just lint`, `just mypy`, `just test` (400 tests), `just deb -d` (as in 5a.2).
+- *Choices made within the plan (to confirm):*
+  - the similar view searches with the default values when first shown (50%, the minimum size
+    of the selection, 50 pairs) rather than waiting for Enter in a field: the search runs in a
+    worker, cancellable;
+  - the fields of the similar view are empty by default, their placeholders showing the values
+    used, as the minimum size of the groups; its minimum size may go below that of the
+    selection (the minimum size of the pairs, as `pydfm similar --min-size`, not a filter of
+    the groups loaded);
+  - the list of the pairs is emptied while a search runs, and stays empty after a search
+    cancelled ("Search cancelled"), rather than showing the pairs of other values;
+  - the rows of the pairs name no entry (as the rows of the groups): Enter opens their
+    differences, whose two directories name their entries; the files in common on the second
+    line of Shared; the line describing a pair gives each directory on a line;
+  - the differences: Size is that of the entry in A when there is one, else in B (a modified
+    file: in A, both sizes in the line under the list), blank for an unknown entry, a symbolic
+    link or a special file; the paths are relative to the directories compared (`.`: a
+    directory compared whose own contents are not known); `b` acts on the list of the differences only (the two
+    directories name their own entries), its side marked `•` in the label of its column;
+  - the mark is shown in the title of the views (cropped by its beginning), not in the rows of
+    the tree; `M` works on any view, not only on a row naming an entry; `d` keeps the mark
+    (several comparisons with it) and compares whatever the states of the directories, as
+    `pydfm diff` (an incomplete one on its known part, an unreadable one as unknown); the
+    notifications never name a path (markup), the title does;
+  - the footers: `m` and `d` as one entry `m d Diff` (`d` and `M` system keys, named in its
+    tooltip), `o Open` shown in the keys panel only, and `t` described as "Tree" instead of "In
+    tree", so that every footer keeps within 80 columns (the differences: 78).
+- *Residual limits:* a search of the similar directories, and a comparison, are cancelled at
+  their next progress report (their operations in C report nothing while they run: not
+  measured at 10⁷ entries, with the measurements of 5a.6); the comparisons are kept for the last 4 pairs (`KEPT_RESULTS`): a fifth one opened again is
+  computed again; the line describing a pair holds two lines of paths, cut beyond 4 lines with
+  very long paths at 80 columns.
+
 ## 3. Prospective: Changes of Technical Stack
 
 Reference point: the *corrected* Python version of section 2 (I/O funnel, device-aware
@@ -3201,10 +3298,11 @@ status of phase 4), to be confirmed by the developer.
    same day, its steps 4b.2 (the analysis), 4b.3 (the interfaces) and 4b.4 (`CACHEDIR.TAG`) on
    2026-12-01 (statuses at the end of 2.3.10). Steps 5a.1 (the browsing layer, without Textual),
    5a.2 (the skeleton of the Textual application) and 5a.3 (the tree browser and "where else is
-   this?") done on 2026-12-01, step 5a.4 (the duplicate groups, the redundant directories and
-   the jumps between views) on 2026-12-02 (statuses in 2.10, after the steps of phase 5a).
-   Next: step 5a.5 (the similar directories and the differences, marks included), one session
-   per step.
+   this?") done on 2026-12-01, steps 5a.4 (the duplicate groups, the redundant directories and
+   the jumps between views) and 5a.5 (the similar directories and the differences, marks
+   included) on 2026-12-02 (statuses in 2.10, after the steps of phase 5a). Next: step 5a.6
+   (the finish: Debian packaging, man page, README, `CLAUDE.md`, the measurements of the exit
+   criterion), one session per step.
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 
