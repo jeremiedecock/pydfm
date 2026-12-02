@@ -52,8 +52,12 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
   differences and "where else is this?"; steps 5a.1 to 5a.6 done), whose exit criterion is not
   met yet (at 10⁷ files, a few interactions take 0.1 to 0.35 s and a quit during the load up to
   2.6 s: the status of step 5a.6 in `PLAN.md`, with proposals) nor measured on the developer's
-  largest catalog (on the host: `benchmarks/tui.py`); next: the developer's decisions on these,
-  then phase 5b, the web UI). Published on PyPI as `pydfm`
+  largest catalog (on the host: `benchmarks/tui.py`); next: phase 6, the safe actions (plans
+  verified against the catalog, then applied by moving entries to the Trash or a quarantine
+  directory after a byte comparison with a surviving copy, journaled and undoable), specified
+  in step 6.0 of `PLAN.md` (its answers to be confirmed by the developer), from its step 6.1
+  (the tests first), then phase 5b, the web UI (decision 15 of `PLAN.md`), the developer's
+  decisions on the open points of phase 5a remaining open meanwhile). Published on PyPI as `pydfm`
   (only the 3.0 development versions of 2016 so far; release procedure in `docs/developer.rst`),
   source on GitHub
   (`jeremiedecock/pydfm`, branch `master`). MIT license.

@@ -1874,9 +1874,9 @@ priorities (integrity, then scale, then comfort).
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
 | **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; done on 2026-12-01, its optional step 4b.4 included) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; the cache directories of `CACHEDIR.TAG` (`ignore_cache_tags`) as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
 | **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; steps 5a.1 (the browsing layer), 5a.2 (the skeleton of the application: the command, the load, the overview, the paged lists) and 5a.3 (the tree browser, "where else is this?", copying and opening) done on 2026-12-01, steps 5a.4 (the duplicate groups, the redundant directories and the jumps between views), 5a.5 (the similar directories and the differences, marks included) and 5a.6 (the packaging, the documentation, the measurements on the synthetic tree) on 2026-12-02. Exit criterion not met yet (status of step 5a.6: 9 interactions of 44 over 0.1 s at 10⁷ files, a quit during the loading of the snapshots 2.6 s), and not measured on the developer's largest catalog (`benchmarks/tui.py`, on the host). | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
-| **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
-| **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
-| **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
+| **6. Safe actions** (decided on 2026-12-02: before 5b, decision 15; specified the same day, step 6.0: the specification and its steps 6.1 to 6.7 after the statuses of phase 5a, its answers to be confirmed by the developer) | Planner (rules + independent verifier, I8), journal and undo, Trash/quarantine; atomic units never acted upon partially, kept paths and patterns, volatile places (A12), cleaning plans of ignored entries (2.3.10); optional MILP optimizer (step 6.7). Reflink deduplication moved to phase 7, with the hard links (proposed in step 6.0). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit (made precise in step 6.0). |
+| **5b. Web UI** (after phase 6, decision 15) | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
+| **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, the space-sharing actions (reflink deduplication and hard links, proposed in step 6.0), Rust scan engine if the measurements call for it. | | |
 
 The documentation (H3) is updated at the end of every phase; the README gets its usage section
 and an explanation of the detection algorithm with phase 1.
@@ -3258,6 +3258,442 @@ nor of the tests (400 tests).
   and the configuration of `pydfm tui`, as it does, and writes nothing; `--size` for the size
   of the terminal used), then `--quit-at 30`; the output to paste here.
 
+**Phase 6: the safe actions (specified on 2026-12-02, step 6.0; the answers proposed below are
+to be confirmed by the developer).** What the actions must guarantee is in I8 (2.1), 2.3.5,
+2.3.7 and 2.3.10; how they are built is specified below, in steps that each fit one session and
+end with all checks passing (`just lint`, `just mypy`, `just test`, `just deb`), this plan
+updated. A different answer to one of the questions below changes the steps named with it.
+
+*Prerequisite:* none. Steps 6.1 to 6.6 need no new package, and the solvers of the optional step
+6.7 are already in both devcontainers.
+
+*Principles.*
+- **pydfm never deletes anything.** An action moves one entry, a file or a whole directory, to a
+  *holding area* on its own mount, the Trash or a quarantine directory, by one atomic rename
+  (decision 3): the space is freed when the user empties them, and until then everything can be
+  put back (`pydfm undo`). No `unlink`, no copy across file systems.
+- **Three independent gates.** A *planner* proposes the victims; the *verifier* proves the
+  invariants below on the plan as a whole, from the catalog (and the small files of V3), and no
+  plan is stored or applied without it, whatever made it (a planner, the optimizer of 6.7, the
+  paths given by the user); the *apply* checks again on disk, right before each action, every
+  fact that the proof uses (the victim and its subtree as scanned; a surviving copy as scanned,
+  with the same bytes: I8), and skips an action whose facts changed. Plans are reviewed (`pydfm
+  plan`, which acts on nothing) and approved (`pydfm apply`) on the command line.
+- **The catalog may under-estimate the copies, never over-estimate them:** the apply removes
+  the entries that it moves from their snapshots; an undo puts them back on disk and asks for a
+  rescan.
+
+*The invariants of a plan* (the rules of the verifier; the oracle of the tests checks them by
+brute force). The *contents* of a victim are those of the containment (2.3.5): the classes of the
+leaves inside it (regular files, empty ones included, symbolic links, special files, empty
+directories), every atomic unit inside it as one content (nothing strictly inside a unit is a
+content), and none of its ignored entries. A copy is *valid* when it is complete and verified
+(its state `ok` or `empty`), not ignored, neither in a volatile place nor in a holding area, and
+on a root mounted at its path.
+- **V1, never the last copy:** every content of every victim keeps a valid copy outside all the
+  victims, its *survivor*; a hard link of the same inode outside the victims is one (the data
+  stays).
+- **V2, units whole:** no victim lies strictly inside a unit; a victim that is a unit keeps an
+  identical unit (relation N: V1 for its class) and is not a version-control unit (the built-in
+  rules: one leaves only with its parent directory, a `.git` without its working tree being a
+  broken checkout).
+- **V3, references between units:** no unit outside the victims refers into one: Git's
+  `objects/info/alternates`, the `gitdir:` of a `.git` file and `worktrees/*/gitdir`,
+  Mercurial's `sharedpath` (the known limit of 2.3.10), read on disk (small files, with the
+  checks of I5) when the plan is made and again when it is applied; the units of the roots not
+  mounted cannot be read, and the plan says how many there are.
+- **V4, kept and volatile:** no victim matches a keep pattern, lies inside an entry matching one,
+  or holds one (the kept paths and patterns of 2.3.10); none is, lies in or holds a volatile place
+  (ignored ones aside) or a holding area.
+- **V5, completely known:** every victim of a `remove` or `dedupe` plan was listed completely by
+  its scan (no directory unreadable, no mount point, alias or excluded entry inside it, its
+  ignored entries included: the fast way of 2.3.10, `node_modules/` excluded and ignored, makes
+  the directories holding it undeletable by pydfm), and, its ignored entries aside, every entry
+  inside it is known (none unreadable, vanished or changed during the scan) and verified (no file
+  never hashed); it is not ignored itself (that is cleaning, V7) nor a mount point, and its root
+  is mounted.
+- **V6, top-most:** no victim lies inside another (a path given inside another one is dropped,
+  and said).
+- **V7, cleaning:** the victims of a cleaning plan are top-most entries matching the ignore rules
+  of the plan (not the directories ignored for holding only ignored entries), each listed
+  completely by its scan and on a mounted root (as in V5), neither inside nor holding a unit, and
+  passing the sanity check of its rule when it has one (2.3.10): a `__pycache__/` holds only
+  `*.pyc` files whose source `../NAME.py` exists, a `NAME.py[co]` has its `NAME.py` beside it, a
+  cache directory of `CACHEDIR.TAG` still holds a valid tag. V1 and V2 do not apply (ignored
+  entries are no contents and no copies), V3, V4, V6 and V8 do.
+- **V8, holding areas:** every victim has a holding area on its own mount (below), which the code
+  of the holding areas checks when the plan is made and when it is applied.
+
+*The questions of decision 15, settled (proposed answers, to be confirmed by the developer):*
+1. **A copy on an unplugged volume: confirmed, it is no survivor.** A survivor is on a root
+   mounted at its path when the plan is made (V1) and when it is applied (its bytes compared with
+   the victim's: I8, decision 13). An unplugged backup disk may have rotted or changed since its
+   scan, precisely the case where its copy would become the last one; the catalog is never a
+   proof (I6); and plugging the disk in once per cleanup is cheap. The plans count what they
+   leave out for this reason, by volume ("plug in VOLUME to plan N more entries, SIZE"). To
+   revisit once inventories can be checked for bit rot (`pydfm verify`, 2.7, not planned yet): a
+   volume checked recently could then count.
+2. **Reflink deduplication: moved to phase 7**, with the hard links (I8, "on explicit request").
+   Both are *space-sharing* actions, which keep every path but make it share its data with
+   another one (shared extents, copied on write; or a shared inode, whose later edits change
+   every path), a kind of plan of their own (no holding area; undoing one writes the data again,
+   which needs the space freed). Reflinks do not exist on ext4, the file system of the
+   developer's volumes (decision 1), and cannot be tested in the devcontainer (no btrfs or XFS
+   mount, no root to make one): in phase 7, a CI job on the virtual machine of the runner (root
+   there) can mount an XFS loop file. Phase 6 needs neither for its exit criterion.
+3. **The MILP optimizer: step 6.7, optional** (as 4b.4), once the exit criterion is met with the
+   greedy plans and these plans have been used on the developer's data: a dedupe plan reports the
+   candidates refused because the copies of some of their contents all went with other victims,
+   the sign of the overlapping backup sprawl where the optimizer pays (there the greedy plan
+   frees 7 to 28 % less than the best one found, against 0.3 % on tree-shaped duplication:
+   2.3.9). Then the comparison of HiGHS and CBC on the dense-sprawl instances (2.3.7), and an
+   option `--optimize SECONDS` of the dedupe plans, whose plans the verifier checks as any other;
+   the solver a `Suggests` of the `.deb`, imported by that option only.
+4. **Where a plan is approved: on the command line only** (`pydfm plan`, `plans`, `apply`,
+   `undo`). The TUI stays read-only (`query_only`, nothing written: its integrity surface and its
+   tests unchanged), and helps choose the victims: `c` copies a path for `pydfm plan remove`. A
+   plan builder in an interface (victims marked, the verifier's answer shown as they are) comes
+   with the web UI (2.7, phase 5b), over the planning API of the library, then in the TUI if
+   wanted.
+
+*Further choices of this specification (to be confirmed):*
+5. **Holding areas:** the Trash by default (the freedesktop.org specification, below), which the
+   user knows and restores from in any file manager; a quarantine directory where the Trash
+   cannot be used (the top directory of a mount not writable by the user and without an
+   administrator's `.Trash`, as often for the internal disks of `fstab`), or for every victim
+   (`--holding quarantine`). A victim with neither on its own mount is refused (V8).
+6. **One list of kept patterns** (`[actions] keep`, `--keep`; the syntax of the rules) for both
+   the reference roots of I8 and the kept paths and patterns of 2.3.10 (a reference root is a
+   kept path): a kept entry is never a victim, nor is any directory holding one, and its copies
+   are the first survivors chosen.
+7. **Volatile places (fixes A12)**, built in and always in effect: every trash directory
+   (`$XDG_DATA_HOME/Trash`, and `.Trash` and `.Trash-*` at the top directory of every mount), the
+   quarantine directories, `/tmp`, `/var/tmp`, `$XDG_CACHE_HOME`, the cache directories of
+   `CACHEDIR.TAG` (where the scans read the tags), the snapshot directories (named `.snapshots`,
+   `timeshift` or `.zfs`); `[actions] volatile` and `--volatile` add patterns (rotating backups,
+   such as rsnapshot's). Their copies are never survivors, and nothing in them is a victim. The
+   reports keep counting every copy: an analysis proposes no deletion (the witnesses of a
+   redundant directory show where its copies are, in the Trash as elsewhere).
+8. **Plans are stored in the catalog** (schema version 4) **and short-lived:** a plan relies on
+   the snapshots it was made from (its *basis*: the scan of every root analyzed), and is
+   *outdated* as soon as one of them changes (a scan, a `forget`, another plan applied) but by
+   its own actions; `pydfm apply` then refuses it ("make it again"). The survivors are not
+   stored: the apply finds them again in the same basis. A plan is never read from a file
+   (`--json` is an output).
+9. **A plan analyzes the whole catalog** (as `where`): the survivors may be anywhere; its paths
+   only choose its victims.
+10. **`st_nlink` recorded** by the scan (regular files), so that the bytes freed are exact per
+    inode: an inode with links outside the analysis frees nothing (the residual limit of 5a.0,
+    `freed` in the report and the TUI included; the recoverable bytes of the groups stay an
+    upper bound, phase 1). The snapshots made before version 4 do not know it, and the plans say
+    so.
+11. **A `remove` plan is all or nothing:** when the paths given cannot all go, no plan is made,
+    and every violation is reported (each content whose valid copies would all go, with the
+    victims holding them), rather than a part of the request dropped.
+12. **Approval:** `pydfm apply PLAN` shows the summary of the plan and asks for `yes` on a
+    terminal (`--yes` for scripts; without either, refused); `--check` makes every check and
+    comparison of the apply but moves and writes nothing (the dry run of I8 on disk, `pydfm
+    plan` being the dry run over the catalog).
+13. **What a victim loses besides its data is reported, not compared:** its name and organization
+    when its survivors have others (relation N against C: "kept under other names"), and its
+    metadata (modes, owners, times, extended attributes: relation M of 2.3.1, never compared).
+    Among equivalent survivors, the oldest file (`mtime_ns`) is kept, most likely the original.
+14. **No `--paranoid` analysis** (I4): the bytes are compared where it matters, right before each
+    action.
+
+*Facts checked (scratch, 2026-12-02):*
+- The Trash specification 1.0 (2014-01-02, https://specifications.freedesktop.org/trash/latest/):
+  the home trash `$XDG_DATA_HOME/Trash` for the files of its file system; for another mount,
+  `$topdir/.Trash/$uid` when the administrator's `$topdir/.Trash` has the sticky bit and is not a
+  symbolic link (`$uid` created at once when missing), else `$topdir/.Trash-$uid` (created at
+  once when missing); when neither can be used, the implementation trashes into the home trash
+  (a copy, across file systems) or refuses, and never erases without confirmation. The info file
+  `info/NAME.trashinfo` comes first, created with `O_EXCL` (another name when taken), then the
+  entry is moved to `files/NAME`; `[Trash Info]`, `Path=` (the bytes of the path escaped as in
+  URLs, RFC 2396; relative to `$topdir` in a top directory trash, absolute only in the home
+  trash), `DeletionDate=YYYY-MM-DDThh:mm:ss` in local time; a name in `files/` never gives the
+  original path (the info file does); `directorysizes` is an optional cache.
+- `os.rename()` silently replaces an existing file; `renameat2(..., RENAME_NOREPLACE)` (glibc
+  2.41, through `ctypes`) fails with `EEXIST` instead, and takes directory descriptors
+  (`os.rename()` takes descriptors, but no flags).
+- Moving a directory to another parent needs write permission on the directory itself (its
+  `..`): `EACCES` for a directory of mode 0555, which can still be renamed in place.
+- A rename between two mounts of one file system (a bind mount: the same `st_dev`) fails with
+  `EXDEV`: a holding area must be on the victim's mount, not only on its file system.
+- `python3-highspy` 1.10.0, `python3-pulp` 2.7.0 with `coinor-cbc` 2.10.12 (`PULP_CBC_CMD`) and
+  `python3-scipy` 1.15.3 are in both devcontainers (for 6.7).
+
+*Holding areas (`src/pydfm/actions.py`).*
+- *Trash:* the home trash for the victims on the mount of `$XDG_DATA_HOME/Trash`, otherwise the
+  trash of the top directory of the victim's mount (its mount point, from
+  `/proc/self/mountinfo`), as the specification says (the directories created with mode 0700,
+  opened without following symbolic links, owned by the user); never the home trash by a copy;
+  a read-only mount has none. The info file first, then the move; `directorysizes` not
+  maintained (an optional cache: to add if a file manager shows wrong sizes). The user empties
+  the Trash (a file manager, `gio trash --empty`, `trash-empty`).
+- *Quarantine:* `[actions] quarantine`, directories owned by the user, each serving the victims
+  of its own mount: a victim goes to `QUARANTINE/PLAN/PATH`, `PATH` its path from the mount point
+  (the directories created with mode 0700), so that the layout alone says where it came from;
+  emptied by the user (`rm -r QUARANTINE/PLAN`).
+- The holding area of every victim is found when the plan is made (the plan names it, and the
+  directories it will create) and again when it is applied. The tests give their own (`Areas`):
+  no test touches a real trash.
+
+*Plans (`src/pydfm/plan.py`) and the verifier (`src/pydfm/verify.py`).* Plain data over an
+`Analysis` (the index of each entry in `analysis.tree`, as in the browsing layer), computed in
+O(N) passes with progress (phases `plan` and `verify`), cancellable as the analysis is. The
+verifier imports nothing of the planners: it judges the entries of the victims alone, from the
+classes, the class index and the masks of the analysis, and returns every violation found, not
+only the first.
+
+    @dataclass(frozen=True)
+    class Roles:
+        keep: tuple[str, ...] = ()        # never victims, nor the directories holding them
+        volatile: tuple[str, ...] = ()    # added to BUILTIN_VOLATILE
+        holding: str = "trash"            # or "quarantine"
+        quarantine: tuple[str, ...] = ()  # one directory per mount
+
+    @dataclass(frozen=True)
+    class Victim:
+        entry: int                        # in analysis.tree
+        path: str
+        kind: str
+        size: int                         # its regular files, the ignored ones included
+        files: int
+        freed: int                        # the inodes all of whose st_nlink links go
+        ignored: int                      # its ignored entries, which go with it
+        ignored_bytes: int
+        witnesses: tuple[Witness, ...]    # where its survivors are (as in 2.3.5)
+        names_differ: bool                # some contents kept under other names
+        holding: str                      # where it goes
+
+    @dataclass(frozen=True)
+    class Refusal:                        # a victim refused, or a candidate left out
+        entry: int
+        path: str
+        rule: str                         # V1 ... V8
+        detail: str                       # the content, unit, pattern or volume concerned
+
+    @dataclass(frozen=True)
+    class Plan:
+        kind: str                         # remove, dedupe or clean
+        victims: tuple[Victim, ...]       # in the order of application (preorder)
+        refused: tuple[Refusal, ...]
+        freed: int
+        rules: Rules
+        roles: Roles
+        basis: tuple[Basis, ...]          # every root analyzed: its catalog id, scan, times
+        waiting: tuple[Waiting, ...]      # what each unplugged volume would allow
+
+    # pydfm.plan
+    def plan_remove(analysis, paths, roles, *, hooks=NO_HOOKS) -> Plan: ...
+    def plan_dedupe(analysis, directories, roles, *, min_size=1, hooks=NO_HOOKS) -> Plan: ...
+    def plan_clean(analysis, directories, roles, *, ignore_rules=None, hooks=NO_HOOKS
+                   ) -> Plan: ...                       # ignore_rules: those asked (V7)
+    # pydfm.verify
+    def verify(analysis, kind, victims, roles, *, ignore_rules=None, hooks=NO_HOOKS
+               ) -> tuple[Refusal, ...]: ...            # () when accepted
+    def survivors(analysis, victims, roles, entry) -> Sequence[int]: ...
+    # pydfm.actions (plan: its number in the catalog)
+    def apply(catalog, plan, *, areas=DEFAULT_AREAS, check=False, hooks=NO_HOOKS) -> Outcome: ...
+    def undo(catalog, plan, paths=(), *, areas=DEFAULT_AREAS, hooks=NO_HOOKS) -> Outcome: ...
+
+- `plan_remove()`: the victims are the entries at the paths given (V6 applied); the plan is made
+  only if `verify()` accepts it, otherwise its refusals are the violations (question 11).
+- `plan_dedupe()`: the candidates are the top-most entries inside the directories given that are
+  neither kept, volatile, ignored nor inside a unit, complete and verified, freeing at least
+  `min_size` bytes, and all of whose contents have a valid copy outside them (the containment of
+  2.3.5 counted over the valid copies only); greedy, as in 2.3.7: by decreasing bytes freed (ties:
+  the copy least preferred as a survivor first), a candidate is accepted when every content that
+  it holds keeps a valid copy outside the victims accepted so far (the valid copies of each
+  content counted, the count decreased by each victim accepted), and a candidate refused is
+  replaced by its children that are candidates; then `verify()`. Its refusals list the candidates
+  left out, with the contents whose copies all went with other victims (question 3).
+- `plan_clean()`: the top-most entries matching the ignore rules asked (every one in effect by
+  default) inside the directories given, with V7.
+- `survivors()`: the valid copies of the contents of an entry outside the victims, the preferred
+  first: the kept ones, then those outside the directories of the plan, then the oldest file,
+  then the first in preorder.
+
+*The catalog (schema version 4, migrated from 3 by the first command opening it for writing).*
+`node.nlink` (the `st_nlink` of a regular file; NULL in the snapshots made before), and the plans
+with their journal:
+
+    CREATE TABLE plan (
+        id INTEGER PRIMARY KEY,
+        created_ns INTEGER NOT NULL,
+        kind TEXT NOT NULL,          -- remove, dedupe or clean
+        status TEXT NOT NULL,        -- proposed, applying, applied, partial, undone, outdated
+        request TEXT NOT NULL,       -- JSON: the paths, options, rules and roles, the version
+        basis TEXT NOT NULL,         -- JSON: every root analyzed, with its scan and times
+        summary TEXT NOT NULL        -- JSON: the counts and bytes
+    ) STRICT;
+    CREATE TABLE action (
+        plan_id INTEGER NOT NULL REFERENCES plan (id),
+        position INTEGER NOT NULL,   -- the order of application
+        volume_id INTEGER NOT NULL REFERENCES volume (id),
+        fs_path BLOB NOT NULL,       -- the victim, in its file system
+        kind INTEGER NOT NULL,
+        ino INTEGER NOT NULL,
+        parent_ino INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        freed INTEGER NOT NULL,
+        status TEXT NOT NULL,        -- planned, moving, moved, skipped, restoring, restored
+        holding BLOB,                -- where it goes, or went, in the same file system
+        detail TEXT,                 -- why it was skipped, or not restored
+        done_ns INTEGER,
+        PRIMARY KEY (plan_id, position)
+    ) STRICT, WITHOUT ROWID;
+
+The `action` rows are the journal: `synchronous = FULL` on the connection of an apply or an undo
+(2.5); one apply or undo at a time per catalog (an advisory lock on a file beside it, which the
+system releases if the process dies, excluded from the scans as the files of the catalog are).
+`pydfm plan`, `apply` and `undo` write to the catalog, besides `scan` and `forget`; `plans`
+reads it, as `report` does.
+
+*The apply (`actions.apply()`, `pydfm apply`).*
+1. A plan is applied when it is `proposed`, or `applying` or `partial` (an interrupted or
+   partial apply resumes), and its basis unchanged but by its own actions (otherwise refused:
+   outdated); its analysis is loaded again (the same rules), and its remaining victims verified
+   again.
+2. The victims go by batches (1,000 at most, or about two seconds of work), in the order of the
+   plan: the actions of a batch are marked `moving`, with the names chosen in their holding
+   areas, in one synchronous commit; then, for each victim:
+   1. its path is opened one directory at a time (`O_DIRECTORY | O_NOFOLLOW`): from the mount
+      point to the root of its snapshot, directories of the same device; below, each one checked
+      against the snapshot (kind and inode); its parent is kept open, so that no symbolic link or
+      replaced directory on the way is followed afterwards;
+   2. its subtree is walked as the scan walks it (`scandir` of a descriptor, one `lstat` per
+      entry): every entry of the snapshot there and no other one, each of the same kind, inode,
+      size, `mtime_ns` and `ctime_ns`, on the same device (no mount point); inside the entries
+      matching an ignore rule, only the kinds and the device (a cache rewritten since the scan
+      goes with its victim), a cache directory of `CACHEDIR.TAG` still tagged;
+   3. each of its contents is compared with a survivor, the first of `survivors()` still as in
+      its snapshot (opened the same way) whose data equal the victim's: two regular files
+      compared byte for byte, chunk by chunk, both checked as in I5 (`fstat` before and after:
+      the same state, the whole size read); a symbolic link by its target, a special file by
+      its type and device number, an empty file or directory by its `lstat`, a unit entry by
+      entry against the surviving unit; a hard link of the victim's inode by its inode alone;
+   4. it is moved: the info file of the Trash created under the name chosen (`O_EXCL`; another
+      one if taken meanwhile), then `renameat2(parent, name, holding, new_name,
+      RENAME_NOREPLACE)` between the two directory descriptors (where the file system refuses
+      the flag, `EINVAL`, the victim is skipped: never `os.rename()`).
+
+   Any check that fails skips the victim (its info file removed), with the reason: changed since
+   the scan, no survivor left as scanned, different bytes (reported apart: a digest collision or
+   a faulty read, never expected), permission denied, no holding area.
+3. The outcomes of the batch (`moved`, with the holding path, or `skipped`) and the removal of the
+   moved victims from their snapshots (their key ranges; a victim that is a root: the root
+   forgotten), with the time of the change in their roots (`updated_ns`, which outdates the
+   other plans), in one synchronous transaction.
+4. Progress (phase `apply`: the bytes compared, the victims done); Ctrl-C stops the comparison
+   running, ends the batch as in 3 and exits with 130, `pydfm apply PLAN` resuming. The plan
+   ends `applied` (every victim moved) or `partial` (some skipped: a plan made after a rescan may
+   take them). An action left `moving` by a crash or a power cut is settled by the next `apply`
+   or `undo` of its plan, from the disk: the victim at its path with its inode was not moved (an
+   info file created for it is removed); found at its holding path, it was (`moved`, its
+   snapshot updated); found nowhere, it is reported.
+
+The apply reads every byte of the victims and of their survivors (the price of I8: about twice
+the bytes of the victims); reading a survivor once for all the victims of its content in a batch,
+and the size of the chunks on a hard disk, are left to the step.
+
+*Undo (`actions.undo()`, `pydfm undo PLAN [PATH...]`).* The victims moved (those at the paths
+given, or all), in the reverse order: one still at its holding path (the same inode), whose
+original parent is still the same directory (`parent_ino`) and whose name is free, is moved back
+by `renameat2(RENAME_NOREPLACE)`, then its info file removed; journaled as the apply
+(`restoring`, then `restored`); reported: restored, already back (at its path with its inode:
+restored from a file manager), gone (the Trash emptied), blocked (its name taken, its parent
+gone). The undo works from the journal and the disk alone, whatever the catalog says; the entries
+restored stay out of the snapshots until rescanned (the copies under-estimated, never
+over-estimated), and it gives the directories to rescan (their files are read again: the renames
+changed their `ctime`).
+
+*Command line.*
+
+    pydfm plan remove [OPTIONS] PATH...
+    pydfm plan dedupe [OPTIONS] [--min-size SIZE] DIR...
+    pydfm plan clean [OPTIONS] [--rule RULE]... DIR...
+    pydfm plans [--json] [--all] [PLAN]
+    pydfm apply [--yes] [--check] PLAN
+    pydfm undo [--yes] PLAN [PATH...]
+
+`OPTIONS`: `--json`, `--all`, `--keep PATTERN`, `--volatile PATTERN`, `--holding
+trash|quarantine`, and the rules (`--ignore`, `--no-ignore`, `--ignore-cache-tags`, `--atomic`);
+`--rule` names an ignore pattern in effect, or `CACHEDIR.TAG` for the cache directories; every
+subcommand takes `--catalog` and `--config`, and the configuration gains `[actions]` (`keep`,
+`volatile`, `holding`, `quarantine`). The directories of `dedupe` and `clean` are required (`/`
+for everything): the scope of a plan that moves files is always explicit. `pydfm plan` prints
+the number of the plan, its holding areas (and the directories to create), its totals (victims,
+bytes freed, bytes kept by other links), its 50 largest victims by bytes freed (all with
+`--all`; every one in JSON), each with where its contents are kept, the names lost and the
+ignored entries going with it, what was left out and why, what waits for an unplugged volume,
+the scan times of its basis, and the command to apply it; `pydfm plans` lists the plans (number,
+kind, status, victims, bytes, date), or shows one with its journal. Exit statuses: `plan` 0 when
+there is nothing to do (no plan stored), 1 when a plan is stored, 3 when a `remove` plan is
+refused; `apply` and `undo` 0 when everything was done, 3 when some victims were skipped or not
+restored, 130 on Ctrl-C; 2 for a usage or internal error everywhere (an unknown or outdated plan,
+an apply without `--yes` nor a terminal).
+
+*Tests.* The oracle (`oracle.py`) gains the invariants by brute force over a `Forest`: the valid
+copies of each content outside a set of victims, the units and their references, the kept and
+volatile patterns, the holding areas, the bytes freed per inode. Properties (`test_plan.py`, on
+the trees of the properties of the rules, with hard links inside and outside the analysis
+(`st_nlink`), units referring to each other, volatile and kept directories, roots not mounted,
+unreadable entries): the verdict of `verify()` on any set of victims equals the oracle's (the
+same violations); every plan of the three planners is accepted; a dedupe plan is maximal (each
+candidate left out would break V1); the bytes freed are the oracle's; end to end, an accepted
+plan applied to the scratch trees, then rescanned, leaves every content of the original trees
+(their ignored entries aside) with a copy outside the holding areas, and an undo restores the
+trees (layout and contents). Scenarios (`test_actions.py`), with a change injected right before
+the move (hooks of the apply): a file of a victim rewritten with the same size and times (its
+bytes), appended, replaced by a symbolic link; a new entry in a victim; an ancestor replaced by
+a symbolic link; a survivor changed, deleted or replaced; the holding area replaced by a symbolic
+link, its name taken meanwhile; a mount inside a victim (`unshare -Urm`); interruptions at every
+point of a batch (a hook raising `KeyboardInterrupt`, a process killed), then the recovery; the
+Trash (info files, names taken, an administrator's `.Trash` with or without the sticky bit or as
+a symbolic link, `.Trash-$uid` created); permissions (a directory of mode 0555, a parent not
+writable); A12 (copies only in the Trash, a cache, a snapshot directory) as a regression test;
+the motivating cases of 2.3.10 (a clone's `.git` never alone, an exact copy of a whole project
+removed, a clone whose `.git` differs refused, alternates pointing into a victim); an orphan
+`.pyc` kept; survivors unplugged; the command line (the confirmation, `--yes`, `--check`, the
+statuses, an outdated plan).
+
+*Exit criterion, made precise:* the verdict of the verifier equals the oracle's on any trees and
+sets of victims, and every plan of the planners is accepted (also with several thousand examples
+each); on disk, no plan applied loses a content and every undo restores the trees, with the
+changes and the interruptions above injected; a dedupe plan of the 10⁷-file synthetic tree is
+made and verified in less time than its analysis.
+
+*Steps:*
+- *6.1 Tests first:* the oracle and the properties of the invariants, the scenarios, A12, all
+  `xfail` (strict, reason "phase 6") until the next steps make them pass; the API expected
+  through `support.py` (to adapt there if it differs, as in 4b.1).
+- *6.2 The facts and the verifier* (fixes A12): `st_nlink` (the scan, `Tree.nlink` for the files
+  with several links, `node.nlink`, the exact `freed` of the containment), the catalog schema
+  version 4 (its tables created), `Roles` and the volatile places, `verify.py` (V1 to V7,
+  `survivors()`, the references of V3 read on disk).
+- *6.3 The planners and the plans:* `plan.py` (remove, dedupe, clean), the holding areas found
+  (V8), the plans stored, `pydfm plan` and `pydfm plans` (text and JSON), `[actions]`.
+- *6.4 The apply:* `actions.py` (the Trash and the quarantine, the checks, the comparisons and the
+  moves), the journal, the snapshots updated, `pydfm apply` (`--check`, `--yes`, progress,
+  Ctrl-C); the rules of `CLAUDE.md` for the actions (never `pydfm apply` outside a scratch tree,
+  the holding areas of the tests).
+- *6.5 Undo and recovery:* `pydfm undo`, the actions left `moving` settled, the end-to-end
+  properties.
+- *6.6 Finish:* the man page (the plans, the holding areas, the volatile places, the warnings),
+  the README, `CLAUDE.md`, `CHANGES.rst`; the measurements (a dedupe plan of the 10⁷-file
+  synthetic tree: planner, verifier, memory; the apply on a scratch tree of 10⁵ files: bytes
+  compared and victims per second); the exit criterion checked.
+- *6.7 (optional) The MILP optimizer:* question 3.
+
+*Known limits, accepted:* between the last comparison and the move, a survivor rewritten in that
+instant is not seen (the victim is in its holding area, not lost); the units of the roots not
+mounted are not read for V3; a survivor inside a unit counts (2.3.10: a video kept by
+`.git/lfs/objects/`, which `git lfs prune` may remove; flagged in the plan); the metadata of the
+victims is never compared (question 13); a plan is as recent as its scans (the apply skips what
+changed: rescan, then plan again).
+
 ## 3. Prospective: Changes of Technical Stack
 
 Reference point: the *corrected* Python version of section 2 (I/O funnel, device-aware
@@ -3421,12 +3857,35 @@ per-file overhead of the interpreter becomes visible.
     patterns, phase 6, are for that), and a directory holding a `.git` is not a unit itself;
     cleaning comes only as plans of phase 6, over ignored entries. Phase 4b comes before step
     5a.1, with `CACHEDIR.TAG` as its last, optional step.
+15. **Phase 6 before phase 5b (2026-12-02).** The safe actions come before the web UI, as the
+    roadmap follows the priorities (integrity before comfort). Phase 6 relies only on finished
+    phases (the analysis, the catalog, and phase 4b, whose cleaning plans of ignored entries
+    2.3.10 already describes), whereas the web UI relies on phase 6 (its cleanup plan builder,
+    the security of a local server that can delete files: 2.7), and is thus specified with the
+    actions in place. The open points of phase 5a (the proposals of step 5a.6, the
+    measurements on the host) do not block phase 6. It starts with its specification (step
+    6.0, as 5a.0), in a session of its own, which settles the questions raised by this
+    decision, each with a proposed answer for the developer to confirm:
+    - a copy on an unplugged volume: I8 and decision 13 require comparing the bytes of each
+      victim with its surviving copy right before acting, so an inventoried copy on an
+      unplugged backup disk does not allow deleting the local one; to confirm, or to relax
+      (the digests of the catalog alone, stated in the plan);
+    - reflink deduplication (`FIDEDUPERANGE`): absent from ext4, the file system of the
+      developer's volumes (decision 1), and not testable in the devcontainer (no btrfs or XFS
+      mount, and no root to make one): in phase 6, or moved to phase 7;
+    - the MILP optimizer: in phase 6, with the comparison of HiGHS and CBC (2.3.7), or later
+      (the greedy plan is within 0.3 % of the optimum on tree-shaped duplication, 7 to 28 %
+      below the best solution on dense backup sprawl: 2.3.9);
+    - where a plan is approved: on the command line only (`pydfm plan`, `pydfm apply`), or
+      also in the TUI, which would no longer be read-only.
 
 **Still open:** the web UI (phase 5b) is to be written in Svelte (decision 9), whose build tools
 come from npm, not Debian: building the static files at development time and shipping only
 the result in the `.deb` keeps the runtime Debian-only; to be confirmed when phase 5b starts.
 The open questions of the TUI (phase 5a) are settled in its specification (2.10, after the
-status of phase 4), to be confirmed by the developer.
+status of phase 4), to be confirmed by the developer; those of decision 15 in the specification
+of phase 6 (2.10, after the statuses of phase 5a), with the further choices made there, to be
+confirmed by the developer too.
 
 ## 5. Proposed Next Batches
 
@@ -3453,10 +3912,15 @@ status of phase 4), to be confirmed by the developer.
    the jumps between views), 5a.5 (the similar directories and the differences, marks
    included) and 5a.6 (the finish: Debian packaging, man page, README, `CLAUDE.md`, the
    measurements of the exit criterion on the synthetic tree) on 2026-12-02 (statuses in 2.10,
-   after the steps of phase 5a). Next: the developer's decisions on what the measurements of
-   5a.6 found (the interactions over 0.1 s, the quit during the load: its proposals), and the
-   measurements on the host (phase 3 on the real disks, `benchmarks/calibrate.py`; phase 5a on
-   the largest catalog, `benchmarks/tui.py`); then phase 5b (the web UI), one session per step.
+   after the steps of phase 5a). Phase 6 (the safe actions) put before phase 5b on 2026-12-02
+   (decision 15), and specified the same day (step 6.0, in 2.10 after the statuses of phase 5a:
+   its steps 6.1 to 6.7, and a proposed answer to each of its questions, those of decision 15
+   first). Next: the developer's answers to these questions, then step 6.1 (the tests first)
+   and the next steps of phase 6, then phase 5b (the web UI), one session per step. Still open
+   meanwhile, without blocking phase 6: the developer's decisions on what the
+   measurements of 5a.6 found (the interactions over 0.1 s, the quit during the load: its
+   proposals), and the measurements on the host (phase 3 on the real disks,
+   `benchmarks/calibrate.py`; phase 5a on the largest catalog, `benchmarks/tui.py`).
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 
