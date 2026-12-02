@@ -125,7 +125,7 @@ from pydfm.scan import (
 
 
 @dataclass(frozen=True)
-class Member:
+class Member:  # pylint: disable=too-many-instance-attributes
     """A copy shown in a group."""
 
     path: str
@@ -143,6 +143,8 @@ class Member:
     """Whether it is an atomic unit itself."""
     entry: int = field(compare=False, kw_only=True)
     """Its index in :attr:`Analysis.tree` (the members compare by their paths)."""
+    same_data_entries: tuple[int, ...] = field(compare=False, kw_only=True)
+    """The indices of the paths of :attr:`same_data` in :attr:`Analysis.tree`."""
 
 
 @dataclass(frozen=True)
@@ -906,9 +908,10 @@ class _GroupFinder:
 
     def _member(self, member: int) -> Member:
         tree, masks = self.tree, self.masks
-        same_data = tuple(map(tree.path, self.same_data.get(member, ())))
+        others = tuple(self.same_data.get(member, ()))
+        same_data = tuple(map(tree.path, others))
         if masks is None:
-            return Member(tree.path(member), same_data, entry=member)
+            return Member(tree.path(member), same_data, entry=member, same_data_entries=others)
         ignored = ignored_bytes = 0
         if masks.counted and tree.end[member] > member + 1:  # Only a directory holds some.
             ignored, ignored_bytes = masks.ignored_in(member, tree.end[member])
@@ -920,6 +923,7 @@ class _GroupFinder:
             inside_unit=bool(masks.inside[member]),
             unit=member in masks.unit_set,
             entry=member,
+            same_data_entries=others,
         )
 
     def hard_links(self) -> list[HardLinks]:

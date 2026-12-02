@@ -7,9 +7,10 @@
 
 The application loads one analysis from the catalog (:meth:`~pydfm.catalog.Catalog.analyze`,
 then a :class:`~pydfm.browse.Browser` over it) in a thread worker, behind a screen showing its
-progress, then shows its views (the overview, the tree), and the screens pushed on them ("where
-else is this?"), whose data all come from the browser. Every list is a :class:`PagedTable`,
-which holds one page of a query at a time: no widget holds a whole list.
+progress, then shows its views (the overview, the tree, the duplicate groups, the redundant
+directories), and the screens pushed on them ("where else is this?", a group, a redundant
+directory), whose data all come from the browser. Every list is a :class:`PagedTable`, which
+holds one page of a query at a time: no widget holds a whole list.
 
 Nothing is written: the catalog is opened read-only (``PRAGMA query_only``) and closed once the
 analysis is loaded. Every path is shown escaped by :func:`~pydfm.report.quote`, in a
@@ -25,18 +26,24 @@ __all__ = [
     "MIN_HEIGHT",
     "MIN_WIDTH",
     "Column",
+    "GroupScreen",
+    "GroupsScreen",
     "LoadingScreen",
     "OverviewScreen",
     "PagedTable",
     "PathLine",
+    "RedundantDirectoryScreen",
+    "RedundantScreen",
     "TreeScreen",
     "TuiApp",
     "WhereScreen",
     "run",
 ]
 
+import bisect
 import dataclasses
 import gc
+import itertools
 import os
 import stat
 import subprocess
@@ -44,7 +51,8 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Sequence
+from array import array
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -53,19 +61,38 @@ from rich.text import Text
 from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.coordinate import Coordinate
 from textual.message import Message
 from textual.screen import Screen
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import DataTable, Footer, ProgressBar, Static
+from textual.widgets import (
+    Checkbox,
+    DataTable,
+    Footer,
+    Input,
+    ProgressBar,
+    Select,
+    Static,
+)
 from textual.worker import Worker, WorkerState
 
 from pydfm import __version__
-from pydfm.browse import ORDERS, PAGE, Browser, Item, Page, Where
+from pydfm.browse import NAMES, ORDERS, PAGE, SECTIONS, Browser, Item, Page, Where
 from pydfm.catalog import Catalog, CatalogError
-from pydfm.core import ALMOST_REDUNDANT, Analysis, Copy
+from pydfm.config import parse_size
+from pydfm.core import (
+    ALMOST_REDUNDANT,
+    Analysis,
+    Copy,
+    Group,
+    HardLinks,
+    Member,
+    Redundant,
+    Unique,
+    Witness,
+)
 from pydfm.report import format_size, quote, root_notes, summary_lines
 from pydfm.rules import CACHE_TAGS_TEXT, NO_RULES, IgnoredDirectory, IgnoredTotal, Rules
 from pydfm.scan import Hooks, Issue, Progress, Root
@@ -241,7 +268,8 @@ class PagedTable[T](DataTable[Text]):  # pylint: disable=too-many-instance-attri
         return Text() if row is None else self._describe(row)
 
     def set_columns(self, columns: Sequence[Column]) -> None:
-        """Show the next pages with ``columns`` (as many: other labels, other widths)."""
+        """Show the next pages with ``columns`` (other labels, other widths, or other columns:
+        the ``cells`` of the rows must then match them)."""
         self._columns = tuple(columns)
 
     def reload(self, position: int = 0) -> None:
@@ -588,15 +616,15 @@ class LoadingScreen(Screen[None]):
         self.query_one("#elapsed", Static).update(Text(f"Elapsed: {elapsed}"))
 
 
-_ENTRY_ACTIONS = frozenset({"show_in_tree", "where", "copy_path", "open_directory"})
+_ENTRY_ACTIONS = frozenset({"show_in_tree", "where", "group", "copy_path", "open_directory"})
 """The actions of the keys of an entry (on a row naming one)."""
 
 
 class _View(Screen[None]):
     """A view, or a screen pushed on one: its title, its body (replaced by a notice while the
-    terminal is too small), the line describing the highlighted row of the list focused, and
-    the keys; on a row naming an entry, Enter opens it (a directory in the tree, anything else
-    in "where else is this?"), and the keys of an entry apply to it."""
+    terminal is too small), the line describing the highlighted row of the list focused (or
+    the field focused), and the keys; on a row naming an entry, Enter opens it (a directory in
+    the tree, anything else in "where else is this?"), and the keys of an entry apply to it."""
 
     NAME: ClassVar[str] = ""
     SCROLLS: ClassVar[bool] = True
@@ -605,6 +633,7 @@ class _View(Screen[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("t", "show_in_tree", "In tree"),
         Binding("w", "where", "Where"),
+        Binding("g", "group", "Group"),
         Binding("c", "copy_path", "Copy"),
         Binding("o", "open_directory", "Open"),
     ]
@@ -642,8 +671,12 @@ class _View(Screen[None]):
 
     def _show_detail(self) -> None:
         focused = self.focused
-        detail = focused.detail() if isinstance(focused, PagedTable) else Text()
+        detail = focused.detail() if isinstance(focused, PagedTable) else self.field_detail()
         self.query_one("#detail", Static).update(detail)
+
+    def field_detail(self) -> Text:
+        """The line describing the field focused (none here)."""
+        return Text()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """The keys of an entry on a list naming entries only."""
@@ -672,6 +705,12 @@ class _View(Screen[None]):
         """``w``: where else is the entry of the row?"""
         if (entry := self._named()) is not None:
             _app(self).push_screen(WhereScreen(entry))
+
+    def action_group(self) -> None:
+        """``g``: the group of the entry of the row (or of the duplicated directory holding
+        it)."""
+        if (entry := self._named()) is not None:
+            _app(self).show_group(entry)
 
     def action_copy_path(self) -> None:
         """``c``: copy the path of the entry of the row."""
@@ -705,6 +744,10 @@ class _Finding:
     bytes: int | None
     note: str
     detail: str
+    view: str | None = None
+    """The view that Enter opens: a section of the groups (:data:`~pydfm.browse.SECTIONS`),
+    ``redundant``, or none (then ``notice`` says where to look)."""
+    notice: str = ""
 
 
 _SECTIONS = {
@@ -738,7 +781,9 @@ def _findings(browser: Browser) -> list[_Finding]:
         detail = _SECTION_DETAILS[section.name].format(
             _count(section.count, *noun), format_size(section.bytes)
         )
-        findings.append(_Finding(Text(name), section.count, section.bytes, note, detail))
+        findings.append(
+            _Finding(Text(name), section.count, section.bytes, note, detail, section.name)
+        )
     findings.append(_redundant_finding(analysis))
     stats = analysis.stats
     empty_files = _count(stats.empty_files, "empty file")
@@ -746,9 +791,18 @@ def _findings(browser: Browser) -> list[_Finding]:
     detail = f"{empty_files} and {empty_dirs} (or holding only empty items), not reported as "
     detail += "duplicates."
     empty = stats.empty_files + stats.empty_directories
-    findings.append(_Finding(Text("Empty items"), empty, None, "not duplicates", detail))
+    findings.append(
+        _Finding(Text("Empty items"), empty, None, "not duplicates", detail, notice=_EMPTY_ITEMS)
+    )
     findings.extend(map(_ignored_finding, analysis.ignored_totals))
     return findings
+
+
+_EMPTY_ITEMS = "Empty items are only counted, never compared: the tree flags them with e."
+_IGNORED_ENTRIES = (
+    "Ignored entries are analyzed as if deleted: the tree flags them with i, and the overview "
+    "lists the directories holding the most."
+)
 
 
 def _ignored_finding(total: IgnoredTotal) -> _Finding:
@@ -757,7 +811,9 @@ def _ignored_finding(total: IgnoredTotal) -> _Finding:
     detail = f"Ignored by {rule}: {what} (the top-most entries matching it, with what they "
     detail += "hold), analyzed as if deleted: never compared, never a copy."
     label = Text(f"Ignored: {rule}")
-    return _Finding(label, total.entries, total.bytes, "as if deleted", detail)
+    return _Finding(
+        label, total.entries, total.bytes, "as if deleted", detail, notice=_IGNORED_ENTRIES
+    )
 
 
 def _redundant_finding(analysis: Analysis) -> _Finding:
@@ -772,7 +828,7 @@ def _redundant_finding(analysis: Analysis) -> _Finding:
         "may be in each other)."
     )
     name = Text("Redundant directories")
-    return _Finding(name, len(redundant), freed, "freed, each alone", detail)
+    return _Finding(name, len(redundant), freed, "freed, each alone", detail, "redundant")
 
 
 def _issue_kinds(browser: Browser) -> str:
@@ -789,7 +845,8 @@ def _issue_kinds(browser: Browser) -> str:
 class OverviewScreen(_View):
     """The overview: the roots, the head of the report, the findings, the directories holding
     the most ignored entries, the issues by kind, then all of them. Enter opens a root, or a
-    directory holding ignored entries, in the tree, and shows the entry of an issue in it."""
+    directory holding ignored entries, in the tree, a finding in its view (a section of the
+    groups, the redundant directories), and shows the entry of an issue in the tree."""
 
     NAME = "overview"
 
@@ -859,8 +916,19 @@ class OverviewScreen(_View):
         return None
 
     async def open_row(self, table: PagedTable[Any]) -> None:
-        """Enter: the entry of an issue shown in the tree, the other entries opened."""
-        if table.id != "issues":
+        """Enter: a finding opened in its view, the entry of an issue shown in the tree, the
+        other entries opened."""
+        if table.id == "findings":
+            finding = table.current()
+            if not isinstance(finding, _Finding):
+                return
+            if finding.view == "redundant":
+                await _app(self).show_redundant()
+            elif finding.view is not None:
+                await _app(self).show_groups(finding.view)
+            else:
+                self.notify(finding.notice)
+        elif table.id != "issues":
             await super().open_row(table)
         elif (entry := self._named(table)) is not None:
             await _app(self).show_in_tree(entry)
@@ -1112,6 +1180,782 @@ class WhereScreen(_View):
             _app(self).fail(worker.error)
 
 
+# FILTERED VIEWS ###############################################################
+
+
+class _Filtered(_View):  # pylint: disable=abstract-method
+    """A view of one list with fields above it, among which "under the directory of the
+    tree" (the checkbox ``#under``: the rows at or below the directory that the tree view
+    shows, followed when it changes); Tab and Shift-Tab move between the fields and the list,
+    Escape leaves a field for the list."""
+
+    SCROLLS = False
+    LIST: ClassVar[str] = ""
+    """The id of its list."""
+    FIELDS: ClassVar[dict[str, str]] = {}
+    """The line describing each field, by id."""
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "leave_field", "Leave field"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.under: int | None = None
+        """The directory whose rows are listed (none: every row)."""
+        self.filtered = False
+        """Whether the rows are those under the directory of the tree."""
+
+    def compose_under(self) -> ComposeResult:
+        """The field "under the directory of the tree"."""
+        yield Checkbox("Under the directory of the tree", id="under")
+
+    def compose_list(self, table: PagedTable[Any]) -> ComposeResult:
+        """The line naming the directory of the filter, then the list ``table``."""
+        yield PathLine(id="under-path")
+        yield table
+
+    def on_mount(self) -> None:
+        """Hide the line of the directory (no filter yet)."""
+        self.query_one("#under-path", PathLine).display = False
+
+    def table(self) -> PagedTable[Any]:
+        """The list of the view."""
+        return self.query_one(f"#{self.LIST}", PagedTable)
+
+    def field_detail(self) -> Text:
+        """The line describing the field focused (or the one holding the widget focused, the
+        options of a choice)."""
+        node = self.focused
+        while node is not None and node is not self:
+            if node.id in self.FIELDS:
+                return Text(self.FIELDS[node.id])
+            node = node.parent if isinstance(node.parent, Widget) else None
+        return Text()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Escape leaves a field only in a field (elsewhere, it closes the keys)."""
+        if action == "leave_field":
+            focused = self.focused
+            return focused is not None and not isinstance(focused, PagedTable)
+        return super().check_action(action, parameters)
+
+    def action_leave_field(self) -> None:
+        """Escape: leave the field focused for the list."""
+        self.table().focus()
+
+    @on(Checkbox.Changed, "#under")
+    def _under_changed(self, event: Checkbox.Changed) -> None:
+        self.filtered = event.value
+        self._follow_tree(force=True)
+
+    def on_screen_resume(self, _: events.ScreenResume) -> None:
+        """List again the rows under the directory of the tree, if it changed meanwhile."""
+        self._follow_tree()
+
+    def _follow_tree(self, *, force: bool = False) -> None:
+        under = _app(self).tree_directory() if self.filtered else None
+        if under == self.under and not force:
+            return
+        self.under = under
+        line = self.query_one("#under-path", PathLine)
+        line.display = self.filtered
+        if under is None:
+            line.show(Text("Under the roots of the selection: every row"))
+        else:
+            line.show(Text(f"Under {_path(self.browser, under, 'directory')}"))
+        self.table().reload()
+
+
+# GROUPS #######################################################################
+
+_GROUP_COLUMNS = (
+    Column("Recoverable", 11, right=True),
+    Column("Size", 10, right=True),
+    Column("Copies", 9, right=True),
+    Column("Files", 7, right=True),
+    Column("Names", 6),
+    Column("First copy"),
+)
+
+_LINKS_COLUMNS = (
+    Column("Size", 10, right=True),
+    Column("Paths", 7, right=True),
+    Column("First path"),
+)
+
+_GROUPS_HELP = """\
+**Recoverable**: the bytes freed by keeping one copy (up to: each group is judged alone). \
+**Size**: the bytes of one copy. **Copies**: the copies listed, + those implied inside the \
+copies of duplicated parent directories. **Files**: the files of each copy of a directory. \
+**Names**: whether the names of the copies (of their entries, recursively, for directories) \
+are the same or differ.
+
+**Hard links**: the same data under several paths, nothing to recover; **Paths** counts them.
+"""
+
+_SECTION_FIELD = (
+    "The section of the groups, as in the report ([ and ] change it too): the duplicated "
+    "directories, the duplicated files, the duplicates inside duplicated directories, the "
+    "candidates not verified, the hard links."
+)
+_NAMES_FIELD = (
+    "The groups whose copies have identical names, or names that differ (for directories: the "
+    "names of their entries, recursively); every set of hard links is listed."
+)
+_MIN_SIZE_FIELD = (
+    "The minimum size of one copy, e.g. 1000, 4 KiB, 1.5G or 2 MB (empty: any size): Enter "
+    "applies it, Escape returns to the list."
+)
+_UNDER_GROUPS_FIELD = (
+    "Only the groups with a copy at or below the directory shown in the tree (Enter or Space "
+    "toggles it)."
+)
+_INVALID_SIZE = "Invalid minimum size: give e.g. 1000, 4 KiB, 1.5G or 2 MB (empty: any size)."
+
+
+def _section_of(group: Group) -> str:
+    """The section of ``group`` (:data:`~pydfm.browse.SECTIONS`, as in the report)."""
+    if not group.verified:
+        return "unverified"
+    if group.inside_duplicate:
+        return "inside"
+    return "directories" if group.kind == "directory" else "files"
+
+
+def _group_words(group: Group) -> list[str]:
+    """The copies, size, names and implied copies of ``group``, and what keeping one copy
+    would recover, in words."""
+    copies = f"{_count(len(group.members), 'copy', 'copies')} of {format_size(group.size)}"
+    if group.kind == "directory":
+        copies += f" ({_count(group.files, 'file')} each)"
+    names = "names differ" if group.names_differ else "names identical"
+    if any(member.ignored for member in group.members):
+        names = f"identical except ignored entries, {names}"
+    words = [copies, names]
+    if group.implied_copies:
+        implied = _count(group.implied_copies, "more copy", "more copies")
+        words.append(f"+ {implied} inside the copies of duplicated parent directories")
+    if group.verified:
+        words.append(f"up to {format_size(group.recoverable)} recoverable by keeping one copy")
+    else:
+        words.append(
+            "candidates, not verified: the same sizes and names, never hashed (see the issues)"
+        )
+    return words
+
+
+def _no_group(item: Item) -> str:
+    """Why the entry ``item`` has no group, nor any directory holding it (a notification:
+    no path)."""
+    if item.state not in ("ok", "unverified"):
+        return f"No group: {_STATE_WORDS[item.state]}."
+    if item.copied:
+        return (
+            "No group listed for it nor for a directory holding it: smaller than the minimum "
+            "size, or only inside atomic units."
+        )
+    if item.state == "unverified":
+        return (
+            "No group listed for it nor for a directory holding it (some of its files were never "
+            "hashed): where else (w) lists its candidates."
+        )
+    return "No group: no independent copy of it exists in the selection (where else: w)."
+
+
+def _links_words(links: HardLinks) -> str:
+    """The set of hard links ``links``, in words."""
+    what = "hard-linked copies of a directory" if links.kind == "directory" else "hard links"
+    return (
+        f"{len(links.paths):,} {what} of {format_size(links.size)}: the same data under several "
+        "paths, nothing to recover by deleting one of them"
+    )
+
+
+class _GroupsTable(PagedTable[int]):  # pylint: disable=too-many-ancestors
+    """The rows of the groups (its help: the columns)."""
+
+    HELP = _GROUPS_HELP
+
+
+class GroupsScreen(_Filtered):
+    """The duplicate groups of a section (:data:`~pydfm.browse.SECTIONS`), in the order of the
+    report, filtered by the minimum size of a copy, by their names and by the directory of the
+    tree: fields above the list; ``[`` and ``]`` change the section; Enter opens a group (its
+    members), or a set of hard links (its paths)."""
+
+    NAME = "groups"
+    LIST = "groups"
+    AUTO_FOCUS = "#groups"
+    FIELDS = {
+        "section": _SECTION_FIELD,
+        "names": _NAMES_FIELD,
+        "min-size": _MIN_SIZE_FIELD,
+        "under": _UNDER_GROUPS_FIELD,
+    }
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding(
+            "right_square_bracket",
+            "section(1)",
+            "Section",
+            key_display="[ ]",
+            tooltip="[ the previous one, ] the next one",
+        ),
+        Binding("left_square_bracket", "section(-1)", "Previous section", show=False, system=True),
+    ]
+
+    def __init__(self, section: str = SECTIONS[0]) -> None:
+        super().__init__()
+        self.section = section
+        """The section listed."""
+        self.min_size = 0
+        """The minimum size of a copy listed."""
+        self.names = NAMES[0]
+        """The names of the groups listed (:data:`~pydfm.browse.NAMES`)."""
+
+    def compose_view(self) -> ComposeResult:
+        min_size = self.browser.analysis.min_size
+        with Horizontal(classes="fields"):
+            yield Static(Text("Section"), classes="label")
+            yield Select(
+                self._section_options(),
+                value=self.section,
+                allow_blank=False,
+                id="section",
+            )
+            yield Static(Text("Names"), classes="label")
+            yield Select(
+                [(name, name) for name in NAMES],
+                value=self.names,
+                allow_blank=False,
+                id="names",
+                disabled=self.section == "hard-links",
+            )
+        with Horizontal(classes="fields"):
+            yield Static(Text("Min. size"), classes="label")
+            yield Input(placeholder=format_size(min_size) if min_size else "any", id="min-size")
+            yield from self.compose_under()
+        yield from self.compose_list(
+            _GroupsTable(self._fetch, self._columns(), self._cells, self._describe, id=self.LIST)
+        )
+
+    def _section_options(self) -> list[tuple[str, str]]:
+        return [
+            (f"{_SECTIONS[section.name][0]} ({section.count:,})", section.name)
+            for section in self.browser.sections()
+        ]
+
+    def _columns(self) -> Sequence[Column]:
+        return _LINKS_COLUMNS if self.section == "hard-links" else _GROUP_COLUMNS
+
+    def _fetch(self, offset: int, limit: int) -> Page[int]:
+        return self.browser.groups(
+            self.section,
+            min_size=self.min_size,
+            names=self.names,
+            under=self.under,
+            offset=offset,
+            limit=limit,
+        )
+
+    def _cells(self, number: int) -> tuple[Cell, ...]:
+        browser, analysis = self.browser, self.browser.analysis
+        if self.section == "hard-links":
+            links = analysis.hard_links[number]
+            first = Text(_path(browser, links.entries[0], links.kind))
+            return (format_size(links.size), f"{len(links.paths):,}", first)
+        group = analysis.groups[number]
+        copies = f"{len(group.members):,}"
+        if group.implied_copies:
+            copies += f" +{group.implied_copies:,}"
+        return (
+            format_size(group.recoverable),
+            format_size(group.size),
+            copies,
+            f"{group.files:,}" if group.kind == "directory" else "",
+            "differ" if group.names_differ else "same",
+            Text(_path(browser, group.members[0].entry, group.kind)),
+        )
+
+    def _describe(self, number: int) -> Text:
+        browser, analysis = self.browser, self.browser.analysis
+        if self.section == "hard-links":
+            links = analysis.hard_links[number]
+            return Text(f"{_path(browser, links.entries[0], links.kind)}: {_links_words(links)}")
+        group = analysis.groups[number]
+        first = _path(browser, group.members[0].entry, group.kind)
+        return Text(f"{first}: {'; '.join(_group_words(group))}")
+
+    def show_section(self, section: str) -> None:
+        """List the groups of ``section``, from the first one."""
+        if section == self.section:
+            return
+        self.section = section
+        select: Select[str] = self.query_one("#section", Select)
+        if select.value != section:
+            select.value = section
+        self.query_one("#names", Select).disabled = section == "hard-links"
+        table = self.table()
+        table.set_columns(self._columns())
+        table.reload()
+
+    def action_section(self, step: int) -> None:
+        """``[``, ``]``: the previous, the next section."""
+        position = SECTIONS.index(self.section) + step
+        self.show_section(SECTIONS[position % len(SECTIONS)])
+
+    @on(Select.Changed, "#section")
+    def _section_changed(self, event: Select.Changed) -> None:
+        if isinstance(event.value, str):
+            self.show_section(event.value)
+
+    @on(Select.Changed, "#names")
+    def _names_changed(self, event: Select.Changed) -> None:
+        if isinstance(event.value, str) and event.value != self.names:
+            self.names = event.value
+            self.table().reload()
+
+    @on(Input.Submitted, "#min-size")
+    def _min_size_submitted(self, event: Input.Submitted) -> None:
+        try:
+            min_size = parse_size(event.value.strip() or "0")
+        except ValueError:
+            self.notify(_INVALID_SIZE, severity="warning", timeout=10)
+            return
+        if min_size != self.min_size:
+            self.min_size = min_size
+            self.table().reload()
+
+    async def open_row(self, table: PagedTable[Any]) -> None:
+        """Enter: the screen of the group (or of the set of hard links) highlighted."""
+        number = table.current()
+        if isinstance(number, int):
+            links = self.section == "hard-links"
+            _app(self).push_screen(GroupScreen(number, links=links))
+
+
+@dataclass(frozen=True)
+class _CopyRow:
+    """A row of the screen of a group: a member, another path of the data of a member (a
+    hard link, ``linked``), or a path of a set of hard links (no member)."""
+
+    path: str
+    entry: int
+    member: Member | None
+    """The member listed, or whose data it holds too."""
+    linked: bool
+
+
+class _Copies:
+    """The rows of the screen of the group ``number``: each member, followed by the other
+    paths of its data (its hard links), as pages."""
+
+    def __init__(self, browser: Browser, number: int) -> None:
+        self.browser = browser
+        self.number = number
+        members = browser.analysis.groups[number].members
+        self.members = members
+        self.starts: "array[int] | None" = None
+        """The row of each member (then the number of rows), when some have other paths."""
+        if any(member.same_data_entries for member in members):
+            self.starts = array(
+                "q",
+                itertools.accumulate(
+                    (1 + len(member.same_data_entries) for member in members), initial=0
+                ),
+            )
+
+    def fetch(self, offset: int, limit: int) -> Page[_CopyRow]:
+        """The rows ``offset`` to ``offset + limit``."""
+        starts = self.starts
+        if starts is None:
+            page = self.browser.members(self.number, offset=offset, limit=limit)
+            rows = tuple(_CopyRow(member.path, member.entry, member, False) for member in page.rows)
+            return Page(rows, offset, page.total)
+        first = bisect.bisect_right(starts, offset) - 1  # The member of the row offset.
+        members = self.browser.members(self.number, offset=first, limit=limit).rows
+
+        def rows_from_offset() -> Iterator[_CopyRow]:
+            for number, member in enumerate(members, first):
+                start, stop = starts[number], starts[number + 1]
+                for link in range(max(offset - start, 0), stop - start):
+                    if link:
+                        path, entry = member.same_data[link - 1], member.same_data_entries[link - 1]
+                        yield _CopyRow(path, entry, member, True)
+                    else:
+                        yield _CopyRow(member.path, member.entry, member, False)
+
+        return Page(tuple(itertools.islice(rows_from_offset(), limit)), offset, starts[-1])
+
+    def position(self, entry: int) -> int | None:
+        """The position of the row of the entry ``entry``, if listed (a scan of the
+        members)."""
+        starts = self.starts
+        for number, member in enumerate(self.members):
+            if member.entry == entry:
+                return number if starts is None else starts[number]
+            if starts is not None and entry in member.same_data_entries:
+                return starts[number] + 1 + member.same_data_entries.index(entry)
+        return None
+
+
+_MEMBERS_HELP = """\
+**Data**: `copy` a copy of the group; `linked` the same data as the copy above it (a hard link, \
+or a hard-linked copy of a directory): deleting one of them frees nothing. **Mounted**: whether \
+its volume is at the path of its scan now. **Notes**: `unit` an atomic unit, `inside unit` \
+inside one (a copy, not to be acted upon by itself), `+N ignored` the ignored entries that it \
+holds (the copies are identical except these entries).
+"""
+
+_LINKS_HELP = """\
+The paths of the same data: deleting one of them frees nothing. **Mounted**: whether its volume \
+is at the path of its scan now.
+"""
+
+
+class _MembersTable(PagedTable[_CopyRow]):  # pylint: disable=too-many-ancestors
+    """The rows of a group (its help: the columns)."""
+
+    HELP = _MEMBERS_HELP
+
+
+class _LinksTable(PagedTable[_CopyRow]):  # pylint: disable=too-many-ancestors
+    """The paths of a set of hard links (its help: the columns)."""
+
+    HELP = _LINKS_HELP
+
+
+def _member_note(member: Member) -> str:
+    if member.unit:
+        return "unit"
+    if member.inside_unit:
+        return "inside unit"
+    return f"+{member.ignored:,} ignored" if member.ignored else ""
+
+
+class GroupScreen(_View):
+    """The group ``number`` of :attr:`~pydfm.core.Analysis.groups`: its section, copies, size,
+    names, implied copies and whether it is verified, then its members, each followed by the
+    other paths of its data (its hard links), with their mounted state; or (``links``) the set
+    of hard links ``number`` of :attr:`~pydfm.core.Analysis.hard_links` and its paths.
+    ``asked``: the entry whose group was asked (``g``) and the entry whose group it is (itself,
+    or the directory holding it), whose row is highlighted when listed."""
+
+    NAME = "group"
+    SCROLLS = False
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "app.close", "Back")]
+
+    def __init__(
+        self, number: int, *, links: bool = False, asked: tuple[int, int] | None = None
+    ) -> None:
+        super().__init__()
+        self.number = number
+        self.links = links
+        self.asked = asked
+
+    def compose_view(self) -> ComposeResult:
+        browser = self.browser
+        if self.links:
+            links = browser.analysis.hard_links[self.number]
+            head = f"Hard links\n{_links_words(links)}."
+            yield Static(Text(head), id="group-head")
+            yield _LinksTable(
+                lambda offset, limit: Page(
+                    tuple(
+                        _CopyRow(path, entry, None, True)
+                        for path, entry in zip(
+                            links.paths[offset : offset + limit],
+                            links.entries[offset : offset + limit],
+                        )
+                    ),
+                    offset,
+                    len(links.paths),
+                ),
+                [Column("Path"), Column("Mounted", 7)],
+                lambda row: (Text(_path(browser, row.entry, links.kind)), self._mounted(row)),
+                lambda row: self._describe(row, links.kind),
+                entry=lambda row: row.entry,
+                id="members",
+            )
+            return
+        group = browser.analysis.groups[self.number]
+        copies = _Copies(browser, self.number)
+        lines = [_SECTIONS[_section_of(group)][0], "; ".join(_group_words(group)) + "."]
+        position = None
+        if self.asked is not None:
+            entry, holder = self.asked
+            position = copies.position(holder)
+            row = None if position is None else copies.fetch(position, 1).rows[0]
+            lines.append(self._asked(entry, holder, row, group.kind))
+        yield Static(Text("\n".join(lines)), id="group-head")
+        yield _MembersTable(
+            copies.fetch,
+            [Column("Copy"), Column("Data", 6), Column("Mounted", 7), Column("Notes", 14)],
+            lambda row: (
+                Text(_path(browser, row.entry, group.kind)),
+                "linked" if row.linked else "copy",
+                self._mounted(row),
+                "" if row.linked or row.member is None else _member_note(row.member),
+            ),
+            lambda row: self._describe(row, group.kind),
+            entry=lambda row: row.entry,
+            position=position or 0,
+            id="members",
+        )
+
+    def _asked(self, entry: int, holder: int, row: _CopyRow | None, kind: str) -> str:
+        """The line saying how the entry ``entry`` asked about belongs to the group: through
+        ``holder`` (itself, or the directory holding it), whose row is ``row`` (none: an
+        implied copy)."""
+        browser = self.browser
+        if row is None:
+            role = "a further copy, implied by the copies of a duplicated parent directory (not "
+            role += "listed)"
+        elif row.linked:
+            role = "the same data as a copy listed (highlighted)"
+        else:
+            role = "a copy listed (highlighted)"
+        if entry == holder:
+            return f"Asked: {_path(browser, entry, kind)}: {role}."
+        asked = _path(browser, entry, browser.item(entry).kind)
+        return f"Asked: {asked}: inside {_path(browser, holder, kind)}, {role}."
+
+    def _mounted(self, row: _CopyRow) -> str:
+        return "yes" if self.browser.mounted(row.entry) else "no"
+
+    def _describe(self, row: _CopyRow, kind: str) -> Text:
+        """The line describing ``row``."""
+        link = "a hard-linked copy" if kind == "directory" else "a hard link"
+        member = row.member
+        if member is None:
+            words = ["the same data as the other paths of the set: deleting one of them frees "]
+            words[0] += "nothing"
+        elif row.linked:
+            words = [f"the same data as {quote(member.path)} ({link}): deleting one of them frees "]
+            words[0] += "nothing"
+        else:
+            words = ["a copy"]
+            if member.unit:
+                words.append("an atomic unit (one content, compared whole)")
+            if member.inside_unit:
+                words.append("inside an atomic unit: a copy, not to be acted upon by itself")
+            if member.ignored:
+                ignored = _count(member.ignored, "ignored entry", "ignored entries")
+                words.append(
+                    f"holds {ignored} of {format_size(member.ignored_bytes)} (the copies are "
+                    "identical except these entries)"
+                )
+            if member.same_data:
+                words.append(f"the same data under {_count(len(member.same_data), 'other path')}")
+        if not self.browser.mounted(row.entry):
+            words.append(_NOT_MOUNTED)
+        return Text(f"{_path(self.browser, row.entry, kind)}: {'; '.join(words)}")
+
+
+# REDUNDANT DIRECTORIES ########################################################
+
+_REDUNDANT_COLUMNS = (
+    Column("Freed", 10, right=True),
+    Column("Size", 10, right=True),
+    Column("Unique", 10, right=True),
+    Column("Witnesses", 9, right=True),
+    Column("Path"),
+)
+
+_JUDGED_ALONE = (
+    "Each directory is judged alone: deleting several of them can lose data, as their copies "
+    "may be in each other."
+)
+
+_REDUNDANT_HELP = f"""\
+**Freed**: the bytes that deleting it frees. **Size**: the bytes of its files compared. \
+**Unique**: the bytes of its contents found nowhere else (0 when all of them exist elsewhere, \
+at most {100 - int(ALMOST_REDUNDANT * 100)}% of its bytes otherwise). **Witnesses**: the \
+directories holding copies of its contents.
+
+{_JUDGED_ALONE}
+"""
+
+_UNDER_REDUNDANT_FIELD = (
+    "Only the redundant directories at or below the directory shown in the tree (Enter or Space "
+    "toggles it)."
+)
+
+
+def _redundant_words(item: Redundant) -> list[str]:
+    """The size, the contents found nowhere else and the bytes freed of the redundant
+    directory ``item``, in words."""
+    size = f"{format_size(item.size)} in {_count(item.files, 'file')}"
+    if item.ignored:
+        ignored = _count(item.ignored, "ignored entry", "ignored entries")
+        size += f" + {ignored} of {format_size(item.ignored_bytes)}"
+    if item.fully:
+        contents = "all of its contents exist elsewhere, without being an exact copy"
+    else:
+        contents = f"{_count(len(item.unique), 'content')} found nowhere else "
+        contents += f"({format_size(item.unique_bytes)}), the others elsewhere"
+    freed = f"deleting it frees {format_size(item.freed)}"
+    if item.freed < item.size + item.ignored_bytes:
+        freed += " only (some of its files have hard links elsewhere)"
+    return [size, contents, freed]
+
+
+class _RedundantTable(PagedTable[int]):  # pylint: disable=too-many-ancestors
+    """The rows of the redundant directories (its help: the columns)."""
+
+    HELP = _REDUNDANT_HELP
+
+
+class RedundantScreen(_Filtered):
+    """The redundant directories (whose contents all, or almost all, exist elsewhere), as in
+    the report, filtered by the directory of the tree; Enter opens one (its witnesses, its
+    contents found nowhere else)."""
+
+    NAME = "redundant directories"
+    LIST = "redundant"
+    AUTO_FOCUS = "#redundant"
+    FIELDS = {"under": _UNDER_REDUNDANT_FIELD}
+
+    def compose_view(self) -> ComposeResult:
+        with Horizontal(classes="fields"):
+            yield from self.compose_under()
+        yield Static(Text(_JUDGED_ALONE), id="redundant-note")
+        yield from self.compose_list(
+            _RedundantTable(
+                lambda offset, limit: self.browser.redundant(
+                    under=self.under, offset=offset, limit=limit
+                ),
+                _REDUNDANT_COLUMNS,
+                self._cells,
+                self._describe,
+                entry=lambda number: self.browser.analysis.redundant[number].entry,
+                id=self.LIST,
+            )
+        )
+
+    def _cells(self, number: int) -> tuple[Cell, ...]:
+        item = self.browser.analysis.redundant[number]
+        return (
+            format_size(item.freed),
+            format_size(item.size),
+            format_size(item.unique_bytes),
+            f"{len(item.witnesses) + item.other_witnesses:,}",
+            Text(_path(self.browser, item.entry, "directory")),
+        )
+
+    def _describe(self, number: int) -> Text:
+        item = self.browser.analysis.redundant[number]
+        words = _redundant_words(item)
+        if not self.browser.mounted(item.entry):
+            words.append(_NOT_MOUNTED)
+        return Text(f"{_path(self.browser, item.entry, 'directory')}: {'; '.join(words)}")
+
+    async def open_row(self, table: PagedTable[Any]) -> None:
+        """Enter: the screen of the redundant directory highlighted."""
+        number = table.current()
+        if isinstance(number, int):
+            _app(self).push_screen(RedundantDirectoryScreen(number))
+
+
+_UNIQUE_KINDS = {"directory": "empty dir", "symlink": "symlink", "special": "special"}
+
+_UNIQUE_WORDS = {
+    "directory": "an empty directory",
+    "symlink": "a symbolic link",
+    "special": "a special file",
+    "file": "a file",
+}
+
+
+def _percent(part: int, whole: int) -> str:
+    """``part / whole`` as a percentage rounded down (100% only when equal)."""
+    return f"{part * 100 // whole}%" if whole else "0%"
+
+
+class RedundantDirectoryScreen(_View):
+    """The redundant directory ``number`` of :attr:`~pydfm.core.Analysis.redundant`: its path,
+    size, contents found nowhere else and bytes freed, the warning that each one is judged
+    alone, its witnesses (the directories holding the most of its copies, with their bytes and
+    mounted state, and the number of the others), then its contents found nowhere else."""
+
+    NAME = "redundant directory"
+    SCROLLS = False
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "app.close", "Back")]
+
+    def __init__(self, number: int) -> None:
+        super().__init__()
+        self.number = number
+
+    def compose_view(self) -> ComposeResult:
+        browser = self.browser
+        item = browser.analysis.redundant[self.number]
+        words = _redundant_words(item)
+        if not browser.mounted(item.entry):
+            words.append(_NOT_MOUNTED)
+        lines = [_path(browser, item.entry, "directory"), "; ".join(words) + ".", _JUDGED_ALONE]
+        yield Static(Text("\n".join(lines)), id="redundant-head")
+        yield Static(Text("Copies of its contents, in"), classes="subheading")
+        yield PagedTable(
+            _slices(item.witnesses),
+            [
+                Column("Directory"),
+                Column("Bytes", 10, right=True),
+                Column("Share", 5, right=True),
+                Column("Mounted", 7),
+            ],
+            lambda witness: self._witness_cells(witness, item),
+            lambda witness: self._witness_detail(witness, item),
+            entry=lambda witness: witness.entry,
+            id="witnesses",
+        )
+        others = _count(item.other_witnesses, "more directory", "more directories")
+        other = Static(Text(f"+ copies in {others}"), id="other-witnesses")
+        other.display = bool(item.other_witnesses)
+        yield other
+        yield Static(Text("Contents found nowhere else"), classes="subheading")
+        yield PagedTable(
+            _slices(item.unique),
+            [Column("Kind", 9), Column("Size", 10, right=True), Column("Path")],
+            self._unique_cells,
+            self._unique_detail,
+            entry=lambda unique: unique.entry,
+            id="unique",
+        )
+
+    def _witness_path(self, witness: Witness) -> str:
+        return _path(self.browser, witness.entry, self.browser.item(witness.entry).kind)
+
+    def _witness_cells(self, witness: Witness, item: Redundant) -> tuple[Cell, ...]:
+        return (
+            Text(self._witness_path(witness)),
+            format_size(witness.bytes),
+            _percent(witness.bytes, item.size),
+            "yes" if witness.mounted else "no",
+        )
+
+    def _witness_detail(self, witness: Witness, item: Redundant) -> Text:
+        share = _percent(witness.bytes, item.size)
+        words = [f"holds copies of {share} of its bytes ({format_size(witness.bytes)})"]
+        if not witness.mounted:
+            words.append(_NOT_MOUNTED)
+        return Text(f"{self._witness_path(witness)}: {'; '.join(words)}")
+
+    def _unique_cells(self, unique: Unique) -> tuple[Cell, ...]:
+        kind = "unit" if unique.unit else _UNIQUE_KINDS.get(unique.kind, unique.kind)
+        return (
+            kind,
+            format_size(unique.size),
+            Text(_path(self.browser, unique.entry, unique.kind)),
+        )
+
+    def _unique_detail(self, unique: Unique) -> Text:
+        what = "an atomic unit (one content, compared whole)"
+        if not unique.unit:
+            what = _UNIQUE_WORDS.get(unique.kind, unique.kind)
+        words = [what, format_size(unique.size), "found nowhere else: deleting the directory "]
+        words[-1] += "loses it"
+        return Text(f"{_path(self.browser, unique.entry, unique.kind)}: {'; '.join(words)}")
+
+
 def _graphical() -> bool:
     """Whether a graphical session is reachable."""
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
@@ -1172,17 +2016,61 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
     #issues {{
         max-height: 14;
     }}
-    #tree-path, #tree-figures, #where-count {{
+    #tree-path, #tree-figures, #where-count, #under-path, #redundant-note {{
         padding: 0 1;
     }}
-    #tree-path {{
+    #other-witnesses {{
+        padding: 0 1 0 3;
+    }}
+    #tree-path, #under-path {{
         text-style: bold;
     }}
-    #where-entry {{
+    #where-entry, #group-head, #redundant-head {{
         padding: 1 1 0 1;
     }}
-    #tree, #copies {{
+    .subheading {{
+        padding: 0 1;
+        text-style: bold;
+    }}
+    #tree, #copies, #groups, #members, #redundant, #unique {{
         height: 1fr;
+    }}
+    #witnesses {{
+        max-height: 6;
+    }}
+    .fields {{
+        height: 1;
+        padding: 0 1;
+    }}
+    .fields > .label {{
+        width: auto;
+        padding: 0 1 0 0;
+    }}
+    .fields > Select {{
+        width: 42;
+        margin: 0 2 0 0;
+    }}
+    .fields > Select#names {{
+        width: 15;
+    }}
+    .fields > Select > SelectCurrent, .fields > Select:focus > SelectCurrent {{
+        border: none;
+        padding: 0 1;
+    }}
+    .fields > Select:focus > SelectCurrent {{
+        background: $block-cursor-blurred-background;
+    }}
+    .fields > Input, .fields > Input:focus {{
+        border: none;
+        height: 1;
+        width: 14;
+        padding: 0 1;
+        margin: 0 2 0 0;
+    }}
+    .fields > Checkbox, .fields > Checkbox:focus {{
+        border: none;
+        height: 1;
+        padding: 0 1 0 0;
     }}
     #loading {{
         padding: 1 2;
@@ -1198,12 +2086,21 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
         Binding("q", "quit", "Quit"),
         Binding("question_mark,f1", "toggle_keys", "Keys"),
         Binding("escape", "close", "Close", show=False),
-        Binding("1", "view('overview')", "Overview"),
-        Binding("2", "view('tree')", "Tree"),
+        Binding(
+            "1",
+            "view('overview')",
+            "Views",
+            key_display="1-4",
+            tooltip="1 the overview, 2 the tree, 3 the groups, 4 the redundant directories",
+        ),
+        Binding("2", "view('tree')", "Tree", show=False, system=True),
+        Binding("3", "view('groups')", "Groups", show=False, system=True),
+        Binding("4", "view('redundant')", "Redundant", show=False, system=True),
     ]
     MODES: ClassVar[dict[str, str | Callable[[], Screen[Any]]]] = {
         "loading": LoadingScreen,
         "overview": OverviewScreen,
+        "redundant": RedundantScreen,
     }
     DEFAULT_MODE: ClassVar[str] = "loading"
 
@@ -1230,8 +2127,12 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
         self.tree_screen: TreeScreen | None = None
         """The tree view, once shown."""
         self._tree_start: tuple[int | None, int | None] | None = None
+        self.groups_screen: GroupsScreen | None = None
+        """The groups view, once shown."""
+        self._groups_start = SECTIONS[0]
         self._quitting = threading.Event()
         self.add_mode("tree", self._new_tree)
+        self.add_mode("groups", self._new_groups)
 
     def on_mount(self) -> None:
         """Load the analysis in a thread worker."""
@@ -1345,15 +2246,30 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
         assert browser is not None
         return browser
 
+    def _tree_first(self) -> tuple[int | None, int | None]:
+        """Where the tree view starts (its directory, the entry highlighted): where a jump
+        asks, else the children of the root when there is one, the roots otherwise."""
+        if self._tree_start is not None:
+            return self._tree_start
+        roots = self._browser().roots()
+        return (roots[0].entry, None) if len(roots) == 1 else (None, None)
+
     def _new_tree(self) -> TreeScreen:
-        """The tree view, made when first shown: where a jump asks, else the children of the
-        root when there is one, the roots otherwise."""
-        start = self._tree_start
-        if start is None:
-            roots = self._browser().roots()
-            start = (roots[0].entry, None) if len(roots) == 1 else (None, None)
-        self.tree_screen = TreeScreen(*start)
+        """The tree view, made when first shown."""
+        self.tree_screen = TreeScreen(*self._tree_first())
         return self.tree_screen
+
+    def tree_directory(self) -> int | None:
+        """The directory that the tree view shows (none: the roots), or would show first."""
+        if self.tree_screen is not None:
+            return self.tree_screen.directory
+        return self._tree_first()[0]
+
+    async def _show_view(self, mode: str) -> None:
+        """Show the view ``mode``, the screens pushed on it closed."""
+        await self.switch_mode(mode)
+        while len(self.screen_stack) > 1:
+            self.pop_screen()
 
     async def show_in_tree(self, entry: int, *, inside: bool = False) -> None:
         """Show the entry ``entry`` in the tree view (the screens pushed on it closed): its row
@@ -1366,11 +2282,43 @@ class TuiApp(App[None]):  # pylint: disable=too-many-instance-attributes,too-man
             directory, highlight = (parents[-1] if parents else None), entry
         tree = self.tree_screen
         self._tree_start = (directory, highlight)  # For a tree view not made yet.
-        await self.switch_mode("tree")
-        while len(self.screen_stack) > 1:
-            self.pop_screen()
+        await self._show_view("tree")
         if tree is not None:
             tree.go_to(directory, highlight)
+
+    def _new_groups(self) -> GroupsScreen:
+        """The groups view, made when first shown."""
+        self.groups_screen = GroupsScreen(self._groups_start)
+        return self.groups_screen
+
+    async def show_groups(self, section: str) -> None:
+        """Show the groups of ``section`` in the groups view (the screens pushed on it
+        closed)."""
+        groups = self.groups_screen
+        self._groups_start = section  # For a groups view not made yet.
+        await self._show_view("groups")
+        if groups is not None:
+            groups.show_section(section)
+
+    async def show_redundant(self) -> None:
+        """Show the redundant directories view (the screens pushed on it closed)."""
+        await self._show_view("redundant")
+
+    def show_group(self, entry: int) -> None:
+        """Show the group of the entry ``entry``, or of the nearest directory holding it that
+        has one (the entry is then a copy implied by that group), on the current view; or say
+        why it has none."""
+        browser = self._browser()
+        found = browser.group_of(entry)
+        if found is None:
+            self.notify(_no_group(browser.item(entry)), severity="warning", timeout=10)
+            return
+        group, holder = found
+        screen: Screen[Any] = self.screen
+        if isinstance(screen, GroupScreen) and not screen.links and screen.number == group:
+            self.notify("This is its group.")
+            return
+        self.push_screen(GroupScreen(group, asked=(entry, holder)))
 
     async def open_entry(self, entry: int) -> None:
         """Open the entry ``entry``: a directory in the tree (its children), anything else in

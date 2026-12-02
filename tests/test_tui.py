@@ -11,6 +11,7 @@ scenario.
 import asyncio
 import gc
 import io
+import itertools
 import os
 import subprocess
 import sys
@@ -26,7 +27,7 @@ from conftest import TreeBuilder
 from support import Entry, HardLink, Symlink, Unreadable, skip_if_root
 
 import pydfm
-from pydfm.browse import ORDERS, PAGE, Browser, Page
+from pydfm.browse import ORDERS, PAGE, SECTIONS, Browser, Page
 from pydfm.catalog import Catalog, CatalogError
 from pydfm.cli import main
 from pydfm.core import Analysis
@@ -41,15 +42,19 @@ try:
     from textual.pilot import Pilot
     from textual.screen import Screen
     from textual.widget import Widget
-    from textual.widgets import ProgressBar, Static
+    from textual.widgets import Checkbox, Input, ProgressBar, Select, Static
 
     import pydfm.tui  # pylint: disable=ungrouped-imports
     from pydfm.tui import (
         Column,
+        GroupScreen,
+        GroupsScreen,
         LoadingScreen,
         OverviewScreen,
         PagedTable,
         PathLine,
+        RedundantDirectoryScreen,
+        RedundantScreen,
         TreeScreen,
         TuiApp,
         WhereScreen,
@@ -1091,6 +1096,652 @@ def test_where_counts_the_files_never_hashed(
     assert shown == ["Counting the files never hashed of its sizes elsewhere: 12 of 34…"] * 2
 
 
+# GROUPS #######################################################################
+
+X, Y, Z, F = b"x" * 100, b"y" * 50, b"z" * 300, b"f" * 70
+
+GROUPS: dict[str, Entry] = {
+    "r": {
+        "A": {"x": X, "y": Y, "sub": {"z": Z}, "node_modules": {"m.js": b"m1"}},
+        "B": {"x": X, "y": Y, "sub": {"z": Z}, "node_modules": {"m.js": b"m22"}},
+        "C": {"x": X, "f": F},
+        "E": {"z": Z},
+        "f1": F,
+        "f1-link": HardLink("r/f1"),
+        "f2": F,
+        "ref.txt": b"ref",
+        "repo.git": {"HEAD": b"ref"},
+        "s": {"repo.git": {"HEAD": b"ref"}},
+        "u": b"unique",
+        "h": HardLink("r/u"),
+    }
+}
+"""Groups of every kind (the rule ignoring ``node_modules``): duplicated directories holding
+ignored entries (A, B), with a copy implied by them (A/sub, E; B/sub), and atomic units (the
+``repo.git``); duplicated files whose names differ, one with a hard link (C/f, f1, f2), with a
+copy implied by A and B (A/x, C/x; B/x), inside the units (ref.txt and the HEAD files); two sets
+of hard links."""
+
+GROUPS_RULES = Rules(("node_modules",))
+
+
+def group_rows(r: str) -> dict[str, list[list[str]]]:
+    """The rows of each section of the groups of ``GROUPS`` (``r``: the path of its root)."""
+    return {
+        "directories": [
+            ["450 B", "450 B", "2", "3", "same", f"{r}/A/"],
+            ["300 B", "300 B", "2 +1", "1", "same", f"{r}/A/sub/"],
+            ["3 B", "3 B", "2", "1", "same", f"{r}/repo.git/"],
+        ],
+        "files": [
+            ["140 B", "70 B", "3", "", "differ", f"{r}/C/f"],
+            ["100 B", "100 B", "2 +1", "", "same", f"{r}/A/x"],
+            ["3 B", "3 B", "2 +1", "", "differ", f"{r}/ref.txt"],
+        ],
+        "inside": [],
+        "unverified": [],
+        "hard-links": [["70 B", "2", f"{r}/f1"], ["6 B", "2", f"{r}/h"]],
+    }
+
+
+def uncropped(rows: list[list[str]], expected: list[list[str]]) -> list[list[str]]:
+    """``rows`` with each cell showing a text of ``expected`` cropped by its beginning replaced
+    by that text (to compare them with a readable difference)."""
+    empty: list[str] = []
+    pairs = itertools.zip_longest(rows, expected, fillvalue=empty)
+    return [
+        [want if shows(cell, want) else cell for cell, want in zip(row, wants)] + row[len(wants) :]
+        for row, wants in pairs
+    ]
+
+
+def entry_at(browser: Browser, path: Path) -> int:
+    """The entry of the analysis at ``path``."""
+    found = browser.entry_of(str(path))
+    assert found is not None
+    return found
+
+
+def groups_shown(screen: GroupsScreen) -> dict[str, Any]:
+    """What the groups view shows: its section, whether its names are a field, the labels of
+    its columns, its rows, the bottom line of the list and the line describing the highlighted
+    row."""
+    table = screen.query_one("#groups", PagedTable)
+    return {
+        "section": screen.query_one("#section", Select).value,
+        "names": not screen.query_one("#names", Select).disabled,
+        "labels": [str(column.label) for column in table.ordered_columns],
+        "rows": cells(table),
+        "subtitle": str(table.border_subtitle),
+        "detail": detail(screen),
+    }
+
+
+def group_shown(screen: GroupScreen) -> dict[str, Any]:
+    """What the screen of a group shows: its head, its rows, the highlighted one, and the line
+    describing it."""
+    table = screen.query_one("#members", PagedTable)
+    return {
+        "head": text_of(screen.query_one("#group-head", Static)).split("\n"),
+        "rows": cells(table),
+        "position": table.position,
+        "detail": detail(screen),
+    }
+
+
+def json_sections(analysis: Analysis) -> dict[str, list[str]]:
+    """The path of the first copy of each group of each section, from the JSON report."""
+    firsts: dict[str, list[str]] = {name: [] for name in SECTIONS}
+    for group in to_json(analysis)["groups"]:
+        if not group["verified"]:
+            section = "unverified"
+        elif group["inside_duplicate"]:
+            section = "inside"
+        else:
+            section = "directories" if group["kind"] == "directory" else "files"
+        firsts[section].append(group["members"][0]["path"])
+    firsts["hard-links"] = [links["paths"][0] for links in to_json(analysis)["hard_links"]]
+    return firsts
+
+
+@pytest.mark.parametrize("size", SIZES)
+def test_groups_view(size: tuple[int, int], tree: TreeBuilder) -> None:
+    """``3`` shows the groups of the first section, as in the report, the list focused; ``]``
+    and ``[`` go through the sections (the field of the section following), the hard links in
+    columns of their own, without the field of the names; the line under the list describes
+    the group highlighted."""
+    base = tree(GROUPS).resolve()
+    app = TuiApp(str(scanned(base, ["r"])), rules=GROUPS_RULES)
+    seen: dict[str, Any] = {}
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        await loaded(pilot)
+        await pilot.press("3")
+        screen = await showing(pilot, GroupsScreen)
+        seen["analysis"] = screen.browser.analysis
+        seen["focused"] = screen.focused
+        seen["sections"] = [groups_shown(screen)]
+        for _ in SECTIONS:
+            await pilot.press("right_square_bracket")
+            seen["sections"].append(groups_shown(screen))
+        await pilot.press("left_square_bracket")
+        seen["back"] = groups_shown(screen)
+        await pilot.press("q")
+
+    run_app(app, scenario, size)
+    r = quote(str(base / "r"))
+    expected = group_rows(r)
+    shown = seen["sections"]
+    assert [view["section"] for view in shown] == [*SECTIONS, SECTIONS[0]]
+    assert seen["focused"] is not None and seen["focused"].id == "groups"
+    for view in shown:
+        rows = expected[view["section"]]
+        assert uncropped(view["rows"], rows) == rows, view["section"]
+        assert view["subtitle"] == (f"rows 1–{len(rows)} of {len(rows)}" if rows else "no rows")
+        assert view["names"] == (view["section"] != "hard-links")
+    for name, paths in json_sections(seen["analysis"]).items():  # As in the JSON report.
+        slash = "/" if name == "directories" else ""
+        assert [row[-1] for row in expected[name]] == [quote(path) + slash for path in paths]
+    assert shown[0]["labels"] == ["Recoverable", "Size", "Copies", "Files", "Names", "First copy"]
+    assert shown[4]["labels"] == ["Size", "Paths", "First path"]
+    assert shown[0]["detail"] == (
+        f"{r}/A/: 2 copies of 450 B (3 files each); identical except ignored entries, names "
+        "identical; up to 450 B recoverable by keeping one copy"
+    )
+    assert shown[1]["detail"] == (
+        f"{r}/C/f: 3 copies of 70 B; names differ; up to 140 B recoverable by keeping one copy"
+    )
+    assert shown[4]["detail"] == (
+        f"{r}/f1: 2 hard links of 70 B: the same data under several paths, nothing to recover "
+        "by deleting one of them"
+    )
+    assert seen["back"] == shown[4]
+
+
+async def files_groups(pilot: Pilot[Any]) -> GroupsScreen:
+    """Wait until the analysis is loaded, show the groups of files, and return the view."""
+    await loaded(pilot)
+    await pilot.press("3")
+    screen = await showing(pilot, GroupsScreen)
+    screen.show_section("files")
+    await pilot.pause()
+    return screen
+
+
+def test_groups_min_size_and_names(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fields of the minimum size (the printable keys typed into it, Enter applying it, an
+    invalid size refused) and of the names filter the groups as the browser does; Tab moves to
+    the fields, Escape back to the list; the line under the list describes the field
+    focused."""
+    base = tree(GROUPS).resolve()
+    app = TuiApp(str(scanned(base, ["r"])), rules=GROUPS_RULES)
+    notices: list[str] = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: notices.append(message))
+    seen: dict[str, Any] = {}
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        screen = await files_groups(pilot)
+        table = screen.query_one("#groups", PagedTable)
+        field = screen.query_one("#min-size", Input)
+        await pilot.press("tab")
+        seen["tab"] = (screen.focused, detail(screen))
+        field.focus()
+        await pilot.press("1", "q", "enter")  # Typed into the field: neither a view nor quit.
+        seen["invalid"] = (field.value, list(notices))
+        await pilot.press("backspace", "0", "0", "enter")
+        seen["min size"] = (cells(table), detail(screen), type(pilot.app.screen).__name__)
+        await pilot.press("escape")
+        seen["escape"] = screen.focused
+        field.value = ""
+        field.focus()
+        await pilot.press("enter")
+        screen.query_one("#names", Select).focus()
+        await pilot.press("enter", "down", "down", "enter")  # Names that differ.
+        seen["names"] = (screen.names, cells(table))
+        screen.query_one("#names", Select).value = "identical"
+        await pilot.pause()
+        seen["identical"] = cells(table)
+        await pilot.press("q")
+
+    run_app(app, scenario, (120, 40))
+    files = group_rows(quote(str(base / "r")))["files"]
+    focused, shown = seen["tab"]
+    assert focused.id == "section" and shown.startswith("The section of the groups, as in the")
+    assert seen["invalid"] == ("1q", [pydfm.tui._INVALID_SIZE])  # pylint: disable=W0212
+    rows, shown, screen = seen["min size"]
+    assert uncropped(rows, files[1:2]) == files[1:2]  # Copies of 100 bytes at least.
+    assert shown.startswith("The minimum size of one copy") and screen == "GroupsScreen"
+    assert seen["escape"] is not None and seen["escape"].id == "groups"
+    names, rows = seen["names"]
+    assert names == "differ" and uncropped(rows, [files[0], files[2]]) == [files[0], files[2]]
+    assert uncropped(seen["identical"], files[1:2]) == files[1:2]
+
+
+def test_groups_under_the_tree(tree: TreeBuilder) -> None:
+    """ "Under the directory of the tree" lists the groups with a copy at or below the directory
+    that the tree shows, followed when the tree shows another one (above the roots: every
+    group), the directory named above the list."""
+    base = tree(GROUPS).resolve()
+    app = TuiApp(str(scanned(base, ["r"])), rules=GROUPS_RULES)
+    seen: list[tuple[list[list[str]], str, bool]] = []
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        screen = await files_groups(pilot)
+        table = screen.query_one("#groups", PagedTable)
+        under = screen.query_one("#under-path", PathLine)
+        await app.show_in_tree(entry_at(screen.browser, base / "r" / "C"), inside=True)
+        await pilot.press("3")
+        await showing(pilot, GroupsScreen)
+        screen.query_one("#under", Checkbox).focus()
+        for keys in (["space"], ["2", "backspace", "3"], ["2", "backspace", "3"], ["space"]):
+            await pilot.press(*keys)  # On, the tree up to r, above the roots, off.
+            await showing(pilot, GroupsScreen)
+            seen.append((cells(table), under.path_text.plain, displayed(under)))
+        await pilot.press("q")
+
+    run_app(app, scenario, (120, 40))
+    r = quote(str(base / "r"))
+    files = group_rows(r)["files"]
+    roots = "Under the roots of the selection: every row"
+    expected = [
+        (files[:2], f"Under {r}/C/", True),  # C/f and C/x: their groups.
+        (files, f"Under {r}/", True),
+        (files, roots, True),
+        (files, roots, False),
+    ]
+    assert [
+        (uncropped(rows, want[0]), path, shown)
+        for (rows, path, shown), want in zip(seen, expected, strict=True)
+    ] == expected
+
+
+def test_group_screen(tree: TreeBuilder) -> None:
+    """Enter on a group shows its members, each followed by the other paths of its data, with
+    their mounted state and notes (ignored entries, units), and its implied copies; Enter on a
+    member opens it, ``t`` shows it in the tree; a set of hard links lists its paths."""
+    base = tree(GROUPS).resolve()
+    catalog = scanned(base, ["r"])
+    app = TuiApp(str(catalog), rules=GROUPS_RULES)
+    seen: dict[object, Any] = {}
+
+    async def group(pilot: Pilot[Any], section: str, row: int) -> GroupScreen:
+        """Open the group ``row`` of ``section``."""
+        await app.show_groups(section)
+        screen = await showing(pilot, GroupsScreen)
+        screen.query_one("#groups", PagedTable).go(row)
+        await pilot.press("enter")
+        return await showing(pilot, GroupScreen)
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        await loaded(pilot)
+        for section, row in [("directories", 0), ("directories", 2), ("files", 0), ("files", 2)]:
+            seen[section, row] = group_shown(await group(pilot, section, row))
+        seen["links"] = group_shown(await group(pilot, "hard-links", 0))
+        screen = await group(pilot, "files", 0)
+        screen.query_one("#members", PagedTable).go(2)  # f1-link
+        await pilot.pause()
+        seen["linked"] = detail(screen)
+        await pilot.press("enter")  # A file: where else.
+        seen["where"] = where_shown(await showing(pilot, WhereScreen))
+        await pilot.press("escape")
+        await showing(pilot, GroupScreen)
+        await pilot.press("t")
+        seen["tree"] = tree_shown(await showing(pilot, TreeScreen))
+        await pilot.press("3")
+        seen["back"] = type(await showing(pilot, GroupScreen)).__name__
+        await pilot.press("q")
+
+    run_app(app, scenario, (120, 40))
+    r = quote(str(base / "r"))
+    assert seen["directories", 0]["head"] == [
+        "Duplicated directories",
+        "2 copies of 450 B (3 files each); identical except ignored entries, names identical; "
+        "up to 450 B recoverable by keeping one copy.",
+    ]
+    rows = [[f"{r}/A/", "copy", "yes", "+1 ignored"], [f"{r}/B/", "copy", "yes", "+1 ignored"]]
+    assert uncropped(seen["directories", 0]["rows"], rows) == rows
+    assert seen["directories", 0]["detail"] == (
+        f"{r}/A/: a copy; holds 1 ignored entry of 2 B (the copies are identical except these "
+        "entries)"
+    )
+    assert seen["directories", 2]["head"][1] == (
+        "2 copies of 3 B (1 file each); names identical; up to 3 B recoverable by keeping one "
+        "copy."
+    )
+    rows = [[f"{r}/repo.git/", "copy", "yes", "unit"], [f"{r}/s/repo.git/", "copy", "yes", "unit"]]
+    assert uncropped(seen["directories", 2]["rows"], rows) == rows
+    assert seen["directories", 2]["detail"] == (
+        f"{r}/repo.git/: a copy; an atomic unit (one content, compared whole)"
+    )
+    assert seen["files", 0]["head"] == [
+        "Duplicated files",
+        "3 copies of 70 B; names differ; up to 140 B recoverable by keeping one copy.",
+    ]
+    rows = [
+        [f"{r}/C/f", "copy", "yes", ""],
+        [f"{r}/f1", "copy", "yes", ""],
+        [f"{r}/f1-link", "linked", "yes", ""],
+        [f"{r}/f2", "copy", "yes", ""],
+    ]
+    assert uncropped(seen["files", 0]["rows"], rows) == rows
+    assert seen["linked"] == (
+        f"{r}/f1-link: the same data as {r}/f1 (a hard link): deleting one of them frees nothing"
+    )
+    assert seen["files", 2]["head"][1] == (
+        "2 copies of 3 B; names differ; + 1 more copy inside the copies of duplicated parent "
+        "directories; up to 3 B recoverable by keeping one copy."
+    )
+    rows = [
+        [f"{r}/ref.txt", "copy", "yes", ""],
+        [f"{r}/repo.git/HEAD", "copy", "yes", "inside unit"],
+    ]
+    assert uncropped(seen["files", 2]["rows"], rows) == rows
+    assert seen["links"]["head"] == [
+        "Hard links",
+        "2 hard links of 70 B: the same data under several paths, nothing to recover by deleting "
+        "one of them.",
+    ]
+    rows = [[f"{r}/f1", "yes"], [f"{r}/f1-link", "yes"]]
+    assert uncropped(seen["links"]["rows"], rows) == rows
+    assert seen["where"]["entry"][0] == f"{r}/f1-link"
+    assert [row[0] for row in seen["where"]["rows"]] == [f"{r}/C/f", f"{r}/f1", f"{r}/f2"]
+    assert seen["tree"]["path"] == f"{r}/"
+    assert seen["tree"]["rows"][seen["tree"]["position"]][5] == "f1-link"
+    assert seen["back"] == "GroupScreen"  # The screen pushed on the groups view stays.
+
+
+def test_group_screen_of_candidates_and_unmounted_copies(tree: TreeBuilder) -> None:
+    """The group of candidates (a preview) says that they are not verified; the copies of a
+    volume no longer at the path of its scan are not mounted."""
+    base = tree({"r": {"x": X, "d": {"x": X}}, "s": {"x": X, "d": {"x": X}}}).resolve()
+    catalog = base.parent / f"{base.name}-preview.sqlite"
+    with Catalog(catalog) as opened:
+        opened.scan([base / "r"], mode="preview")
+    other = scanned(base, ["r", "s"])
+    (base / "s").rename(base / "unplugged")
+    seen: list[dict[str, Any]] = []
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        await loaded(pilot)
+        await pilot.press("3")
+        screen = await showing(pilot, GroupsScreen)
+        section = "unverified" if screen.browser.sections()[3].count else "directories"
+        screen.show_section(section)
+        await pilot.pause()
+        await pilot.press("enter")
+        seen.append(group_shown(await showing(pilot, GroupScreen)))
+        await pilot.press("q")
+
+    run_app(TuiApp(str(catalog)), scenario, (120, 40))
+    run_app(TuiApp(str(other)), scenario, (120, 40))
+    assert len(seen) == 2
+    assert seen[0]["head"][0] == "Candidates, not verified"
+    assert seen[0]["head"][1].endswith(
+        "; candidates, not verified: the same sizes and names, never hashed (see the issues)."
+    )
+    r, s = quote(str(base / "r")), quote(str(base / "s"))
+    rows = [[f"{r}/", "copy", "yes", ""], [f"{s}/", "copy", "no", ""]]
+    assert uncropped(seen[1]["rows"], rows) == rows
+
+
+def test_group_key(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``g`` on a row naming an entry shows its group, the row of the entry highlighted when
+    listed, and how the entry belongs to it (a copy, the same data as one, a copy implied, or
+    inside one); it says why when there is none, and when it is the group shown."""
+    base = tree(GROUPS).resolve()
+    catalog = scanned(base, ["r"])
+    app = TuiApp(str(catalog), rules=GROUPS_RULES)
+    notices: list[str] = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: notices.append(message))
+    seen: dict[str, Any] = {}
+    asked = ["B", "B/y", "B/sub", "f1-link", "s/repo.git/HEAD", "u", "A/node_modules"]
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        screen = await tree_view(pilot)
+        browser = screen.browser
+        for path in asked:
+            await app.show_in_tree(entry_at(browser, base / "r" / path))
+            await pilot.pause()
+            await pilot.press("g")
+            await pilot.pause()
+            if isinstance(pilot.app.screen, GroupScreen):
+                seen[path] = group_shown(pilot.app.screen)
+            else:
+                seen[path] = notices[-1]
+        await app.show_in_tree(entry_at(browser, base / "r" / "B"))
+        await pilot.press("g")
+        await showing(pilot, GroupScreen)
+        await pilot.press("g")  # On the row of B, in its group.
+        seen["again"] = (notices[-1], len(pilot.app.screen_stack))
+        await pilot.press("q")
+
+    run_app(app, scenario, (120, 40))
+    r = quote(str(base / "r"))
+    assert seen["B"]["head"][2] == f"Asked: {r}/B/: a copy listed (highlighted)."
+    assert seen["B"]["position"] == 1 and seen["B"]["detail"].startswith(f"{r}/B/: a copy")
+    assert seen["B/y"]["head"][2] == (
+        f"Asked: {r}/B/y: inside {r}/B/, a copy listed (highlighted)."
+    )
+    assert seen["B/y"]["position"] == 1
+    assert seen["B/sub"]["head"] == [
+        "Duplicated directories",
+        "2 copies of 300 B (1 file each); names identical; + 1 more copy inside the copies of "
+        "duplicated parent directories; up to 300 B recoverable by keeping one copy.",
+        f"Asked: {r}/B/sub/: a further copy, implied by the copies of a duplicated parent "
+        "directory (not listed).",
+    ]
+    assert seen["B/sub"]["position"] == 0
+    assert seen["f1-link"]["head"][2] == (
+        f"Asked: {r}/f1-link: the same data as a copy listed (highlighted)."
+    )
+    assert seen["f1-link"]["position"] == 2
+    assert seen["s/repo.git/HEAD"]["head"][2] == (
+        f"Asked: {r}/s/repo.git/HEAD: a further copy, implied by the copies of a duplicated "
+        "parent directory (not listed)."
+    )
+    assert seen["u"] == (
+        "No group: no independent copy of it exists in the selection (where else: w)."
+    )
+    assert seen["A/node_modules"] == (
+        "No group: ignored by the rules: analyzed as if deleted, never a copy."
+    )
+    assert seen["again"] == ("This is its group.", 2)
+
+
+# REDUNDANT DIRECTORIES ########################################################
+
+BIG = b"b" * 1000
+
+REDUNDANT: dict[str, Entry] = {
+    "r": {
+        "A": {"x": X, "y": Y},
+        "C": {"x": X, "f": F},
+        "D": {"big": BIG, "tiny": b"t", "hollow": {}},
+        "W": {"a": b"a" * 400, "b": b"b" * 300, "c": b"c" * 200, "d": b"d" * 100},
+        "W1": {"a": b"a" * 400},
+        "W2": {"b": b"b" * 300},
+        "W3": {"c": b"c" * 200},
+        "W4": {"d": b"d" * 100},
+        "big-copy": BIG,
+        "f1": F,
+    }
+}
+"""Redundant directories: all of the contents of C, W and W1 to W4 exist elsewhere (those of W
+in four directories), almost all of those of D (a byte and an empty directory found nowhere
+else)."""
+
+
+def redundant_shown(screen: RedundantDirectoryScreen) -> dict[str, Any]:
+    """What the screen of a redundant directory shows: its head, its witnesses, the line of the
+    others, its contents found nowhere else."""
+    other = screen.query_one("#other-witnesses", Static)
+    return {
+        "head": text_of(screen.query_one("#redundant-head", Static)).split("\n"),
+        "witnesses": cells(screen.query_one("#witnesses", PagedTable)),
+        "other": text_of(other) if displayed(other) else None,
+        "unique": cells(screen.query_one("#unique", PagedTable)),
+        "detail": detail(screen),
+    }
+
+
+@pytest.mark.parametrize("size", SIZES)
+def test_redundant_view(size: tuple[int, int], tree: TreeBuilder) -> None:
+    """``4`` shows the redundant directories as in the report; Enter opens one: its witnesses,
+    the others counted, its contents found nowhere else, the warning that each one is judged
+    alone."""
+    base = tree(REDUNDANT).resolve()
+    catalog = scanned(base, ["r"])
+    with Catalog(catalog, readonly=True) as opened:
+        analysis = opened.analyze(None)
+    app = TuiApp(str(catalog))
+    seen: dict[object, Any] = {}
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        await loaded(pilot)
+        await pilot.press("4")
+        screen = await showing(pilot, RedundantScreen)
+        table = screen.query_one("#redundant", PagedTable)
+        seen["rows"] = cells(table)
+        seen["note"] = text_of(screen.query_one("#redundant-note", Static))
+        seen["detail"] = detail(screen)
+        for row in (0, 6):  # W, then D.
+            table.go(row)
+            await pilot.press("enter")
+            seen[row] = redundant_shown(await showing(pilot, RedundantDirectoryScreen))
+            await pilot.press("escape")
+            await showing(pilot, RedundantScreen)
+        await pilot.press("q")
+
+    run_app(app, scenario, size)
+    r = quote(str(base / "r"))
+    rows = [
+        ["1000 B", "1000 B", "0 B", "4", f"{r}/W/"],
+        ["400 B", "400 B", "0 B", "1", f"{r}/W1/"],
+        ["300 B", "300 B", "0 B", "1", f"{r}/W2/"],
+        ["200 B", "200 B", "0 B", "1", f"{r}/W3/"],
+        ["170 B", "170 B", "0 B", "2", f"{r}/C/"],
+        ["100 B", "100 B", "0 B", "1", f"{r}/W4/"],
+        ["1001 B", "1001 B", "1 B", "1", f"{r}/D/"],
+    ]
+    assert uncropped(seen["rows"], rows) == rows
+    assert [row[-1] for row in rows] == [
+        quote(item["path"]) + "/" for item in to_json(analysis)["redundant"]
+    ]
+    assert seen["note"] == (
+        "Each directory is judged alone: deleting several of them can lose data, as their "
+        "copies may be in each other."
+    )
+    assert seen["detail"] == (
+        f"{r}/W/: 1000 B in 4 files; all of its contents exist elsewhere, without being an exact "
+        "copy; deleting it frees 1000 B"
+    )
+    w = seen[0]
+    assert w["head"] == [
+        f"{r}/W/",
+        "1000 B in 4 files; all of its contents exist elsewhere, without being an exact copy; "
+        "deleting it frees 1000 B.",
+        seen["note"],
+    ]
+    witnesses = [
+        [f"{r}/W1/", "400 B", "40%", "yes"],
+        [f"{r}/W2/", "300 B", "30%", "yes"],
+        [f"{r}/W3/", "200 B", "20%", "yes"],
+    ]
+    assert uncropped(w["witnesses"], witnesses) == witnesses
+    assert w["other"] == "+ copies in 1 more directory" and w["unique"] == []
+    assert w["detail"] == f"{r}/W1/: holds copies of 40% of its bytes (400 B)"
+    d = seen[6]
+    assert d["head"][1] == (
+        "1001 B in 2 files; 2 contents found nowhere else (1 B), the others elsewhere; deleting "
+        "it frees 1001 B."
+    )
+    assert uncropped(d["witnesses"], [[f"{r}/", "1000 B", "99%", "yes"]]) == [
+        [f"{r}/", "1000 B", "99%", "yes"]
+    ]
+    assert d["other"] is None
+    unique = [["file", "1 B", f"{r}/D/tiny"], ["empty dir", "0 B", f"{r}/D/hollow/"]]
+    assert uncropped(d["unique"], unique) == unique
+
+
+def test_redundant_jumps_and_filter(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``t`` on a witness shows it in the tree, ``g`` on a content found nowhere else says that
+    it has no group; "under the directory of the tree" lists the redundant directories at or
+    below it."""
+    base = tree(REDUNDANT).resolve()
+    app = TuiApp(str(scanned(base, ["r"])))
+    notices: list[str] = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: notices.append(message))
+    seen: dict[str, Any] = {}
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        await loaded(pilot)
+        await pilot.press("4")
+        screen = await showing(pilot, RedundantScreen)
+        screen.query_one("#redundant", PagedTable).go(6)  # D
+        await pilot.press("enter")
+        directory = await showing(pilot, RedundantDirectoryScreen)
+        directory.query_one("#unique", PagedTable).focus()
+        await pilot.press("g")  # D/tiny
+        seen["g"] = list(notices)
+        directory.query_one("#witnesses", PagedTable).focus()
+        await pilot.press("t")  # The witness of D: r, among the roots.
+        seen["tree"] = tree_shown(await showing(pilot, TreeScreen))
+        await app.show_in_tree(entry_at(screen.browser, base / "r" / "W"), inside=True)
+        await pilot.press("4", "escape")
+        await showing(pilot, RedundantScreen)
+        screen.query_one("#under", Checkbox).value = True
+        await pilot.pause()
+        seen["under W"] = cells(screen.query_one("#redundant", PagedTable))
+        await pilot.press("q")
+
+    run_app(app, scenario, (120, 40))
+    r = quote(str(base / "r"))
+    assert seen["g"] == [
+        "No group: no independent copy of it exists in the selection (where else: w)."
+    ]
+    assert seen["tree"]["path"] == "The roots of the selection"
+    assert seen["tree"]["position"] == 0
+    rows = [["1000 B", "1000 B", "0 B", "4", f"{r}/W/"]]
+    assert uncropped(seen["under W"], rows) == rows
+
+
+def test_overview_opens_findings(tree: TreeBuilder, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enter on a finding of the overview opens its view: a section of the groups (the screens
+    pushed on that view closed), the redundant directories; the others say where to look."""
+    base = tree(OVERVIEW).resolve()
+    catalog = scanned(base, ["r"], exclude=["*.tmp"])
+    app = TuiApp(str(catalog), rules=Rules(("node_modules",)))
+    notices: list[str] = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: notices.append(message))
+    seen: list[tuple[str, object, int]] = []
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        await loaded(pilot)
+        await pilot.press("3", "enter")  # A group pushed on the groups view.
+        await showing(pilot, GroupScreen)
+        for row in range(8):
+            await pilot.press("1")
+            screen = await showing(pilot, OverviewScreen)
+            findings = screen.query_one("#findings", PagedTable)
+            findings.focus()
+            findings.go(row)
+            await pilot.press("enter")
+            await pilot.pause()
+            shown: Screen[Any] = pilot.app.screen
+            what = shown.section if isinstance(shown, GroupsScreen) else notices[-1:]
+            seen.append((type(shown).__name__, what, len(pilot.app.screen_stack)))
+        await pilot.press("q")
+
+    run_app(app, scenario, (120, 40))
+    sections = [("GroupsScreen", name, 1) for name in SECTIONS]
+    assert seen == [
+        *sections,
+        ("RedundantScreen", [], 1),
+        ("OverviewScreen", [pydfm.tui._EMPTY_ITEMS], 1),  # pylint: disable=W0212
+        ("OverviewScreen", [pydfm.tui._IGNORED_ENTRIES], 1),  # pylint: disable=W0212
+    ]
+
+
 # JUMPS AND OUTSIDE INTERACTIONS ###############################################
 
 
@@ -1138,7 +1789,7 @@ def test_overview_opens_entries(tree: TreeBuilder, monkeypatch: pytest.MonkeyPat
         seen["w"] = where_shown(await showing(pilot, WhereScreen))
         await pilot.press("escape")
         findings = await overview(pilot, "findings")
-        await pilot.press("w", "t", "c", "o", "enter")
+        await pilot.press("w", "t", "g", "c", "o")
         seen["findings"] = (pilot.app.screen, len(pilot.app.screen_stack), list(notices))
         assert pilot.app.screen.focused is findings
         await pilot.press("q")
@@ -1418,6 +2069,42 @@ def test_keys_panel(tree: TreeBuilder) -> None:
 
     run_app(app, scenario)
     assert seen == [1, 0, 1, 0]
+
+
+def test_footers_fit_80_columns(tree: TreeBuilder) -> None:
+    """The keys shown at the bottom of every view, and of every screen pushed on a view, fit in
+    80 columns (the keys of the views ``2`` to ``4`` are shown as one, ``1-4``)."""
+    base = tree(GROUPS).resolve()
+    catalog = scanned(base, ["r"])
+    app = TuiApp(str(catalog), rules=GROUPS_RULES)
+    seen: dict[str, tuple[int, list[str]]] = {}
+
+    def footer(name: str, screen: Screen[Any]) -> None:
+        keys = list(screen.query("FooterKey"))
+        seen[name] = (max(key.region.right for key in keys), [str(key.region) for key in keys])
+
+    views: list[tuple[str, type[Screen[Any]]]] = [
+        ("2", TreeScreen),
+        ("w", WhereScreen),
+        ("3", GroupsScreen),
+        ("enter", GroupScreen),
+        ("4", RedundantScreen),
+        ("enter", RedundantDirectoryScreen),
+    ]
+
+    async def scenario(pilot: Pilot[Any]) -> None:
+        footer("overview", await loaded(pilot))
+        for key, kind in views:
+            await pilot.press(key)
+            footer(kind.__name__, await showing(pilot, kind))
+        await pilot.press("3", "escape", "tab")  # A field of the groups.
+        await pilot.pause()
+        footer("field", pilot.app.screen)
+        await pilot.press("q")
+
+    run_app(app, scenario)
+    assert len(seen) == 8
+    assert all(right <= 80 for right, _ in seen.values()), seen
 
 
 def test_terminal_too_small(tree: TreeBuilder) -> None:

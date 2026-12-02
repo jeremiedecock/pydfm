@@ -1873,7 +1873,7 @@ priorities (integrity, then scale, then comfort).
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
 | **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; done on 2026-12-01, its optional step 4b.4 included) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; the cache directories of `CACHEDIR.TAG` (`ignore_cache_tags`) as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
-| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; steps 5a.1 (the browsing layer), 5a.2 (the skeleton of the application: the command, the load, the overview, the paged lists) and 5a.3 (the tree browser, "where else is this?", copying and opening) done on 2026-12-01. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
+| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; steps 5a.1 (the browsing layer), 5a.2 (the skeleton of the application: the command, the load, the overview, the paged lists) and 5a.3 (the tree browser, "where else is this?", copying and opening) done on 2026-12-01, step 5a.4 (the duplicate groups, the redundant directories and the jumps between views) on 2026-12-02. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
 | **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
@@ -2252,7 +2252,8 @@ the containment property of the oracle holds (no `xfail` left).
     entry); `where` does not report the contents of a directory found nowhere else yet.
 
 **Phase 5a: the TUI (specified on 2026-11-29, step 5a.0; steps 5a.1 to 5a.3 done on
-2026-12-01, their statuses after the steps; steps 5a.4 to 5a.6 to do).** What it
+2026-12-01, step 5a.4 on 2026-12-02, their statuses after the steps; steps 5a.5 and 5a.6 to
+do).** What it
 shows is in 2.7; how it is built is specified below, in steps that each fit one session and end
 with all checks passing (`just lint`, `just mypy`, `just test`, `just deb`), this plan updated.
 
@@ -2898,6 +2899,117 @@ copying and opening, as specified above. 379 tests (14 new), about 110 s.
   mouse click opens a row at once; the count of the files never hashed is cancelled at its
   next report (every 10⁵ entries: a few ms).
 
+**Status of step 5a.4 (done, 2026-12-02).** The duplicate groups and the redundant
+directories, and the jumps between views, as specified above. 391 tests (12 new), about
+155 s.
+- *Code:*
+  - `tui.py`: `GroupsScreen` (the mode `groups`, key `3`): the groups of a section in the order
+    of the report (`Browser.groups()`), with fields above the list: the section (a `Select`,
+    each option with its count; `[` and `]` the previous and the next one, in a circle), the
+    names (any, identical, differ; disabled on the hard links, every set listed), the minimum
+    size of a copy (an `Input` in the syntax of `parse_size()`, empty for any size; Enter
+    applies it; an invalid size is refused by a notification that never repeats what was
+    typed: notifications are markup), and "under the directory of the tree" (a `Checkbox`: the
+    groups with a copy at or below the directory that the tree view shows, named on a line
+    above the list, followed when the tree shows another one; above the roots, every group).
+    Columns Recoverable, Size, Copies (those listed, `+` those implied: `2 +1`), Files (of each
+    copy of a directory), Names (`same`, `differ`) and First copy; for the hard links Size,
+    Paths and First path. Enter opens the group: `GroupScreen` (pushed on the view; Escape
+    returns): its section, its copies, size, names (identical except ignored entries), the
+    copies implied inside the copies of duplicated parent directories, the bytes recoverable
+    or that they are candidates, then its members, each followed by the other paths of its
+    data (Data `linked`: hard links, or hard-linked copies of a directory), with Mounted and
+    Notes (`unit`, `inside unit`, `+N ignored`), paged over the members and their paths (a
+    prefix sum of the rows of the members when some have other paths, else the pages of
+    `Browser.members()`); a set of hard links lists its paths, mounted or not.
+    `RedundantScreen` (the mode `redundant`, key `4`): the warning that each directory is
+    judged alone, "under the directory of the tree", columns Freed, Size, Unique (0 B when all
+    of its contents exist elsewhere), Witnesses (every directory holding copies, the others
+    included) and Path; Enter opens `RedundantDirectoryScreen` (pushed): its path, its size and
+    files (+ its ignored entries), its contents found nowhere else, the bytes that deleting it
+    frees ("only" when hard links elsewhere keep some), the warning, its witnesses (Directory,
+    Bytes, Share of its bytes rounded down, Mounted) and the number of the others, then its
+    contents found nowhere else (Kind: file, empty dir, symlink, special, unit; Size; Path).
+    `g` on any row naming an entry (`TuiApp.show_group()`): the group of `Browser.group_of()`
+    pushed on the current view, with a line saying how the entry belongs to it (a copy listed,
+    the same data as one, a further copy implied by the copies of a duplicated parent
+    directory, or inside a directory that is one of these), the row of that copy highlighted
+    when listed; without a group, a notification says why (its state, a group not listed: below
+    the minimum size or only inside units, candidates, no independent copy); on the group
+    shown, "This is its group.". The overview: Enter on a finding opens its view, a section of
+    the groups (`show_groups()`: the screens pushed on the view closed) or the redundant
+    directories (`show_redundant()`); the empty items and the ignored entries, which have no
+    view, answer with a notice saying where to look. The rows naming an entry now include the
+    members and their other paths, the paths of a set of hard links, the redundant directories
+    (Enter opens their screen, `t` shows them in the tree), their witnesses and contents found
+    nowhere else. `_Filtered`, the base of the views with fields: Tab and Shift-Tab between the
+    fields and the list, Escape leaves a field for the list (shown in the footer only in a
+    field), the line under the list describes the field focused; the printable keys typed into
+    the minimum size are the field's (Textual's `Input` consumes them: neither `q` nor the keys
+    of the views act there). The keys of the views as one footer entry, `1-4 Views` (its
+    tooltip in the keys panel names them; `2` to `4` hidden as system keys), and `[ ]`: every
+    footer fits in 80 columns (the tree's 66 columns, a group's 72). `TuiApp.tree_directory()`;
+    `PagedTable.set_columns()` may change the columns themselves.
+  - `core.py`: `Member.same_data_entries` (the entries of `same_data`, a required keyword
+    argument, `compare=False`), for the rows of the other paths of a member.
+  - `browse.py`: `Browser.mounted(entry)`, public (it was private): the mounted state of the
+    members and of their other paths.
+- *Tests:* `test_tui.py` (12 new, 53 in all): the groups view at 80 × 24 and 120 × 40 (every
+  section against the JSON report, `]` and `[` in a circle, the columns of the hard links, the
+  field of the names disabled there, the lines describing the rows), its fields (Tab, the
+  printable keys typed into the minimum size, an invalid size refused, a size applied, Escape
+  back to the list, the names chosen with the keys of the `Select`, "under the directory of the
+  tree" following the tree down, up and above the roots, then off), the screen of a group
+  (members holding ignored entries, units, a member inside a unit and a copy implied, a hard
+  link of a member as a row of its own, the paths of a set of hard links, Enter and `t` on a
+  row), candidates (a preview) and copies of a volume not mounted, `g` (a copy listed, a file
+  inside one, a copy implied, the same data as a copy, a file implied inside a unit, a file
+  without copy, an ignored entry, the group shown), the redundant directories at both sizes
+  (the rows against the JSON report, the screens of a fully and of an almost redundant
+  directory with four witnesses and contents found nowhere else), their jumps and filter,
+  Enter on each finding of the overview, the footers of every view within 80 columns.
+  `test_browse.py`: `same_data_entries`, `mounted()`. Three deliberate mutations (the other
+  paths of a member shown as copies, the filter not following the tree, `g` on the group
+  shown pushing it again) are each caught.
+- *Measured* (the realistic tree of `test_scale.py` at 10⁶ files: 1.03·10⁶ entries, 80,723
+  groups, 45 redundant directories; 120 × 40, headless, the waits of the test pilot left
+  out): the groups, a page (the query and its 200 rows filled) 13 to 55 ms, a move within the
+  page under 1 ms, a change of section 11 to 65 ms (its first page filled); the redundant
+  directories and the screen of a group of 11 members a few ms; the screen of a group scans
+  its members when it opens, 7 to 12 ms per 10⁵ members. Textual then renders the cells shown
+  (about 220 at 120 × 40): 60 to 80 ms more for a new page, which the tree of 5a.3 pays too
+  (40 ms of query and fill, 60 ms of rendering): a page change takes 76 to 114 ms in all, a
+  change of section up to 145 ms, around the 0.1 s of the exit criterion, whose measurements
+  are those of 5a.6. Textual's `add_row()` resets the cursor, so that a fill posts one
+  `PagedTable.Moved` per row: 200 lines describing the row shown, 3 to 4 ms.
+- *Choices made within the plan (to confirm):*
+  - the other paths of the data of a member listed as rows after it (Data `linked`), as in
+    the text report, rather than in the line under the list: hence `Member.same_data_entries`
+    (their mounted state and the keys of an entry on them);
+  - the keys of the views shown as one footer entry, `1-4 Views`, so that the footers keep
+    within 80 columns with `g` (`5` joins it in 5a.5);
+  - the section and the names as `Select` widgets, the minimum size as an `Input`, "under the
+    directory of the tree" as a `Checkbox`, on two lines without borders; Enter applies a
+    field and leaves the focus in it; only the minimum size is a text field: on a `Select` or a
+    `Checkbox`, the printable keys keep their meaning (`q` quits);
+  - the minimum size of the field filters further than the selection's (`--min-size`, whose
+    groups are not in the analysis), its placeholder showing the latter ("any" without);
+  - "under the directory of the tree" follows the tree view when the list is shown again (from
+    its first row); above the roots, every row;
+  - the group rows name no entry (Enter opens the group; the keys of an entry are hidden on
+    them); a finding without view answers Enter with a notice;
+  - `g` pushes the group on the current view, whatever the view (Escape returns), and only
+    says so on the group shown.
+- *Found (not fixed: outside the step):* `CHANGES.rst` does not mention the TUI yet (steps 5a.2
+  to 5a.4: the command, its views, `Browser.position()`, `copies()`, `mounted()`,
+  `Member.same_data_entries`): with the README and the man page in 5a.6.
+- *Residual limits:* the screen of a group scans its members when it opens (the rows of their
+  other paths, the row of the entry asked: 7 to 12 ms per 10⁵ members); "under the directory
+  of the tree" lists again from the first row when the tree moved; the overlay of a `Select`
+  takes the printable keys to search its options (Textual's), not to act as keys; the first
+  render of a page by Textual (60 to 80 ms at 120 × 40) and the one `Moved` per row filled
+  (see *Measured*) are left to the measurements of 5a.6.
+
 ## 3. Prospective: Changes of Technical Stack
 
 Reference point: the *corrected* Python version of section 2 (I/O funnel, device-aware
@@ -3089,9 +3201,10 @@ status of phase 4), to be confirmed by the developer.
    same day, its steps 4b.2 (the analysis), 4b.3 (the interfaces) and 4b.4 (`CACHEDIR.TAG`) on
    2026-12-01 (statuses at the end of 2.3.10). Steps 5a.1 (the browsing layer, without Textual),
    5a.2 (the skeleton of the Textual application) and 5a.3 (the tree browser and "where else is
-   this?") done on 2026-12-01 (statuses in 2.10, after the steps of phase 5a). Next: step 5a.4
-   (the duplicate groups and the redundant directories, and the jumps between views), one
-   session per step.
+   this?") done on 2026-12-01, step 5a.4 (the duplicate groups, the redundant directories and
+   the jumps between views) on 2026-12-02 (statuses in 2.10, after the steps of phase 5a).
+   Next: step 5a.5 (the similar directories and the differences, marks included), one session
+   per step.
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 

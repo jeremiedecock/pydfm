@@ -456,7 +456,7 @@ class Browser:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             redundant=self._redundant_of.get(entry),
             unit=entry in masks.unit_set,
             inside_unit=bool(masks.inside[entry]),
-            mounted=self._mounted(entry),
+            mounted=self.mounted(entry),
             target=None if target is None else os.fsdecode(target),
         )
 
@@ -483,7 +483,10 @@ class Browser:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             if order[position] != entry
         )
 
-    def _mounted(self, entry: int) -> bool:
+    def mounted(self, entry: int) -> bool:
+        """Whether the root of the entry ``entry`` is at its path now (see
+        :attr:`pydfm.scan.Root.mounted`)."""
+        self._check(entry)
         root = self._roots[bisect.bisect_right(self._roots, entry) - 1]
         return root not in self._unmounted
 

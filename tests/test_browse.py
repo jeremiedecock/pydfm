@@ -312,6 +312,10 @@ def test_roots_not_mounted(tree: TreeBuilder) -> None:
         ("home", True),
     ]
     assert not at(browser, base, "backup/P/x").mounted
+    entries = [at(browser, base, name).entry for name in ("backup/P/x", "home/P", "home")]
+    assert [browser.mounted(entry) for entry in entries] == [False, True, True]
+    with pytest.raises(ValueError):
+        browser.mounted(len(browser.analysis.tree))
     where = browser.where(at(browser, base, "home/P").entry)
     assert [(copy.path, copy.mounted) for copy in where.copies.rows] == [
         (str(base / "backup" / "P"), False)
@@ -495,6 +499,7 @@ def test_entries_of_the_analysis_objects(tree: TreeBuilder) -> None:
                     "A": {"x": b"x" * 100, "y": b"y" * 100},
                     "B": {"x": b"x" * 100},  # Redundant: its file is in A.
                     "C": {"z": b"zz", "z2": HardLink("r/C/z")},
+                    "D": {"z": b"zz"},  # C/z (and its hard link C/z2) elsewhere.
                 }
             }
         )
@@ -505,6 +510,9 @@ def test_entries_of_the_analysis_objects(tree: TreeBuilder) -> None:
     path = browser.path
     for group in analysis.groups:
         assert all(path(member.entry) == member.path for member in group.members)
+        for member in group.members:
+            assert [path(entry) for entry in member.same_data_entries] == list(member.same_data)
+    assert any(member.same_data for group in analysis.groups for member in group.members)
     for links in analysis.hard_links:
         assert [path(entry) for entry in links.entries] == list(links.paths)
     assert analysis.redundant
