@@ -30,9 +30,10 @@ PyDuplicateFileManager is written in Python and released under the MIT license.
 Dependencies
 ============
 
-Linux and Python 3.13 or later; pydfm itself uses the standard library only. Its build backend
-and development tools are required at the versions packaged in Debian 13 (``~=``), so that
-Debian 13 provides everything without PyPI. Windows and macOS are not supported.
+Linux and Python 3.13 or later; pydfm itself uses the standard library only, but for its TUI
+(``pydfm tui``), which needs Textual_ (the ``tui`` extra). Textual, the build backend and the
+development tools are required at the versions packaged in Debian 13 (``~=``), so that Debian
+13 provides everything without PyPI. Windows and macOS are not supported.
 
 
 Installation
@@ -44,8 +45,10 @@ With pipx
 pipx_ installs a command-line application in a virtual environment of its own (add
 ``--python python3.13`` if the default ``python3`` is older)::
 
-    pipx install git+https://github.com/jeremiedecock/pydfm.git
+    pipx install "pydfm[tui] @ git+https://github.com/jeremiedecock/pydfm.git"
 
+``[tui]`` adds Textual, which only ``pydfm tui`` needs (without it, ``pipx install
+git+https://github.com/jeremiedecock/pydfm.git``).
 ``pipx reinstall pydfm`` updates it to the latest commit (the version number only changes with
 releases) and ``pipx uninstall pydfm`` removes it. pydfm 4.0 is not on PyPI yet: ``pipx install
 pydfm`` would install a development version of 2016.
@@ -55,15 +58,16 @@ linked into ``~/.local/bin`` (to update pydfm, run the second command again with
 ``--force-reinstall``)::
 
     python3 -m venv ~/.local/lib/pydfm
-    ~/.local/lib/pydfm/bin/pip install git+https://github.com/jeremiedecock/pydfm.git
+    ~/.local/lib/pydfm/bin/pip install "pydfm[tui] @ git+https://github.com/jeremiedecock/pydfm.git"
     mkdir -p ~/.local/bin && ln -sf ~/.local/lib/pydfm/bin/pydfm ~/.local/bin/
 
 From the source tree, for development
 -------------------------------------
 
 An editable installation runs the source tree itself, so that a change of the code takes
-effect at once; the ``dev`` dependency group adds the development tools (``--group`` needs
-``pip`` 25.1 or later: ``.venv/bin/pip install --upgrade pip`` otherwise)::
+effect at once; the ``dev`` dependency group adds the development tools and Textual
+(``--group`` needs ``pip`` 25.1 or later: ``.venv/bin/pip install --upgrade pip``
+otherwise)::
 
     git clone https://github.com/jeremiedecock/pydfm.git
     cd pydfm
@@ -88,14 +92,14 @@ virtual environment that uses the Debian packages, then its command is linked in
     mkdir -p ~/.local/bin && ln -sf ~/.local/lib/pydfm/bin/pydfm ~/.local/bin/
     install -D -m 644 man/pydfm.1 ~/.local/share/man/man1/pydfm.1
 
-This needs the packages ``python3-venv`` and ``python3-setuptools`` (to be installed once by
-the administrator if they are missing). ``--no-index`` keeps ``pip`` away from PyPI: a
-dependency that Debian does not provide makes the installation fail instead of being
-downloaded. ``--no-build-isolation`` builds pydfm with Debian's ``setuptools``, which ``pip``
-would otherwise fetch from PyPI. ``--system-site-packages`` lets pydfm use the Python packages
-installed with ``apt``. (``pip install --user`` would need ``--break-system-packages``: Debian's
-Python is externally managed, PEP 668.) Debian's default ``~/.profile`` puts ``~/.local/bin``
-in the ``PATH`` at login when that directory exists.
+This needs the packages ``python3-venv`` and ``python3-setuptools``, and ``python3-textual``
+for the TUI (to be installed once by the administrator if they are missing). ``--no-index``
+keeps ``pip`` away from PyPI: a dependency that Debian does not provide makes the installation
+fail instead of being downloaded. ``--no-build-isolation`` builds pydfm with Debian's
+``setuptools``, which ``pip`` would otherwise fetch from PyPI. ``--system-site-packages`` lets
+pydfm use the Python packages installed with ``apt``. (``pip install --user`` would need
+``--break-system-packages``: Debian's Python is externally managed, PEP 668.) Debian's default
+``~/.profile`` puts ``~/.local/bin`` in the ``PATH`` at login when that directory exists.
 
 To update pydfm, run the ``pip install`` line again from the updated source tree; with ``-e``
 before the ``.`` (an editable installation), the changes of the source tree take effect at
@@ -107,16 +111,19 @@ the first two commands again.
 As a Debian package
 ~~~~~~~~~~~~~~~~~~~
 
-Build the Debian package from the source tree, then install it as root::
+Build the Debian package from the source tree, then install it as root (with
+``python3-textual``, which it recommends)::
 
     dpkg-buildpackage -us -uc -b
     sudo apt install ../pydfm_4.0~dev0_all.deb
 
 The build needs the packages ``debhelper``, ``dh-python``, ``pybuild-plugin-pyproject``,
-``python3-all``, ``python3-setuptools``, ``python3-pytest`` and ``python3-hypothesis``.
-``just deb`` builds it in a temporary copy of the tree instead.
+``python3-all`` and ``python3-setuptools``, and, for the tests that it runs, ``python3-pytest``,
+``python3-hypothesis`` and ``python3-textual``. ``just deb`` builds it in a temporary copy of
+the tree instead.
 
 .. _pipx: https://pipx.pypa.io/
+.. _Textual: https://textual.textualize.io/
 
 
 Usage
@@ -129,6 +136,7 @@ Usage
     pydfm similar [--json] [--min-similarity PERCENT] [--min-size SIZE] [--limit N] [PATH...]
     pydfm diff [--json] DIR_A DIR_B
     pydfm where [--json] PATH...
+    pydfm tui [--min-size SIZE] [PATH...]
     pydfm forget ROOT...
 
 All but ``forget`` also take the rules of `Ignored entries and atomic units`_:
@@ -181,6 +189,15 @@ of them (contents found nowhere in the other).
 
 ``pydfm where PATH...`` lists every copy of the contents of each file or directory ("is this
 also on my backup disk?"); ``pydfm forget ROOT...`` removes roots from the catalog.
+
+``pydfm tui [PATH...]`` browses all of this in the terminal, read-only: an overview of the
+roots and of the findings; a tree of the directories in the manner of ``ncdu``, with, for each
+entry, its bytes found nowhere else, the bytes that deleting it would free and the share of its
+bytes that have a copy; the duplicate groups by section of the report, filtered by size, names
+and directory; the redundant directories with their witnesses; the similar directories and
+what differs between two of them; and "where else is this?" for any entry. It loads the whole
+analysis first, showing its progress. ``?`` shows the keys of each view, ``q`` quits; ``man
+pydfm`` lists every key.
 
 Each root of a report shows when it was scanned, and whether its disk is still mounted there:
 the claims are exact as of the scans. ``--json``

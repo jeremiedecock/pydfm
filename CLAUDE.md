@@ -47,17 +47,19 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
   read-only analyzer, the catalog and incremental scans, scale and speed (whose measurements on
   the developer's real disks remain to be made), then similarity and containment, and phase
   4b, ignored entries and atomic units, with the cache directories of `CACHEDIR.TAG`; phase
-  5a, the TUI, under way: its browsing layer (step 5a.1), the skeleton of the Textual
-  application (step 5a.2: the `tui` command, the load, the overview, the paged lists), the
-  tree browser with "where else is this?", copying and opening (step 5a.3), the duplicate
-  groups and redundant directories with the jumps between views (step 5a.4), and the similar
-  directories and the differences, marks included (step 5a.5) done; next: the finish, step
-  5a.6). Published on PyPI as `pydfm`
+  5a, the TUI (`pydfm tui`: a browsing layer in the library, then a read-only Textual
+  application with its overview, tree, duplicate groups, redundant and similar directories,
+  differences and "where else is this?"; steps 5a.1 to 5a.6 done), whose exit criterion is not
+  met yet (at 10⁷ files, a few interactions take 0.1 to 0.35 s and a quit during the load up to
+  2.6 s: the status of step 5a.6 in `PLAN.md`, with proposals) nor measured on the developer's
+  largest catalog (on the host: `benchmarks/tui.py`); next: the developer's decisions on these,
+  then phase 5b, the web UI). Published on PyPI as `pydfm`
   (only the 3.0 development versions of 2016 so far; release procedure in `docs/developer.rst`),
   source on GitHub
   (`jeremiedecock/pydfm`, branch `master`). MIT license.
 - Pure Python ≥ 3.13, standard library only at runtime, but for the TUI (`pydfm tui`), which
-  needs Textual (`python3-textual`, imported by that subcommand only).
+  needs Textual (`python3-textual`, imported by that subcommand only: the `tui` extra, and a
+  `Recommends` of the `.deb`).
 - Target platform: Linux (Debian 13); Windows/macOS are explicitly out of scope and must not
   drive technical choices.
 
@@ -80,14 +82,15 @@ reporting the top-most duplicated subtrees instead of thousands of individual fi
 | `src/pydfm/cli.py` | The `pydfm` command: subcommands `scan`, `report`, `similar`, `diff`, `where`, `tui` (imports `pydfm.tui`, hence Textual, only when run), `forget` (the rules for all but `forget`; argparse, `main(argv) -> int`, console entry point, exit statuses, progress on stderr). `python3 -m pydfm` runs it too (`__main__.py`). |
 | `src/pydfm/__init__.py` | `__version__`, the single source of the version (read by `pyproject.toml` and `docs/conf.py`). |
 | `benchmarks/calibrate.py` | Measurements to run on the host, on each real disk: cold reads by size class and number of readers, and `pydfm scan` times (to calibrate `PROFILES`). |
+| `benchmarks/tui.py` | Measurements of the TUI (the exit criterion of phase 5a), to run on the host over the largest catalog (read-only, with the configuration of `pydfm tui`), or here over a synthetic catalog (`--synthetic FILES`: the realistic tree of `test_scale.py` written into a new catalog): the load by phase, the memory, then every view driven headless by its keys (`App.run_test()`, the keys posted to the application rather than through `Pilot.press()`, which waits 20 ms or more), each interaction timed from its key to the screen updated; the longest time between two progress reports (the latency of a cancellation); `--quit-at` times a quit during the load. |
 | `tests/` | The test suite (see below); `tests/data/` holds the hand-made trees `test1` … `test6` and the files of the hash tests. |
-| `pyproject.toml` | Packaging (setuptools, `src/` layout, `pydfm` entry point), the `dev` dependency group (the development tools and Textual, each `~=` its Debian 13 version) and the configuration of pytest, coverage, black, isort, mypy (strict) and pylint. |
+| `pyproject.toml` | Packaging (setuptools, `src/` layout, `pydfm` entry point), the `tui` extra (Textual), the `dev` dependency group (the development tools and Textual; every requirement `~=` its Debian 13 version) and the configuration of pytest, coverage, black, isort, mypy (strict) and pylint. |
 | `justfile` | Development recipes (`just` lists them). |
-| `debian/` | Debian packaging (dh-python + pybuild-plugin-pyproject, native format `4.0~dev0`); the tests run during the build, scale tests excluded. |
+| `debian/` | Debian packaging (dh-python + pybuild-plugin-pyproject, native format `4.0~dev0`; `Recommends: python3-textual`, also a `<!nocheck>` build dependency for the tests of the TUI); the tests run during the build, scale tests excluded. |
 | `.devcontainer/` | The development container: `debian:trixie`, Debian packages only, plus the reference duplicate finders and benchmark tools. |
-| `.github/workflows/ci.yml` | CI. Job `check`, in `debian:trixie` (and `debian:testing`, non-blocking), Debian packages only (`python3-textual` included, and `python3-mdit-py-plugins`, which the metadata of Textual requires): lint, mypy, tests, `.deb` build, the installation with Debian 13 packages and `pip install --dry-run --no-index --group dev` (Debian 13 satisfies every requirement). Job `classic`, on GitHub's Ubuntu runner with python.org's Python 3.13 (and 3.14, non-blocking), everything from PyPI: the user installation, then the editable one with the dev group and `just check`. |
+| `.github/workflows/ci.yml` | CI. Job `check`, in `debian:trixie` (and `debian:testing`, non-blocking), Debian packages only (`python3-textual` included, and `python3-mdit-py-plugins`, which the metadata of Textual requires): lint, mypy, tests, `.deb` build, the installation with Debian 13 packages and `pip install --dry-run --no-index --group dev` (Debian 13 satisfies every requirement). Job `classic`, on GitHub's Ubuntu runner with python.org's Python 3.13 (and 3.14, non-blocking), everything from PyPI: the user installation (with the `tui` extra), then the editable one with the dev group and `just check`. |
 | `docs/` | Sphinx skeleton (introduction from the README, developer notes: contributing, release procedure); not built anywhere yet. |
-| `man/pydfm.1` | The man page, installed by the `.deb` (copied by hand in the installation with Debian 13 packages only, see the README). |
+| `man/pydfm.1` | The man page (the views and the keys of the TUI included), installed by the `.deb` (copied by hand in the installation with Debian 13 packages only, see the README). |
 
 ## How It Works
 
@@ -342,3 +345,10 @@ Details in `PLAN.md` (the defects left, and the residual limits in the status of
 - **Redundant directories are judged one at a time**: deleting several of them can lose data
   (see their witnesses); a copy in the Trash, a cache or a snapshot counts like any other (A12,
   phase 6). No actions yet (phase 6).
+- **The TUI loads the whole analysis first** (no cache): at 10⁷ synthetic files, 100 s and
+  6.4 GiB resident. Then, at 120 × 40, most interactions take under 0.09 s, but the first show
+  of each view, the screen of a diff, the order dup, a jump into the middle of a directory of
+  3·10⁵ entries and any key during a search of the similar directories take 0.12 to 0.33 s, and
+  a larger terminal renders more (at 200 × 60, pages and orders 0.1 to 0.17 s); a quit during
+  the loading of the snapshots takes up to 2.6 s (measured by `benchmarks/tui.py`; PLAN.md,
+  status of step 5a.6).

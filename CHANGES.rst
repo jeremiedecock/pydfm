@@ -150,6 +150,30 @@ Phase 5a, step 5a.1 (the browsing layer of the TUI, without Textual):
   ``pydfm.core.state_of()``, ``copy_of()`` and ``holds_same_data()``; ``Catalog.load()`` and
   ``analyze()``, ``analyze_tree()``, ``similar()`` and ``compare()`` take ``hooks``.
 
+Phase 5a, steps 5a.2 to 5a.6 (the TUI):
+
+- ``pydfm tui [PATH...]``: a read-only front-end in the terminal (Textual), over what
+  ``report``, ``similar``, ``diff`` and ``where`` tell of the paths given or of the whole
+  catalog, with their rules and minimum size. It loads the analysis showing its progress, then
+  shows five views: the overview (the roots, the head of the report, the findings, the issues),
+  the tree in the manner of ``ncdu`` (the bytes of each entry found nowhere else, freed by its
+  deletion, and the share with a copy, sorted by any of them, with flags), the duplicate groups
+  by section filtered by size, names and directory, the redundant directories with their
+  witnesses, and the similar directories with what differs between two of them; "where else is
+  this?" for any entry, and keys jumping from any entry to the tree, its copies, its group, or a
+  diff with a marked directory. Every list is paged; the computations whose cost grows with
+  what they compare run in the background, cancellable. Copying a path (OSC 52) and opening a
+  directory in the file manager (``xdg-open``) are refused when unsafe. See ``man pydfm`` for
+  the keys.
+- Textual is needed by ``pydfm tui`` only: the ``tui`` extra (``pipx install "pydfm[tui] @
+  git+https://..."``), ``Recommends: python3-textual`` in the Debian package (also needed by
+  the tests that its build runs), and in the ``dev`` dependency group.
+- Library API: ``Browser.roots(order=)``, ``position()``, ``copies()`` and ``mounted()``,
+  ``Browser.where()`` with progress hooks (phase ``where``); ``Member.same_data_entries``;
+  ``pydfm.report.root_notes()`` and ``summary_lines()`` (the head of the text report).
+- ``benchmarks/tui.py``: times the load, the memory and the interactions of the TUI over a
+  catalog (or over a synthetic one of any size).
+
 0.1 (2010-02-16)
 ----------------
 

@@ -1873,7 +1873,7 @@ priorities (integrity, then scale, then comfort).
 | **3. Scale and speed** (done, but the measurements on the real disks) | The I/O funnel (2.3), device-aware concurrency and HDD ordering (2.4), compact memory, large reads, a synthetic 10⁷-file scale test, measurements on the real disks. | E2, E3, E4, E6 | The targets of 2.4 are met on the developer's disks. |
 | **4. Similarity and containment** (done) | Directories whose contents exist elsewhere, similar directories through the inverted index, `similar` and `diff` subcommands. | B4, F3, F9 | Bounded time and memory at 10⁷ files. |
 | **4b. Ignored entries and atomic units** (decided on 2026-11-30, before 5a; done on 2026-12-01, its optional step 4b.4 included) | 2.3.10: the `[rules]` of the configuration; ignored entries analyzed as if deleted (labelled groups, totals, their reads skipped); atomic units (`.git`...) as single contents, nothing inside them reported by itself; the cache directories of `CACHEDIR.TAG` (`ignore_cache_tags`) as an optional last step. | | The two motivating cases of 2.3.10 give the expected reports, its oracle properties hold, and the rules cost at most 5 % of the analysis at 10⁷ entries. |
-| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; steps 5a.1 (the browsing layer), 5a.2 (the skeleton of the application: the command, the load, the overview, the paged lists) and 5a.3 (the tree browser, "where else is this?", copying and opening) done on 2026-12-01, steps 5a.4 (the duplicate groups, the redundant directories and the jumps between views) and 5a.5 (the similar directories and the differences, marks included) on 2026-12-02. | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
+| **5a. TUI** | `pydfm tui` (2.7): a UI-neutral browsing layer in the library (paged and sorted queries over a loaded `Analysis`, plain data), then a read-only Textual front-end on it (overview, tree browser, groups, redundant directories, where, similar, diff). Specified (step 5a.0): the specification and the steps after the status of phase 4; steps 5a.1 (the browsing layer), 5a.2 (the skeleton of the application: the command, the load, the overview, the paged lists) and 5a.3 (the tree browser, "where else is this?", copying and opening) done on 2026-12-01, steps 5a.4 (the duplicate groups, the redundant directories and the jumps between views), 5a.5 (the similar directories and the differences, marks included) and 5a.6 (the packaging, the documentation, the measurements on the synthetic tree) on 2026-12-02. Exit criterion not met yet (status of step 5a.6: 9 interactions of 44 over 0.1 s at 10⁷ files, a quit during the loading of the snapshots 2.6 s), and not measured on the developer's largest catalog (`benchmarks/tui.py`, on the host). | | Everything `report`, `similar`, `diff` and `where` give can be found and browsed in the TUI, on the 10⁷-file synthetic tree and on the developer's largest catalog, every browsing interaction answered in under 0.1 s once the analysis is loaded (the computations of `similar` and of a diff in a worker, cancellable, the UI answering meanwhile). |
 | **5b. Web UI** | `pydfm serve` (2.7) on the browsing layer of 5a: the local server and its security, the Svelte single-page application, the overview charts and the similarity graph. | | Usable on the developer's largest catalog. |
 | **6. Safe actions** | Planner (rules + independent verifier, I8), journal and undo, trash/quarantine, reflink deduplication, optional MILP optimizer; atomic units never acted upon partially, kept paths and patterns, cleaning plans of ignored entries (2.3.10). | A12 | The verifier proves the "never the last copy" invariant on every plan, and that no plan acts inside an atomic unit. |
 | **7. Optional** | Near-duplicate media, fanotify watch mode, btrfs/XFS accelerators, Rust scan engine if the measurements call for it. | | |
@@ -2252,8 +2252,9 @@ the containment property of the oracle holds (no `xfail` left).
     entry); `where` does not report the contents of a directory found nowhere else yet.
 
 **Phase 5a: the TUI (specified on 2026-11-29, step 5a.0; steps 5a.1 to 5a.3 done on
-2026-12-01, steps 5a.4 and 5a.5 on 2026-12-02, their statuses after the steps; step 5a.6 to
-do).** What it
+2026-12-01, steps 5a.4 to 5a.6 on 2026-12-02, their statuses after the steps; the exit
+criterion not met yet, and not measured on the developer's largest catalog: see the status of
+step 5a.6).** What it
 shows is in 2.7; how it is built is specified below, in steps that each fit one session and end
 with all checks passing (`just lint`, `just mypy`, `just test`, `just deb`), this plan updated.
 
@@ -3107,6 +3108,156 @@ marks included, as specified above. 400 tests (9 new), about 175 s.
   computed again; the line describing a pair holds two lines of paths, cut beyond 4 lines with
   very long paths at 80 columns.
 
+**Status of step 5a.6 (done, 2026-12-02; the exit criterion of phase 5a not met yet).** The
+finish, as specified above: the Debian packaging, the man page, the README, `CLAUDE.md` (and
+`CHANGES.rst`), and the measurements of the exit criterion on the 10⁷-file synthetic tree, with
+a script to make them on the host over the developer's largest catalog. No change of `src/`
+nor of the tests (400 tests).
+- *Packaging:* `debian/control`: `Recommends: python3-textual` (decision 11; apt installs the
+  recommended packages by default) and a sentence of the description on `pydfm tui`;
+  `python3-textual <!nocheck>` in `Build-Depends`, so that the tests of the TUI run during the
+  build. `pyproject.toml`: the `tui` extra (`textual~=2.1.2`), the counterpart of `Recommends`
+  for the classic installations (left to this step by 5a.2): the README installs
+  `"pydfm[tui] @ git+https://..."` with pipx (checked in the source of Debian's pipx 1.7.1: a
+  PEP 508 requirement with an extra and a URL is passed to pip as it is) and with pip; the job
+  `classic` of the CI installs `".[tui]"` and imports `pydfm.tui`. The installation with Debian
+  13 packages only keeps `pip install --no-index --no-build-isolation .`, without the extra:
+  Textual comes from `python3-textual` (the metadata of Textual require `mdit-py-plugins`,
+  which the Debian package does not need: the extra would ask for `python3-mdit-py-plugins`
+  too).
+- *Documentation:* the man page: `pydfm tui` in the synopsis and the description, a section TUI
+  (the load, the five views, "where else is it?", the flags of the tree, every key, the rows
+  naming an entry), `--min-size` for `tui`, its exit statuses; the README: Textual among the
+  dependencies, the installations (the `tui` extra, `python3-textual` for the installation
+  with Debian 13 packages only, the `.deb` recommending it and its build needing it for the
+  tests), `pydfm tui` in the usage; `CHANGES.rst`: the TUI, steps 5a.2 to 5a.6, with the
+  library API of 5a.3 and 5a.4 (the finding of 5a.4); `CLAUDE.md`: the status, the extra,
+  `benchmarks/tui.py`, a known limitation.
+- *Measurement script* (`benchmarks/tui.py`, new): `pydfm tui` driven headless
+  (`App.run_test()`, 120 × 40 by default) by its keys through every view: the overview, the
+  tree (pages, orders, into and up, where else, a group), the groups (pages, a group and the
+  jump of `t` from its first copy, each section, each field), the redundant directories, the
+  similar directories (the search, the differences of a pair, `b`, a second search with keys
+  pressed during it, then cancelled), a diff with a marked directory, Enter on a finding; each
+  interaction timed from its key to the screen updated (its messages handled and its changes
+  rendered, the writing to the terminal aside); the load by phase, the longest time between two
+  progress reports of the load and of each computation (the latency of a quit or of a
+  cancellation), the memory; `--quit-at` quits during the load and times the exit. Over the
+  catalog and the configuration of `pydfm tui` (read-only), or over a synthetic catalog
+  (`--synthetic FILES`: the realistic tree of `test_scale.py` written as one snapshot into a
+  new catalog: 50 s and 1.01 GB at 10⁷ files). The keys are posted to the application rather
+  than pressed by `Pilot.press()`, which waits 20 ms or more for the process to be idle; a
+  worker computing is waited for without working (a busy wait, in the first run, took the GIL
+  from the workers: the load took 405 s instead of 100 s, the search of the similar
+  directories 23 s instead of 5 s).
+- *Measured* (10⁷ files: 10,333,324 entries, 804,798 groups; the TUI headless at 120 × 40;
+  three runs, the first with the busy wait, the third with a switch interval of the GIL of
+  1 ms, each interaction within about 20 % of the others but a few short ones (a section 14 to
+  54 ms) and the screens shown while a worker computes (the first show of the similar view
+  0.23 to 0.51 s); the second run given):
+  - the queries of the browsing layer (`test_browser_at_scale` at 10⁷, as in 5a.1):
+    `Browser()` 2.39 s, +14.9 bytes per entry, every query under 61 ms (the first page of the
+    333,333 children of the root by size 61 ms, by dup 51 ms, the groups of the files filtered
+    29 ms, the others 27 ms or less);
+  - the load: the overview shown 100.5 s after the start (the snapshots of the catalog 47.2 s,
+    4.6 µs per entry, linear: 3.9 µs per entry at 10⁶ and 3·10⁶ alone; the analysis 50.5 s;
+    the browser 2.5 s; the overview 0.23 s), the longest time between two progress reports
+    0.78 s; 6.38 GiB resident once loaded, about 660 bytes per entry (peak 6.43 GiB), 6.70 GiB
+    at the end of the browsing: the loading of the snapshots alone leaves 4.94 GiB resident
+    (peak 5.38 GiB) for a tree of about 2.3 GiB (239 bytes per entry, phase 3), the memory of
+    its loader freed but not given back, then the analysis peaks at 6.36 GiB (4.6 GiB for the
+    analysis of a tree built in memory, `test_analysis_at_scale`);
+  - a quit (`pydfm tui` itself in a pseudo-terminal of 120 × 40, from `q` to the end of the
+    process): 0.96 s during the analysis, 2.56 s during the loading of the snapshots (headless:
+    0.94 and 2.39 s); besides the next report (up to 0.45 s there), the 1.4 s left match a full
+    collection of the collector, enabled again by `TuiApp._load()` while the objects loaded
+    are still alive (held by the traceback of the cancellation: 1.85 s at 30 s into the load,
+    7.1·10⁶ objects tracked), then they are freed (0.6 s); after the load, 0.01 s;
+  - the interactions over 0.1 s (9 of 44): the first show of each view, `2` 0.33 s, `3`
+    0.23 s, `4` 0.22 s, `5` 0.23 s (Textual composing the screen and rendering it, 0.11 to
+    0.25 s even over 10⁴ files, then its first query); the screen of a diff, from a pair
+    (Enter) 0.33 s, from the mark (`d`) 0.27 s (a new screen composed, and `compare()` in its
+    worker: 0.05 to 0.07 s at 10⁷ entries, `_Measure` copying arrays of the whole tree); the
+    jump of `t` from the first copy of the first group, into the middle of the order of the
+    root's 333,333 children, 0.24 s (their sort once per order, 0.1 to 0.13 s: the limit of
+    5a.3, and the switch of view); the order dup 0.12 s (its keys computed by a Python call
+    per child, 51 ms, where unique and freed read arrays, 21 to 23 ms); a key pressed during
+    a search of the similar directories 0.25 s at worst (the longest operations of `similar()`
+    in C hold the GIL up to 0.6 s, the longest time between two of its reports, and a key
+    waits for their end: a switch interval of the GIL of 1 ms instead of 5 does not help,
+    0.32 s, the search taking 21 % longer);
+  - the others (35 of 44): a move within a page 4 to 31 ms, a page of the tree or of the
+    groups 61 to 86 ms, the first and the last page 75 to 86 ms, the other orders 80 to 86 ms,
+    into a directory 27 ms and up 85 ms, where else (Enter on a file) 83 ms and back 44 ms, a
+    group 72 ms, the sections 11 to 60 ms, the fields of the groups 34 to 63 ms, a redundant
+    directory 83 ms, `b` 19 ms, the overview shown again 53 ms and Enter on a finding 78 ms;
+    Textual renders a new page in 45 to 60 ms of these (a page of the tree over 10⁴ files:
+    48 ms in all);
+  - the computations: the pairs of similar directories shown 5.4 s after `5` (`similar()`
+    5.05 s to its last report, in a worker; 3.8 s in memory in phase 4), the longest time
+    between two of its reports 0.59 s, a search cancelled (Escape) ended 0.08 s later;
+    `compare()` 0.05 to 0.07 s; the measurement itself 0.8 ms;
+  - at 200 × 60 (12,000 cells instead of 4,800), Textual renders more: 21 interactions of 44
+    over 0.1 s, a page of the tree 0.10 s, its last page 0.12 s, the orders 0.11 to 0.17 s, up
+    0.11 s, a group 0.11 s, the back of a screen 0.10 to 0.11 s, the first show of the views
+    0.22 to 0.41 s; the pages of the groups (0.07 s), where else (0.08 s) and the fields stay
+    under 0.1 s.
+- *Checked:* `just lint`, `just mypy`, `just test` (400 tests), `just deb -d` (as in 5a.2; the
+  tests of the build pass, those of the TUI included): the package depends on `python3:any`
+  and recommends `python3-textual`, dh-python leaving the extra (`Requires-Dist: textual~=2.1.2;
+  extra == "tui"`) out of its dependencies, and installs the man page; the man page renders
+  without warning (`man --warnings`), the README is valid reStructuredText (docutils);
+  `benchmarks/tui.py`, outside the sources that `just` checks (as `calibrate.py`), passes
+  pylint and mypy (strict).
+- *Exit criterion of phase 5a:* not met yet. On the synthetic tree, everything is found and
+  browsed, and, at 120 × 40, paging, filtering, opening a row, where else and the jumps within
+  a view answer in under 0.1 s; but the order dup and a jump into the middle of a large
+  directory, the first show of a view, the screens of a diff and the keys during a search take
+  0.12 to 0.33 s, and at 200 × 60 most pages and orders take 0.1 to 0.17 s (mostly the
+  rendering of Textual); a quit during the loading of the snapshots takes 2.6 s instead
+  of a second (5a.2); and the developer's largest catalog is not measured yet.
+- *Proposals (for the developer to decide; not done: outside the step):*
+  1. a quit during the load: free the objects loaded before enabling the collector again (in
+     `TuiApp._load()`, catch the cancellation, so that its traceback is dropped first):
+     expected about 1 s (the next report, then the freeing);
+  2. the order dup: its keys computed in C (`operator` functions mapped over the arrays of the
+     figures) rather than by a Python call per child: expected under 0.1 s;
+  3. the first show of a view: accept it as a part of the load (once per view and run), or
+     build the views behind the loading screen (about 1 s more to the load);
+  4. the size of the terminal: state the criterion at 120 × 40 (Textual renders a new page of
+     200 × 60 in 60 to 85 ms), or render less (fewer columns refreshed per page);
+  5. the screens of a diff: one screen of differences whose data are replaced rather than a new
+     screen composed each time; `compare()` without copying the arrays of the whole tree;
+  6. a jump into the middle of a large directory: accept it (once per directory and order), or
+     sort the children of the largest directories when the browser is built;
+  7. a key during a search of the similar directories: split the longest operations in C of
+     `similar()` (the GIL released between their parts), or accept 0.25 s during a search of a
+     few seconds;
+  8. the memory: the peak of the loading of the snapshots (the loader's dictionary of the file
+     inodes, whose keys, tuples and integers cost about 300 bytes per file here, 370 with
+     real times: `sys.getsizeof()`) stays resident afterwards; a lighter loader (each inode
+     mapped to its first entry, its facts read from the arrays of the tree) would lower both.
+- *Choices made within the plan (to confirm):*
+  - `Recommends: python3-textual` in the single binary package rather than a separate
+    `pydfm-tui` package (decision 11 allows both: one package while the TUI is the only
+    optional part); `python3-textual` in the description;
+  - the `tui` extra, used by the classic installations of the README by default (as apt
+    installs the recommended packages), and not by the installation with Debian 13 packages
+    only;
+  - the measurements headless (the writing to the terminal aside; in a terminal, the screen is
+    also updated at most 60 times a second: up to 17 ms more), at 120 × 40, the keys posted to
+    the application; the synthetic catalog written from the realistic tree (one root of one
+    volume, never mounted) rather than scanned from files on disk (10⁷ files would not fit in
+    the scratch space);
+  - `benchmarks/tui.py` versioned, as `calibrate.py`, so that the developer runs the same
+    measurements on the host.
+- *Found (not fixed: outside the step):* the proposals above; the details of the issues of the
+  text reports are still printed unescaped (found in 5a.2).
+- *To run on the host* (the end of the exit criterion): `PYTHONPATH=src python3
+  benchmarks/tui.py` from the source tree (`python3-textual` installed; it reads the catalog
+  and the configuration of `pydfm tui`, as it does, and writes nothing; `--size` for the size
+  of the terminal used), then `--quit-at 30`; the output to paste here.
+
 ## 3. Prospective: Changes of Technical Stack
 
 Reference point: the *corrected* Python version of section 2 (I/O funnel, device-aware
@@ -3299,10 +3450,13 @@ status of phase 4), to be confirmed by the developer.
    2026-12-01 (statuses at the end of 2.3.10). Steps 5a.1 (the browsing layer, without Textual),
    5a.2 (the skeleton of the Textual application) and 5a.3 (the tree browser and "where else is
    this?") done on 2026-12-01, steps 5a.4 (the duplicate groups, the redundant directories and
-   the jumps between views) and 5a.5 (the similar directories and the differences, marks
-   included) on 2026-12-02 (statuses in 2.10, after the steps of phase 5a). Next: step 5a.6
-   (the finish: Debian packaging, man page, README, `CLAUDE.md`, the measurements of the exit
-   criterion), one session per step.
+   the jumps between views), 5a.5 (the similar directories and the differences, marks
+   included) and 5a.6 (the finish: Debian packaging, man page, README, `CLAUDE.md`, the
+   measurements of the exit criterion on the synthetic tree) on 2026-12-02 (statuses in 2.10,
+   after the steps of phase 5a). Next: the developer's decisions on what the measurements of
+   5a.6 found (the interactions over 0.1 s, the quit during the load: its proposals), and the
+   measurements on the host (phase 3 on the real disks, `benchmarks/calibrate.py`; phase 5a on
+   the largest catalog, `benchmarks/tui.py`); then phase 5b (the web UI), one session per step.
 
 ## Appendix: Reproduction Campaign (2026-11-28)
 

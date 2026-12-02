@@ -20,6 +20,9 @@ pydfm \- find duplicated files and directories
 .B pydfm where
 [\fB\-\-json\fR] \fIPATH\fR...
 .br
+.B pydfm tui
+[\fB\-\-min\-size\fR \fISIZE\fR] [\fIPATH\fR...]
+.br
 .B pydfm forget
 \fIROOT\fR...
 .br
@@ -87,6 +90,11 @@ found nowhere in the other directory, and the entries whose contents are not kno
 lists every copy, in the whole catalog, of the contents of each \fIPATH\fR (a file or a
 directory), and says when they are not known (an incomplete directory) or never compared
 (empty items, symbolic links, special files).
+.PP
+.B pydfm tui
+browses in the terminal what \fBreport\fR, \fBsimilar\fR, \fBdiff\fR and \fBwhere\fR tell of
+the given \fIPATH\fR arguments, or of the whole catalog (see TUI). It needs Textual (the Debian
+package \fBpython3\-textual\fR).
 .PP
 .B pydfm forget
 removes whole roots from the catalog (the trees are not touched).
@@ -164,6 +172,127 @@ have their size: the analysis is then partial) and names the rules of that scan;
 with the rules of the report. An excluded entry that the ignore rules ignore does not make its
 directories incomplete: the fast way for huge generated trees (\fBnode_modules/\fR), neither
 walked nor compared.
+.SH TUI
+.B pydfm tui
+first loads the analysis of the given \fIPATH\fR arguments, or of the whole catalog, as
+\fBpydfm report\fR does (the same rules and minimum size), showing its progress (\fBq\fR
+quits), then shows it in five views. It is read\-only: the catalog is closed once the analysis
+is loaded, and nothing is written; to see a scan made meanwhile, or other paths, quit and start
+again. Every path is shown escaped as in the reports, its beginning cut when it is too long
+for its column (\fB\[u2026]/end/of/it\fR); the line under the lists gives the whole path of the
+highlighted row, its kind and its state in words. The lists are shown one page of 200 rows at a
+time, and the terminal must have 80 columns and 24 lines at least.
+.TP
+\fB1\fR: the overview
+the roots (their scan times, modes, and whether their disks are mounted at their paths), the
+head of the report, the findings (each section of groups with its count and its recoverable
+bytes, the redundant directories, the empty items, the ignored entries), the directories
+holding the most ignored entries, and the issues. Enter on a root opens it in the tree, on an
+issue shows its entry in the tree, on a finding opens its view.
+.TP
+\fB2\fR: the tree
+the children of a directory (above the roots: the roots), in the manner of \fBncdu\fR(1):
+\fBSize\fR (the bytes of its regular files), \fBUnique\fR (the bytes found nowhere else,
+which deleting it would lose), \fBFreed\fR (the bytes that deleting it would free), \fBDup\fR
+(the share of its bytes compared that have a copy), its flags and its name, by decreasing size,
+unique, freed or dup bytes, or by name (\fBs\fR). The flags, at fixed positions: \fB=\fR an
+exact copy exists elsewhere; \fB*\fR every content exists elsewhere (deleting it loses
+nothing, as of the scans); \fBR\fR a redundant directory of the report; \fB!\fR incomplete
+(the figures are those of its known part); \fB?\fR unverified (files never hashed); \fBe\fR
+only empty items; \fBi\fR ignored by the rules; \fBU\fR an atomic unit; \fBu\fR inside one.
+Colors only repeat them.
+.TP
+\fB3\fR: the groups
+the duplicate groups of a section of the report (duplicated directories, duplicated files,
+duplicates inside duplicated directories, unverified candidates, hard links), in its order,
+filtered by the minimum size of a copy, by their names (any, identical, differ) and by the
+directory shown in the tree. Enter shows the copies of a group, each followed by the other
+paths of its data (hard links), with their notes.
+.TP
+\fB4\fR: the redundant directories
+the directories whose contents all, or almost all, exist elsewhere, as in the report, filtered
+by the directory shown in the tree. Enter shows the witnesses of one and its contents found
+nowhere else. Each one is judged alone.
+.TP
+\fB5\fR: the similar directories
+the pairs of similar directories, as \fBpydfm similar\fR finds them (the minimum similarity,
+the minimum size and the limit in fields above the list), searched in the background (Escape
+cancels the search). Enter shows what differs between the two directories of a pair, as
+\fBpydfm diff\fR, compared in the background too.
+.PP
+Where else is it? (Enter on a file, \fBw\fR on any entry) lists every copy of an entry in the
+selection, as \fBpydfm where\fR does, and says when files of the same size were never hashed.
+.PP
+The keys (\fB?\fR or \fBF1\fR shows those of the view and explains its columns):
+.TP
+\fB1\fR to \fB5\fR
+the views
+.TP
+\fBq\fR, \fBCtrl\-C\fR, \fBCtrl\-Q\fR
+quit (\fBq\fR outside a field), also during the load or a computation
+.TP
+\fB?\fR, \fBF1\fR
+the keys of the view
+.TP
+\fBEscape\fR
+close the screen on top of the view, cancel the search running, or leave a field for the list
+.TP
+\fBTab\fR, \fBShift\-Tab\fR
+between the fields and the lists (Enter in a field applies it)
+.TP
+\fBUp\fR, \fBDown\fR, \fBPage Up\fR, \fBPage Down\fR
+move in a list, across its pages
+.TP
+\fBCtrl\-Home\fR, \fBCtrl\-End\fR
+the first, the last row of a list
+.TP
+\fBEnter\fR
+open the highlighted row (also a click): a directory in the tree, anything else in "where
+else", a finding, a group, a redundant directory, a pair of similar directories
+.TP
+\fBRight\fR; \fBLeft\fR, \fBBackspace\fR
+(tree) into the highlighted directory; up to its parent, its row highlighted
+.TP
+\fBs\fR
+(tree) the next order: size, unique, freed, dup, name
+.TP
+\fB[\fR, \fB]\fR
+(groups) the previous, the next section
+.TP
+\fBt\fR
+show the entry in the tree
+.TP
+\fBw\fR
+where else is it?
+.TP
+\fBg\fR
+its group (or that of the duplicated directory holding it), or why it has none
+.TP
+\fBm\fR, \fBM\fR
+mark a directory for a diff (named in the title of the views); clear the mark
+.TP
+\fBd\fR
+what differs between the marked directory (A) and this directory (B), neither inside the other
+.TP
+\fBc\fR
+copy its path to the clipboard (OSC 52, which some terminals ignore); refused when the path
+holds characters that are not printable (control or invisible characters, bytes that are not
+valid UTF\-8): a copied path must be the exact path, and a newline would run a command when
+pasted into a shell
+.TP
+\fBo\fR
+open its directory (itself, or the parent of anything else, never a file) in the file manager
+with \fBxdg\-open\fR(1); refused outside a graphical session, when its disk is not mounted at
+the path of its scan, or when the path is no longer a directory
+.TP
+\fBb\fR
+(differences) let the keys of an entry act on the path in B of each difference, or in A again
+.PP
+The keys \fBt\fR, \fBw\fR, \fBg\fR, \fBm\fR, \fBd\fR, \fBc\fR and \fBo\fR act on the entry of
+the highlighted row, in the lists naming entries: the roots and the issues of the overview, the
+tree, the copies of a group, the redundant directories with their witnesses and contents found
+nowhere else, the copies of an entry, the two directories of a diff and its differences. In a
+field, the printable keys are the field's.
 .SH OPTIONS
 .TP
 \fB\-\-catalog\fR \fIPATH\fR
@@ -222,7 +351,7 @@ bridge): one reader in disk order for \fBhdd\fR, several for \fBssd\fR and \fBnv
 ASCII output)
 .TP
 \fB\-\-min\-size\fR \fISIZE\fR
-(report) leave out the groups and directories of less than \fISIZE\fR per copy (e.g.
+(report, tui) leave out the groups and directories of less than \fISIZE\fR per copy (e.g.
 \fB1MiB\fR, \fB500K\fR, \fB2GB\fR); (similar) the pairs of directories of less than
 \fISIZE\fR
 .TP
@@ -240,14 +369,16 @@ display the version and exit
 .SH EXIT STATUS
 .TP
 .B 0
-complete, and (report, similar, diff, where) nothing found
+complete, and (report, similar, diff, where) nothing found; (tui) quit
 .TP
 .B 1
 complete, and duplicates (report), similar directories (similar), differences (diff) or copies
 (where) found
 .TP
 .B 2
-usage or internal error
+usage or internal error; (tui) also Textual missing, the standard input or output not a
+terminal, or a catalog that cannot be opened (before the terminal is taken over), and an error
+while browsing (its message printed once the terminal is restored)
 .TP
 .B 3
 partial: some entries could not be scanned or analyzed (see the errors), or (diff) some

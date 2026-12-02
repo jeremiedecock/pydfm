@@ -1,10 +1,11 @@
 # Debian 13 provides every requirement below (PLAN.md, decision 8 and 2.8): the build backend
-# (python3-setuptools 78.1.1) and the dev group (black, isort, mypy, pylint, python3-pytest,
-# python3-pytest-cov, python3-hypothesis, python3-textual). Each requirement is `~=` the exact version packaged
-# in Debian 13 (that version or a later patch release of the same minor version), so that an
-# installation from PyPI gets the versions the code is checked with; the build backend only
-# has a lower bound. The CI checks that Debian 13 satisfies them all (`pip install --no-index`).
-# Update the versions with the next Debian release.
+# (python3-setuptools 78.1.1), the tui extra (python3-textual) and the dev group (black, isort,
+# mypy, pylint, python3-pytest, python3-pytest-cov, python3-hypothesis, python3-textual). Each
+# requirement is `~=` the exact version packaged in Debian 13 (that version or a later patch
+# release of the same minor version), so that an installation from PyPI gets the versions the
+# code is checked with; the build backend only has a lower bound. The CI checks that Debian 13
+# satisfies them all (`pip install --no-index`). Update the versions with the next Debian
+# release.
 
 [build-system]
 requires = ["setuptools>=77"]
@@ -35,6 +36,12 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = []
+
+[project.optional-dependencies]
+# The TUI (`pydfm tui`), the only part of pydfm that needs more than the standard library:
+# `pipx install "pydfm[tui] @ git+https://..."` (README); `Recommends: python3-textual` in the
+# Debian package.
+tui = ["textual~=2.1.2"]
 
 [project.urls]
 Homepage = "https://github.com/jeremiedecock/pydfm"

@@ -107,9 +107,10 @@ jobs:
       - name: Install for a user (pip and PyPI)
         run: |
           python3 -m venv ~/.local/lib/pydfm
-          ~/.local/lib/pydfm/bin/pip install .
+          ~/.local/lib/pydfm/bin/pip install ".[tui]"
           mkdir -p ~/.local/bin && ln -sf ~/.local/lib/pydfm/bin/pydfm ~/.local/bin/
           ~/.local/bin/pydfm --version
+          ~/.local/lib/pydfm/bin/python -c "import pydfm.tui"
 
       - name: Install for development (editable, dev group from PyPI)
         run: |
